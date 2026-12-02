@@ -1,0 +1,34 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+
+Test vectors for the TI K3 boot certificate tests: tests/unit/test-ti-k3-cert.c
+and the qtests j784s4-secure-boot-test, j784s4-efuse-test and
+j784s4-vmstate-test.
+
+No vector is kept in the source tree.  The build makes them (meson.build in
+this directory) into the build tree's tests/data/ti-k3-cert, where the tests
+read them, with two scripts that call the host openssl:
+
+  mk-certs.py    certificates for the parser, signature and ROM tests;
+                 TI's extensions under 1.3.6.1.4.1.294.1 are encoded the way
+                 U-Boot's tools/binman/btool/openssl.py does
+  mk-secbcfg.py  the HS-SE security board configuration vectors
+
+Either can be run by hand: python3 -I <script> <outdir> ($OPENSSL names the
+openssl binary, default openssl on $PATH).  Each script's header lists its
+files and their contents.
+
+Every run generates fresh RSA test keys (never TI's, never a product's).  The
+private keys live only in the script's temporary directory and are deleted
+with it; only public halves and key hashes are written out.  So keys,
+signatures and random payloads differ on every build: the tests hard-code
+nothing that depends on them and read key hashes (key-a.pkh.hex,
+secbcfg-smpkh.hex, secbcfg-bmpkh.hex) and lengths from the generated files.
+The fixed field values the tests expect (swrev, addresses, component sizes,
+firewall entries) are constants in the scripts.
+
+Without openssl on the build host nothing is made, and the cases that need
+the vectors skip.
+
+TI's own certificates (SDK 11.02.02.05 tiboot3 and FIT images) are not
+copied here: the unit test reads them from $J784S4_SDK_BOOT_DIR when that
+is set and skips those cases when the files are absent.

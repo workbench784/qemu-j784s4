@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Rico: device-tree overlay for TI's SDK Linux on QEMU's j742s2-evm
+ * machine with docs/config/j7/rico.cfg, a made-up camera example board
+ * (not a real one). It describes what rico.cfg adds to TI's J742S2 EVM,
+ * so that TI's own kernel and TI's k3-j742s2-evm.dtb find the board's
+ * parts.
+ *
+ * Build (dtc 1.6 or later; -@ keeps the labels):
+ *
+ *   dtc -@ -I dts -O dtb -o rico.dtbo rico.dts
+ *
+ * Apply it on its own (it takes the place of TI's OV5640 overlay, which
+ * puts the sensor straight on main_i2c5):
+ *
+ *   -machine dtbo=rico.dtbo
+ *
+ * The machine's dtbo= property applies the overlays to the -dtb as U-Boot
+ * would. Numbers stand where a dts would use the C preprocessor's macros
+ * (dtc alone has none): in a GPIO specifier, 0 is GPIO_ACTIVE_HIGH and
+ * 1 is GPIO_ACTIVE_LOW; bus-type 4 is MEDIA_BUS_TYPE_CSI2_DPHY.
+ *
+ * What it adds, and what rico.cfg must say for each:
+ *
+ *   main_i2c5  PCA9543 I2C switch at 0x70 (camux); on its channel 0 the
+ *              OV5640 at 0x3c (cam, bus i2c-bus.5/camux/i2c.0), its
+ *              CSI-2 port on CSI_RX_IF0, two data lanes; TCA6424 I/O
+ *              expander at 0x22 (ioexp)
+ *   fan        gpio-fan, its supply on TCA6424 P10 (fan, fan-power)
+ *   main_spi0  a spidev child on chip select 0 (spi-target, cs=0)
+ *   OSPI0      the flash node TI's dtb has ("jedec,spi-nor"): Linux
+ *              reads the MT35XU01G's JEDEC ID and its SFDP tables by
+ *              itself (ospi0-flash=mt35xu01g); this overlay adds a
+ *              partition for the 64 MiB above TI's layout
+ *
+ * Left as TI's EVM device tree has them: the EVM's TCA6408 at main_i2c5
+ * 0x20 and the rest of the EVM.
+ *
+ * Not in this overlay: the TPS62873 at main_i2c5 0x41 and the RX6110 at
+ * main_i2c4 0x32 (rico.cfg has both). TI's SDK kernel has no driver for
+ * either, so a node would bind nothing; tests/qtest/j742s2-rico-test.c
+ * reaches them over I2C instead. Also not here: the fan's tachometer on
+ * main_gpio0 30 (Linux's gpio-fan driver reads no tachometer) and the
+ * pin multiplexing of the parts' pads (QEMU does not need it; a real
+ * board does).
+ */
+/dts-v1/;
+/plugin/;
+
+&{/} {
+	/* The OV5640's system clock: a 24 MHz oscillator on the board */
+	rico_cam_xclk: rico-cam-xclk {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <24000000>;
+	};
+
+	/*
+	 * The fan: Linux's gpio-fan driver, one control GPIO, so two
+	 * speeds: off and full (3600 rpm, rico.cfg's rpm). It is a hwmon
+	 * device named "gpio_fan" and a cooling device.
+	 */
+	rico_fan: fan {
+		compatible = "gpio-fan";
+		gpios = <&rico_exp 8 0>;
+		gpio-fan,speed-map = <0 0>, <3600 1>;
+		#cooling-cells = <2>;
+	};
+};
+
+&main_i2c5 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	/* PCA9543: Linux's pca954x driver, built in; two child buses */
+	i2c-mux@70 {
+		compatible = "nxp,pca9543";
+		reg = <0x70>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		/* channel 0: the camera */
+		i2c@0 {
+			reg = <0>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			/* OV5640: Linux's ov5640 driver reads its chip ID */
+			rico_cam: camera@3c {
+				compatible = "ovti,ov5640";
+				reg = <0x3c>;
+				clocks = <&rico_cam_xclk>;
+				clock-names = "xclk";
+				/* PWDN on P00 (high: powered down) */
+				powerdown-gpios = <&rico_exp 0 0>;
+				/* RESETB on P01 (low: in reset) */
+				reset-gpios = <&rico_exp 1 1>;
+
+				port {
+					rico_cam_out: endpoint {
+						remote-endpoint = <&rico_csi_in>;
+						clock-lanes = <0>;
+						data-lanes = <1 2>;
+					};
+				};
+			};
+		};
+
+		/* channel 1: nothing on this board */
+		i2c@1 {
+			reg = <1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+		};
+	};
+
+	/*
+	 * TCA6424: Linux's pca953x driver, a 24-line gpiochip. Lines 0-7
+	 * are P00-P07, 8-15 P10-P17, 16-23 P20-P27.
+	 */
+	rico_exp: gpio@22 {
+		compatible = "ti,tca6424";
+		reg = <0x22>;
+		gpio-controller;
+		#gpio-cells = <2>;
+		gpio-line-names = "CAM_PWDN", "CAM_RESETB", "", "", "", "", "", "",
+				  "FAN_EN", "CAM_SUPPLY_EN", "", "", "", "", "", "",
+				  "CAM_SUPPLY_PG", "", "", "", "", "", "", "";
+	};
+};
+
+/*
+ * CSI_RX_IF0: the camera's two lanes on the receiver's input port 0.
+ * TI's dtb has the receiver, its DPHY and its port nodes, all off.
+ * (dtc warns that a ports node with one child needs no cell sizes; the
+ * fragment has them so that port@0's reg checks on its own.)
+ */
+&cdns_csi2rx0 {
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+			status = "okay";
+
+			rico_csi_in: endpoint {
+				remote-endpoint = <&rico_cam_out>;
+				bus-type = <4>;
+				clock-lanes = <0>;
+				data-lanes = <1 2>;
+			};
+		};
+	};
+};
+
+&ti_csi2rx0 {
+	status = "okay";
+};
+
+&dphy0 {
+	status = "okay";
+};
+
+/*
+ * main_spi0: Linux's spi-omap2-mcspi driver, PIO (no DMA channels
+ * given), and a spidev child on chip select 0, /dev/spidevN.0.
+ * "rohm,dh2228fv" is one of the compatibles Linux's spidev driver
+ * takes; it names no real part on this board.
+ */
+&main_spi0 {
+	status = "okay";
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	spi@0 {
+		compatible = "rohm,dh2228fv";
+		reg = <0>;
+		spi-max-frequency = <1000000>;
+	};
+};
+
+/*
+ * OSPI0: the flash's upper 64 MiB as one more partition beside TI's
+ * layout, which ends at 64 MiB.
+ */
+&ospi0_nor {
+	partitions {
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		partition@4000000 {
+			label = "rico.data";
+			reg = <0x4000000 0x4000000>;
+		};
+	};
+};

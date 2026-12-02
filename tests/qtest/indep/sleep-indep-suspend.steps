@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Independent functional check of sleep: suspend to RAM through TI's
+# own chain (tispl.bin: TF-A BL31, U-Boot, then TI's Linux from the eMMC image):
+# Linux "echo mem > /sys/power/state" -> PSCI SYSTEM_SUSPEND -> TF-A
+# k3_pwr_domain_suspend -> TISCI LPM_GET_NEXT_SYS_MODE, ENTER_SLEEP -> SoC off,
+# and a wake by the PMIC's RTC alarm (Linux rtc-tps6594, wakealarm).  Written
+# from TI's documents and drivers only (SDK 3.3.2 "Low power modes"; Linux
+# drivers/firmware/ti_sci.c ti_sci_suspend / ti_sci_resume_noirq; TF-A
+# plat/ti/k3/common/k3_psci.c).  Run from the session's top folder:
+#   tools/uboot-console-run.sh sleep-indep-suspend 900 \
+#       <qemu tree>/tests/qtest/indep/sleep-indep-suspend.steps emmc
+# Each check prints C<n>=PASS or C<n>=FAIL (the C$((n)) form keeps the echoed
+# command line from matching).
+# Lines: expect<TAB>send.
+Hit any key	\n
+=> 	setenv mmcdev 0; setenv bootpart 0:1; setenv dorprocboot 0; setenv name_overlays; boot\n
+~ # 	dmesg | grep -i -E 'ti-sci|psci|rtc'; echo C$((0))=LOGGED\n
+C0=LOGGED	
+# Linux offers suspend to RAM on J784S4 (ti_sci.c: BoardConfig-Managed LPM)
+~ # 	s=$(cat /sys/power/state); echo state=$s; echo $s | grep -q mem && echo C$((1))=PASS || echo C$((1))=FAIL\n
+C1=	
+# The deep (PSCI SYSTEM_SUSPEND) flavour is there: TF-A offers SYSTEM_SUSPEND
+~ # 	m=$(cat /sys/power/mem_sleep); echo mem_sleep=$m; echo $m | grep -q deep && echo C$((2))=PASS || echo C$((2))=FAIL\n
+C2=	
+# Arm the PMIC RTC alarm, suspend; the shell continues only after a resume
+# HW-VERIFY(sleep): an RTC alarm wakes the EVM from SOC_OFF; TI: SLVUCI2A 6.2.3 shows the RTC timer waking from RETENTION, the SDK names only SW15 and the MCU_MCAN0_RX pin; check: "rtcwake -m mem -s 20" on the EVM
+~ # 	echo 0 > /sys/class/rtc/rtc0/wakealarm; echo +20 > /sys/class/rtc/rtc0/wakealarm; echo alarm=$(cat /sys/class/rtc/rtc0/wakealarm) name=$(cat /sys/class/rtc/rtc0/name); echo C$((3))=ARMED; echo mem > /sys/power/state; echo C$((4))=rc$?\n
+C3=ARMED	
+C4=rc	
+# The kernel went all the way down and came back
+~ # 	dmesg | grep -E 'PM: suspend|Disabling non-boot|Enabling non-boot|ti_sci|wakeup|CPU[0-9] is up' | tail -24; dmesg | grep -q 'PM: suspend exit' && echo C$((5))=PASS || echo C$((5))=FAIL\n
+C5=	
+# All eight cores are back after the resume
+~ # 	o=$(cat /sys/devices/system/cpu/online); echo online=$o; [ \"$o\" = 0-7 ] && echo C$((6))=PASS || echo C$((6))=FAIL\n
+C6=	

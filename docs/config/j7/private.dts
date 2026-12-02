@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Private: device-tree overlay for TI's SDK Linux on QEMU's am69-sk
+ * machine with docs/config/j7/private.cfg, a made-up I/O example board
+ * (not a real one). It describes what private.cfg adds to TI's SK-AM69,
+ * so that TI's own kernel and TI's k3-am69-sk.dtb find the board's
+ * parts.
+ *
+ * Build (dtc 1.6 or later; -@ keeps the labels):
+ *
+ *   dtc -@ -I dts -O dtb -o private.dtbo private.dts
+ *
+ * Apply it with the machine's dtbo= property, which applies overlays to
+ * the -dtb as U-Boot would:
+ *
+ *   -machine dtbo=private.dtbo
+ *
+ * Numbers stand where a dts would use the C preprocessor's macros (dtc
+ * alone has none): in a GPIO specifier, 0 is GPIO_ACTIVE_HIGH and 1 is
+ * GPIO_ACTIVE_LOW.
+ *
+ * What it adds, and what private.cfg must say for each:
+ *
+ *   mcu_i2c0   TCA6416 I/O expander at 0x20 (pexp), RX8130 real-time
+ *              clock at 0x32 (rtc; Linux's rtc-ds1307 driver)
+ *   mcu_i2c1   TCA6408 I/O expander at 0x20 (pexp2), its RESET on
+ *              TCA6416 P00 (pexp2-reset); a hog holding its P0, the
+ *              TPS62872's EN (pwr-en), high
+ *   LED        Linux's leds-gpio, the status LED on TCA6416 P01 (led,
+ *              led-wire)
+ *
+ * Left as TI's SK device tree has them: the SK's own expanders, mux,
+ * EEPROM and power parts and the rest of the SK.
+ *
+ * Not in this overlay: the RA8000CE at mcu_i2c1 0x32 and the TPS62872 at
+ * mcu_i2c1 0x41 (private.cfg has both). TI's SDK kernel has no driver for
+ * either, so a node would bind nothing; tests/qtest/am69-private-test.c
+ * reaches them over I2C instead. Their pins (TPS62872 PG on TCA6408 P1,
+ * RA8000CE INT on P2) are named in the TCA6408's gpio-line-names only.
+ * Also not here: the pin multiplexing of the parts' pads (QEMU does not
+ * need it; a real board does).
+ */
+/dts-v1/;
+/plugin/;
+
+&{/} {
+	/*
+	 * The status LED: Linux's leds-gpio driver, built in;
+	 * /sys/class/leds/private:green:status. Off until software sets
+	 * its brightness.
+	 */
+	leds {
+		compatible = "gpio-leds";
+
+		led-0 {
+			label = "private:green:status";
+			gpios = <&private_pexp 1 0>;
+			default-state = "off";
+		};
+	};
+};
+
+&mcu_i2c0 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	/*
+	 * TCA6416: Linux's pca953x driver, built in; a 16-line gpiochip.
+	 * Lines 0-7 are P00-P07, 8-15 P10-P17.
+	 */
+	private_pexp: gpio@20 {
+		compatible = "ti,tca6416";
+		reg = <0x20>;
+		gpio-controller;
+		#gpio-cells = <2>;
+		gpio-line-names = "EXP2_RESETn", "LED_STATUS", "", "", "", "", "", "",
+				  "", "", "", "", "", "", "", "";
+	};
+
+	/* RX8130: Linux's rtc-ds1307 driver (module), /dev/rtcN */
+	rtc@32 {
+		compatible = "epson,rx8130";
+		reg = <0x32>;
+	};
+};
+
+&mcu_i2c1 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	/*
+	 * TCA6408: Linux's pca953x driver, an 8-line gpiochip, lines 0-7
+	 * P0-P7. At probe the driver drives its reset line (TCA6416 P00)
+	 * to take the TCA6408 out of reset.
+	 */
+	private_pexp2: gpio@20 {
+		compatible = "ti,tca6408";
+		reg = <0x20>;
+		gpio-controller;
+		#gpio-cells = <2>;
+		reset-gpios = <&private_pexp 0 1>;
+		gpio-line-names = "PWR_EN", "PWR_PG", "RTC2_INTn", "", "", "", "", "";
+
+		/* The TPS62872's EN on P0: held high, the supply on */
+		pwr-en-hog {
+			gpio-hog;
+			gpios = <0 0>;
+			output-high;
+			line-name = "private-pwr-en";
+		};
+	};
+};

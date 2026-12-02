@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# IO_ONLY_PLUS_DDR (run with -global ti-dmsc.lpm-mode=2 -machine wake-pads=w47): the wake pad armed as TI's SDK page says
+# (WKUP_PADCONFIG_47 = 0x20050180, MCU_MCAN0_RX), deep suspend, the pad raised from outside by sleep-qmp.py
+Hit any key	\n
+=> 	setenv mmcdev 0; setenv bootpart 0:1; setenv dorprocboot 0; setenv name_overlays; boot\n
+~ # 	D=devmem; command -v devmem >/dev/null || D="busybox devmem"; $D 0x4301C0BC 32 0x20050180; p=$($D 0x4301C0BC 32); echo pad=$p; [ "$p" = 0x20050180 ] && echo C$((1))=SET || echo C$((1))=FAIL\n
+C1=	
+~ # 	echo N > /sys/module/printk/parameters/console_suspend; echo 1 > /sys/power/pm_debug_messages; echo C$((7))=VERBOSE\n
+C7=VERBOSE	
+~ # 	echo deep > /sys/power/mem_sleep; echo C$((3))=ARMED; echo mem > /sys/power/state; echo C$((4))=rc$?\n
+C3=ARMED	
+C4=rc0	
+~ # 	dmesg | grep -E "PM: suspend|Disabling non-boot|Enabling non-boot|CPU[0-9] is up" | tail -24; dmesg | grep -q "PM: suspend exit" && echo C$((5))=PASS || echo C$((5))=FAIL\n
+C5=	
+~ # 	o=$(cat /sys/devices/system/cpu/online); echo online=$o; [ "$o" = 0-7 ] && echo C$((6))=PASS || echo C$((6))=FAIL\n
+C6=	
+~ # 	echo ok=$(cat /sys/power/suspend_stats/success) fail=$(cat /sys/power/suspend_stats/fail); [ "$(cat /sys/power/suspend_stats/success)" = 1 ] && echo C$((8))=PASS || echo C$((8))=FAIL\n
+C8=	
+~ # 	

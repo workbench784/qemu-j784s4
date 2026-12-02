@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Independent functional check: the A72 generic counter is the GTC
+# (TRM 6.2.2.7: the GTC's 64-bit time feeds the A72 CNTVALUEB bus; 12.9.1.2.2:
+# EN starts and stops the counter, a value loaded while disabled is counted
+# from).  Typed line by line into TI's Linux on an initramfs with TI's devmem2
+# (tools/mkinitramfs.py --prog /bin/busybox --prog /usr/bin/devmem2), e.g.
+#   INITRD=<that cpio> INPUT=<this file> TIMEOUT=300 tools/run-j784s4.sh
+# Lines starting with # are shell comments.  Each case echoes C<n>=PASS/FAIL.
+dmesg | grep -E 'psci|arch_timer'; echo C$((20))=LOGGED
+d=/usr/bin/devmem2; rd() { $d $1 w | tail -1 | sed 's/.*: //'; }; echo cntcr=$(rd 0xA90000) cntfid0=$(rd 0xA90020) lo=$(rd 0xA90008)
+# C9: with GTC CNTCR.EN=0 Linux's clock stands still
+$d 0xA90000 w 2 >/dev/null; a=$(cut -d' ' -f1 /proc/uptime); i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done; b=$(cut -d' ' -f1 /proc/uptime); $d 0xA90000 w 3 >/dev/null; echo uptime=$a,$b; [ "$a" = "$b" ] && echo C$((9))=PASS || echo C$((9))=FAIL
+# C10: +2e9 ticks loaded into the stopped GTC (10 s at 200 MHz) make Linux's uptime jump by 10 s
+a=$(cut -d' ' -f1 /proc/uptime); $d 0xA90000 w 2 >/dev/null; lo=$(rd 0xA90008); hi=$(rd 0xA9000C); v=$(( ((hi << 32) | lo) + 2000000000 )); $d 0xA9000C w $((v >> 32)) >/dev/null; $d 0xA90008 w $((v & 0xFFFFFFFF)) >/dev/null; $d 0xA90000 w 3 >/dev/null; b=$(cut -d' ' -f1 /proc/uptime); d2=$(( ${b%.*} - ${a%.*} )); echo uptime=$a,$b jump=$d2; [ $d2 -ge 9 ] && [ $d2 -le 12 ] && echo C$((10))=PASS || echo C$((10))=FAIL
+echo C$((21))=DONE

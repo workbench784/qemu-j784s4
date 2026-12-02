@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Generate the J784S4 sub-CBASS target table (ti-j784s4-unmodelled).
+
+Reads the split TRM appendix 20250628, sheets 005 (target firewalls) and
+006 (channelized target firewalls): one row per protected target
+interface, with the CBASS that holds the firewall (column IP) and the
+interface's Start/End Address. For the sub-CBASSes in CBASSES below (the
+ones whose _ERR null-error logger the catch-all feeds by this table) it
+writes every such address range, sorted, with the CBASS's index; the
+catch-all gives a hole to a sub-CBASS when the TRM regions on both sides
+of it are targets of that CBASS (hw/arm/ti-j784s4-unmodelled.c,
+hole_sub_cbass()).
+
+Windows: the NAVSS0 VIRTSS data CBASS's channelized firewall rows (IP
+NAVSS512J7AM_VIRTSS_DATA_CBASS, interfaces AC_SLV<p>__MEM<n>) give the
+address windows of each of its slave ports AC_SLV<p>. Where every
+sub-CBASS target inside a port's windows is a target of one CBASS of
+CBASSES, the port is that CBASS's and its windows are written to
+j784s4_cbass_windows[]: a hole inside one is that CBASS's null error
+(AC_SLV0: PULSAR0_MEM_CBASS0, AC_SLV2: PULSAR1_MEM_CBASS0).
+
+Left out: MAIN_CBASS0, MCU_CBASS0, WKUP_CBASS0 (the catch-all's own
+domain rule), the NAVSS/SMS/MSMC/DMPAC/VPAC interconnects (no _ERR block
+in TRM Tables 2-1 to 2-3), and CBASS_DEBUG0 and
+PULSAR1_PERIPH_SWITCH_CBASS0 (no row of the sheets names them in column
+IP, so they have no targets to place a hole by).
+
+Usage: ti-j784s4-cbass-targets.py APPENDIX_SPLIT_DIR \
+           > hw/arm/ti-j784s4-cbass-targets.c.inc
+(APPENDIX_SPLIT_DIR: the TRM split's
+j784s4-appendix-public-20250628)
+"""
+import glob
+import hashlib
+import os
+import re
+import sys
+
+# appendix IP column -> the catch-all's error block (j784s4_cbass_err_x[])
+CBASSES = [
+    ("CBASS_INFRA_NON_SAFE0", "cbass-infra-non-safe0-err"),
+    ("CBASS_AC_CFG0", "cbass-ac-cfg0-err"),
+    ("CBASS_DATADEBUG0", "cbass-datadebug0-err"),
+    ("CBASS_CSI0", "cbass-csi0-err"),
+    ("CBASS_HC_CFG0", "cbass-hc-cfg0-err"),
+    ("CBASS_RC0", "cbass-rc0-err"),
+    ("CBASS_RC_CFG0", "cbass-rc-cfg0-err"),
+    ("CBASS_IPPHY0", "cbass-ipphy0-err"),
+    ("PULSAR0_MEM_CBASS0", "pulsar0-mem-cbass0-err"),
+    ("PULSAR0_SLV_CBASS0", "pulsar0-slv-cbass0-err"),
+    ("CBASS_IPPHY_SAFE0", "cbass-ipphy-safe0-err"),
+    ("CBASS_AC_CFG_NONSAFE0", "cbass-ac-cfg-nonsafe0-err"),
+    ("PULSAR1_MEM_CBASS0", "pulsar1-mem-cbass0-err"),
+    ("CBASS_HC2_0", "cbass-hc2-0-err"),
+    ("CBASS_AC_NONSAFE0", "cbass-ac-nonsafe0-err"),
+]
+VIRTSS = "NAVSS512J7AM_VIRTSS_DATA_CBASS"
+SHEETS = ("005-target-firewalls", "006-channelized-target-firewalls")
+
+
+def rows(split):
+    h = hashlib.sha256()
+    out = []
+    for sheet in SHEETS:
+        for path in sorted(glob.glob(os.path.join(split, sheet, "*.md"))):
+            if os.path.basename(path).startswith("index"):
+                continue
+            hdr = None
+            for line in open(path, encoding="utf-8"):
+                if not line.startswith("| "):
+                    continue
+                c = [x.strip() for x in line.strip().strip("|").split("|")]
+                if c[0] == "IP":
+                    hdr = c
+                    continue
+                if hdr is None or len(c) != len(hdr):
+                    sys.exit("%s: odd row %r" % (path, line))
+                h.update(line.encode())
+                d = dict(zip(hdr, c))
+                out.append((int(d["Start Address"], 16),
+                            int(d["End Address"], 16), d["IP"],
+                            d["Instance"], d["Interface"]))
+    return out, h.hexdigest()
+
+
+def windows(allrows, idx):
+    """[(lo, hi, cbass index, interface)] of the VIRTSS ports whose
+    windows hold targets of one CBASS of CBASSES only, sorted."""
+    ports = {}
+    for lo, hi, ip, inst, itf in allrows:
+        m = re.match(r"(AC_SLV\d+)__MEM\d+$", itf)
+        if ip == VIRTSS and m:
+            ports.setdefault(m.group(1), []).append((lo, hi, itf))
+    out = []
+    for port, wins in sorted(ports.items()):
+        owners = {idx[ip] for tlo, thi, ip, _, _ in allrows if ip in idx
+                  for lo, hi, _ in wins if tlo <= hi and thi >= lo}
+        if len(owners) == 1:
+            c = owners.pop()
+            out += [(lo, hi, c, itf) for lo, hi, itf in wins]
+    return sorted(out)
+
+
+def main():
+    split = sys.argv[1]
+    idx = {ip: i for i, (ip, _) in enumerate(CBASSES)}
+    allrows, digest = rows(split)
+    seen = {r[2] for r in allrows}
+    for ip, _ in CBASSES:
+        if ip not in seen:
+            sys.exit("no target of " + ip)
+    out = sorted({(lo, hi, idx[ip], inst, itf)
+                  for lo, hi, ip, inst, itf in allrows if ip in idx})
+    for lo, hi, _, inst, _ in out:
+        if hi < lo:
+            sys.exit("range of " + inst)
+    print("/* SPDX-License-Identifier: GPL-2.0-or-later */")
+    print("/* Generated by scripts/ti-j784s4-cbass-targets.py: do not edit. */")
+    print("/*")
+    print(" * The sub-CBASSes' target interfaces: TRM SPRUJ52E appendix"
+          " 20250628,")
+    print(" * sheets 005-target-firewalls and"
+          " 006-channelized-target-firewalls")
+    print(" * (columns IP, Start Address, End Address), rows SHA-256")
+    print(" * %s." % digest)
+    print(" */")
+    print("static const TIJ784S4CbassSub j784s4_cbass_subs[] = {")
+    for ip, err in CBASSES:
+        print('    { "%s_ERR", "%s" },' % (ip, err))
+    print("};")
+    print()
+    print("static const TIJ784S4CbassTarget j784s4_cbass_targets[] = {")
+    for lo, hi, i, inst, itf in out:
+        print("    { 0x%010xULL, 0x%010xULL, %2d }, /* %s %s */"
+              % (lo, hi, i, inst, itf))
+    print("};")
+    print()
+    win = windows(allrows, idx)
+    print("static const TIJ784S4CbassTarget j784s4_cbass_windows[] = {")
+    for lo, hi, i, port in win:
+        print("    { 0x%010xULL, 0x%010xULL, %2d }, /* %s %s */"
+              % (lo, hi, i, CBASSES[i][0], port))
+    print("};")
+    sys.stderr.write("%d ranges, %d CBASSes, %d windows\n"
+                     % (len(out), len(CBASSES), len(win)))
+
+
+main()

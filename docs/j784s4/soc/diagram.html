@@ -1,0 +1,1970 @@
+<!-- SPDX-License-Identifier: GPL-2.0-or-later -->
+<!-- Generated; do not edit. -->
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>J784S4 in QEMU: SoC block diagram by emulation status</title>
+<style>
+body { font-family: sans-serif; margin: 16px; color: #111; background: #fff; }
+h1 { font-size: 1.4em; } h2 { font-size: 1.15em; margin-top: 2em; }
+.meta { font-size: 0.9em; color: #333; }
+.legend span.sw { display: inline-block; width: 1.4em; height: 0.9em;
+  border: 1px solid #555; vertical-align: middle; margin-right: 0.3em; }
+.legend li { margin: 0.2em 0; list-style: none; }
+.scroll { overflow-x: auto; border: 1px solid #ccc; }
+svg text { font-family: sans-serif; font-size: 11px; fill: #111; }
+svg .soc { fill: #f4f7fb; stroke: #234; stroke-width: 2; }
+svg .dom { fill: #fff; stroke: #678; stroke-width: 1.5; }
+svg .soctitle { font-size: 16px; font-weight: bold; }
+svg .domtitle { font-size: 13px; font-weight: bold; }
+svg .grp { font-size: 10px; font-style: italic; fill: #456; }
+svg .wire { fill: none; stroke-width: 1.6; opacity: 0.9; }
+svg .halo { fill: none; stroke: #fff; stroke-width: 4; opacity: 0.8; }
+table { border-collapse: collapse; font-size: 0.85em; margin-top: 0.8em; }
+td, th { border: 1px solid #bbb; padding: 2px 6px; vertical-align: top; text-align: left; }
+svg a { cursor: pointer; }
+svg a:hover rect, svg a:focus rect { stroke: #000; stroke-width: 2.5; }
+.info { display: none; position: fixed; left: 0; right: 0; bottom: 0; z-index: 10;
+  max-height: 45vh; overflow: auto; background: #fffdf0; border-top: 3px solid #234;
+  box-shadow: 0 -3px 12px rgba(0,0,0,0.25); padding: 10px 16px 14px; font-size: 0.95em; }
+.info:target { display: block; }
+.info h3 { margin: 0 0 0.3em; font-size: 1.05em; }
+.info p { margin: 0.25em 0; max-width: 60em; }
+.info .x { float: right; font-size: 1.3em; text-decoration: none; padding: 0 0.3em; }
+.info .src { font-size: 0.85em; color: #444; }
+.st { padding: 0 0.35em; border: 1px solid #888; border-radius: 3px; font-size: 0.85em; }
+ul.blist { padding-left: 1.1em; margin: 0.4em 0 1em; }
+ul.blist li { margin: 0.3em 0; max-width: 62em; }
+ul.blist .gap { color: #333; }
+details { margin-top: 0.6em; } summary { cursor: pointer; color: #234; }
+@media (max-width: 600px) { body { margin: 8px; } table { font-size: 0.75em; } }
+</style></head><body>
+<h1>TI J784S4 (TDA4VH) in QEMU: what is emulated</h1>
+<p class="meta">Each block of the SoC, coloured by the state of its model in QEMU, with the board parts of each QEMU machine around it. Hover over a block for what it does; click or tap it for a panel (the lists under each diagram say the same without hovering). The TRM is TI's J784S4 TRM (SPRUJ52).</p>
+<ul class="legend">
+<li><span class="sw" style="background:#7fd17f"></span><b>implemented</b>: complete to TI&#x27;s documents: every register, field and function TI gives (12 SoC blocks)</li>
+<li><span class="sw" style="background:#f6d36b"></span><b>partial</b>: modelled, but not yet complete to TI&#x27;s documents or not yet reviewed against them (60 SoC blocks)</li>
+<li><span class="sw" style="background:#f3a96b"></span><b>stubbed-planned</b>: a well-made stub, with more work planned (0 SoC blocks)</li>
+<li><span class="sw" style="background:#c3a6e0"></span><b>stubbed-final</b>: a well-made stub, meant to stay one (0 SoC blocks)</li>
+<li><span class="sw" style="background:#d0d0d0"></span><b>unsupported</b>: not modelled (9 SoC blocks)</li>
+<li>Green only for a block complete to TI's documents; orange or violet for a well-made stub; yellow for every other modelled block; grey for not modelled.</li>
+<li><span class="sw" style="border-style:dashed"></span>dashed outline: not yet merged into the model; a thick outline marks a block a board part of that machine hangs off.</li>
+</ul>
+<p>Contents: <a href="#j784s4-evm">j784s4-evm</a>, <a href="#am69-sk">am69-sk</a>, <a href="#aquila-am69">aquila-am69</a>, <a href="#j742s2-evm">j742s2-evm</a>, <a href="#blocks">all SoC blocks</a>.</p>
+<h2 id="j784s4-evm">Machine j784s4-evm (TI&#x27;s J784S4 EVM)</h2>
+<p> Board parts: 1 implemented, 11 partial, 0 stubbed-planned, 0 stubbed-final, 1 unsupported.</p>
+<div class="scroll">
+<svg xmlns="http://www.w3.org/2000/svg" style="width:100%;max-width:2314px;height:auto" viewBox="0 0 2314 1114" role="img" aria-label="j784s4-evm (TI&#x27;s J784S4 EVM)">
+<rect x="370" y="10" width="1574" height="1094" rx="8" class="soc"/>
+<text x="384" y="34" class="soctitle">TI J784S4 (TDA4VH) SoC, as modelled in QEMU</text>
+<rect x="384" y="46" width="984" height="744" rx="6" class="dom"/>
+<text x="396" y="66" class="domtitle">MAIN domain</text>
+<text x="396" y="87" class="grp">Compute</text>
+<a href="#i-a72_c0"><g class="blk"><title>A72 cluster 0 (4 x Cortex-A72): partial. Four Cortex-A72 application cores with MMU, EL3/EL2 and PMU; run Linux or the hypervisor.</title>
+<rect x="396" y="102" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="471" y="122.5" text-anchor="middle">A72 cluster 0 (4 x</text>
+<text x="471" y="135.5" text-anchor="middle">Cortex-A72)</text>
+</g></a>
+<a href="#i-a72_c1"><g class="blk"><title>A72 cluster 1 (4 x Cortex-A72): partial. The other four A72 cores.</title>
+<rect x="558" y="102" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="633" y="122.5" text-anchor="middle">A72 cluster 1 (4 x</text>
+<text x="633" y="135.5" text-anchor="middle">Cortex-A72)</text>
+</g></a>
+<a href="#i-gic"><g class="blk"><title>GICv3 (GIC-500): partial. Interrupt controller of the A72s: distributor, redistributors, CPU interfaces with virtualization.</title>
+<rect x="720" y="102" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="795" y="129.0" text-anchor="middle">GICv3 (GIC-500)</text>
+</g></a>
+<a href="#i-gic_its"><g class="blk"><title>GIC ITS, GICC/GICH/GICV: unsupported. Turns PCIe message interrupts (MSI) into GIC LPIs; also used to give guests MSIs.</title>
+<rect x="882" y="102" width="150" height="46" rx="4" fill="#d0d0d0" stroke="#555" stroke-width="1"/>
+<text x="957" y="122.5" text-anchor="middle">GIC ITS,</text>
+<text x="957" y="135.5" text-anchor="middle">GICC/GICH/GICV</text>
+</g></a>
+<a href="#i-arch_timer"><g class="blk"><title>Architectural timers: partial. Per-core generic timers: physical, virtual and hypervisor (CNTHP).</title>
+<rect x="1044" y="102" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1119" y="129.0" text-anchor="middle">Architectural timers</text>
+</g></a>
+<a href="#i-main_r5f"><g class="blk"><title>MAIN R5FSS0-2 (6 x R5F): partial. Six real-time R5F cores in three clusters, for TI&#x27;s MAIN-domain firmware.</title>
+<rect x="1206" y="102" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1281" y="122.5" text-anchor="middle">MAIN R5FSS0-2 (6 x</text>
+<text x="1281" y="135.5" text-anchor="middle">R5F)</text>
+</g></a>
+<a href="#i-r5f_lockstep"><g class="blk"><title>R5F cluster lockstep: partial. Runs a cluster&#x27;s two R5Fs in lockstep, comparing them for safety.</title>
+<rect x="396" y="160" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="471" y="187.0" text-anchor="middle">R5F cluster lockstep</text>
+</g></a>
+<a href="#i-c7x"><g class="blk"><title>C7x/C71 DSPs (4 x C7120): partial. Four C7x DSPs with matrix accelerators, for vision and AI.</title>
+<rect x="558" y="160" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="633" y="180.5" text-anchor="middle">C7x/C71 DSPs (4 x</text>
+<text x="633" y="193.5" text-anchor="middle">C7120)</text>
+</g></a>
+<a href="#i-gpu"><g class="blk"><title>GPU: unsupported. 3D graphics core.</title>
+<rect x="720" y="160" width="150" height="46" rx="4" fill="#d0d0d0" stroke="#555" stroke-width="1"/>
+<text x="795" y="187.0" text-anchor="middle">GPU</text>
+</g></a>
+<a href="#i-vpu"><g class="blk"><title>Video codec (VPU): unsupported. Hardware video encode and decode.</title>
+<rect x="882" y="160" width="150" height="46" rx="4" fill="#d0d0d0" stroke="#555" stroke-width="1"/>
+<text x="957" y="187.0" text-anchor="middle">Video codec (VPU)</text>
+</g></a>
+<a href="#i-clec"><g class="blk"><title>CLEC (compute cluster): partial. Routes SoC events into the C7x cluster&#x27;s interrupt inputs.</title>
+<rect x="1044" y="160" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1119" y="187.0" text-anchor="middle">CLEC (compute cluster)</text>
+</g></a>
+<a href="#i-cc_cfg"><g class="blk"><title>COMPUTE_CLUSTER CC: partial. Compute cluster control and self-test registers.</title>
+<rect x="1206" y="160" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1281" y="187.0" text-anchor="middle">COMPUTE_CLUSTER CC</text>
+</g></a>
+<text x="396" y="235" class="grp">Memory</text>
+<a href="#i-ddr"><g class="blk"><title>DDR (2 GB default, EVM): partial. Main DRAM: 2 GB on the EVM.</title>
+<rect x="396" y="250" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="471" y="270.5" text-anchor="middle">DDR (2 GB default,</text>
+<text x="471" y="283.5" text-anchor="middle">EVM)</text>
+</g></a>
+<a href="#i-ddrss"><g class="blk"><title>DDRSS0-3 controllers: partial. LPDDR4 controllers and PHYs: init, training, refresh, ECC.</title>
+<rect x="558" y="250" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="633" y="277.0" text-anchor="middle">DDRSS0-3 controllers</text>
+</g></a>
+<a href="#i-msmc"><g class="blk"><title>MSMC SRAM 8 MB: partial. 8 MB on-chip shared SRAM, partly usable as L3 cache.</title>
+<rect x="720" y="250" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="795" y="277.0" text-anchor="middle">MSMC SRAM 8 MB</text>
+</g></a>
+<text x="396" y="325" class="grp">Interconnect, DMA and system</text>
+<a href="#i-main_navss"><g class="blk"><title>MAIN NAVSS: partial. Navigator subsystem: packet DMA, rings, interrupt aggregation for Ethernet and peripherals.</title>
+<rect x="396" y="340" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="471" y="367.0" text-anchor="middle">MAIN NAVSS</text>
+</g></a>
+<a href="#i-main_udmap"><g class="blk"><title>main_udmap (UDMA-P): partial. Main DMA engine: CPSW9G packet DMA, memcpy for OSPI reads.</title>
+<rect x="558" y="340" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="633" y="367.0" text-anchor="middle">main_udmap (UDMA-P)</text>
+</g></a>
+<a href="#i-main_ringacc"><g class="blk"><title>main_ringacc: partial. Hardware ring queues that pass DMA descriptors between software and DMA.</title>
+<rect x="720" y="340" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="795" y="367.0" text-anchor="middle">main_ringacc</text>
+</g></a>
+<a href="#i-main_inta"><g class="blk"><title>INTA (main_udmass_inta): partial. Aggregates DMA and ring events into interrupts for the GIC.</title>
+<rect x="882" y="340" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="957" y="360.5" text-anchor="middle">INTA</text>
+<text x="957" y="373.5" text-anchor="middle">(main_udmass_inta)</text>
+</g></a>
+<a href="#i-main_intr"><g class="blk"><title>INTR: main GPIO + NAVSS routers: implemented. Interrupt routers: steer GPIO and NAVSS events to GIC lines, set by TISCI.</title>
+<rect x="1044" y="340" width="150" height="46" rx="4" fill="#7fd17f" stroke="#555" stroke-width="1"/>
+<text x="1119" y="360.5" text-anchor="middle">INTR: main GPIO +</text>
+<text x="1119" y="373.5" text-anchor="middle">NAVSS routers</text>
+</g></a>
+<a href="#i-bcdma"><g class="blk"><title>BCDMA (CSI): partial. Block-copy DMA for camera (CSI) data.</title>
+<rect x="1206" y="340" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1281" y="367.0" text-anchor="middle">BCDMA (CSI)</text>
+</g></a>
+<a href="#i-main_secproxy"><g class="blk"><title>Secure proxy (main): partial. Message channels to the system firmware: every TISCI call goes through it.</title>
+<rect x="396" y="398" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="471" y="425.0" text-anchor="middle">Secure proxy (main)</text>
+</g></a>
+<a href="#i-mailbox"><g class="blk"><title>Mailboxes 0-11: partial. Hardware mailboxes for messages between A72, R5 and DSP cores.</title>
+<rect x="558" y="398" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="633" y="425.0" text-anchor="middle">Mailboxes 0-11</text>
+</g></a>
+<a href="#i-spinlock"><g class="blk"><title>HW spinlock (256): partial. 256 hardware locks shared between cores.</title>
+<rect x="720" y="398" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="795" y="425.0" text-anchor="middle">HW spinlock (256)</text>
+</g></a>
+<a href="#i-gtc"><g class="blk"><title>GTC (timebase counter): partial. Global timebase counter feeding every core&#x27;s architectural timer.</title>
+<rect x="882" y="398" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="957" y="425.0" text-anchor="middle">GTC (timebase counter)</text>
+</g></a>
+<a href="#i-main_pll_psc"><g class="blk"><title>MAIN PLLs and PSC: partial. Clock PLLs and the power/sleep controller that switches power domains.</title>
+<rect x="1044" y="398" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1119" y="425.0" text-anchor="middle">MAIN PLLs and PSC</text>
+</g></a>
+<a href="#i-main_ctrl_mmr"><g class="blk"><title>CTRL_MMR0 (pinmux, lane sel.): partial. System control registers: pinmux, SERDES lane mux, clock selects.</title>
+<rect x="1206" y="398" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1281" y="418.5" text-anchor="middle">CTRL_MMR0 (pinmux,</text>
+<text x="1281" y="431.5" text-anchor="middle">lane sel.)</text>
+</g></a>
+<a href="#i-esm_main"><g class="blk"><title>ESM (main): partial. Error signalling module: collects hardware errors, raises interrupts and the error pin.</title>
+<rect x="396" y="456" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="471" y="483.0" text-anchor="middle">ESM (main)</text>
+</g></a>
+<a href="#i-cbass_err"><g class="blk"><title>CBASS null-error loggers (MAIN, MCU, WKUP): partial. Capture the first access to an unmapped hole: address, Route ID, Priv ID, direction; raise its interrupt.</title>
+<rect x="558" y="456" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="633" y="470.0" text-anchor="middle">CBASS null-error</text>
+<text x="633" y="483.0" text-anchor="middle">loggers (MAIN, MCU,</text>
+<text x="633" y="496.0" text-anchor="middle">WKUP)</text>
+</g></a>
+<text x="396" y="531" class="grp">Peripherals</text>
+<a href="#i-main_uart8"><g class="blk"><title>main_uart8 (EVM console): implemented. 16550-type UART with TI&#x27;s extras; the EVM&#x27;s console.</title>
+<rect x="396" y="546" width="150" height="46" rx="4" fill="#7fd17f" stroke="#000" stroke-width="3"/>
+<text x="471" y="566.5" text-anchor="middle">main_uart8 (EVM</text>
+<text x="471" y="579.5" text-anchor="middle">console)</text>
+</g></a>
+<a href="#i-main_uarts"><g class="blk"><title>main_uart0-7, 9: implemented. The other MAIN UARTs.</title>
+<rect x="558" y="546" width="150" height="46" rx="4" fill="#7fd17f" stroke="#555" stroke-width="1"/>
+<text x="633" y="573.0" text-anchor="middle">main_uart0-7, 9</text>
+</g></a>
+<a href="#i-main_i2c"><g class="blk"><title>main_i2c0-6: implemented. I2C controllers for board devices (expanders, sensors).</title>
+<rect x="720" y="546" width="150" height="46" rx="4" fill="#7fd17f" stroke="#000" stroke-width="3"/>
+<text x="795" y="573.0" text-anchor="middle">main_i2c0-6</text>
+</g></a>
+<a href="#i-main_spi"><g class="blk"><title>main_spi0-7 (McSPI): partial. SPI masters.</title>
+<rect x="882" y="546" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="957" y="573.0" text-anchor="middle">main_spi0-7 (McSPI)</text>
+</g></a>
+<a href="#i-main_gpio"><g class="blk"><title>main_gpio0/2/4/6: partial. GPIO banks with edge interrupts.</title>
+<rect x="1044" y="546" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1119" y="573.0" text-anchor="middle">main_gpio0/2/4/6</text>
+</g></a>
+<a href="#i-main_mcan"><g class="blk"><title>main_mcan0-17 (CAN FD): partial. CAN FD controllers.</title>
+<rect x="1206" y="546" width="150" height="46" rx="4" fill="#f6d36b" stroke="#000" stroke-width="3"/>
+<text x="1281" y="573.0" text-anchor="middle">main_mcan0-17 (CAN FD)</text>
+</g></a>
+<a href="#i-main_timer"><g class="blk"><title>main_timer0-19: implemented. General-purpose timers with compare, capture, PWM, the 1 ms tick and cascading. Not yet merged into the model.</title>
+<rect x="396" y="604" width="150" height="46" rx="4" fill="#7fd17f" stroke="#555" stroke-width="1" stroke-dasharray="5 3"/>
+<text x="471" y="631.0" text-anchor="middle">main_timer0-19</text>
+</g></a>
+<a href="#i-main_rti"><g class="blk"><title>RTI watchdog0-18: partial. Windowed watchdogs (RTI).</title>
+<rect x="558" y="604" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="633" y="631.0" text-anchor="middle">RTI watchdog0-18</text>
+</g></a>
+<a href="#i-sdhci0"><g class="blk"><title>MMCSD0 (eMMC host): partial. eMMC host controller (8-bit, HS200/HS400).</title>
+<rect x="720" y="604" width="150" height="46" rx="4" fill="#f6d36b" stroke="#000" stroke-width="3"/>
+<text x="795" y="631.0" text-anchor="middle">MMCSD0 (eMMC host)</text>
+</g></a>
+<a href="#i-sdhci1"><g class="blk"><title>MMCSD1 (SD host): partial. SD card host controller.</title>
+<rect x="882" y="604" width="150" height="46" rx="4" fill="#f6d36b" stroke="#000" stroke-width="3"/>
+<text x="957" y="631.0" text-anchor="middle">MMCSD1 (SD host)</text>
+</g></a>
+<a href="#i-cpsw9g"><g class="blk"><title>CPSW9G (8 ports): partial. 8-port Ethernet switch with ALE.</title>
+<rect x="1044" y="604" width="150" height="46" rx="4" fill="#f6d36b" stroke="#000" stroke-width="3"/>
+<text x="1119" y="631.0" text-anchor="middle">CPSW9G (8 ports)</text>
+</g></a>
+<a href="#i-cpsw2g_main"><g class="blk"><title>CPSW2G (main_cpsw1): partial. One-port Ethernet switch in MAIN.</title>
+<rect x="1206" y="604" width="150" height="46" rx="4" fill="#f6d36b" stroke="#000" stroke-width="3"/>
+<text x="1281" y="631.0" text-anchor="middle">CPSW2G (main_cpsw1)</text>
+</g></a>
+<a href="#i-main_cpts"><g class="blk"><title>main_cpts: unsupported. PTP time-sync timestamping for CPSW9G.</title>
+<rect x="396" y="662" width="150" height="46" rx="4" fill="#d0d0d0" stroke="#555" stroke-width="1"/>
+<text x="471" y="689.0" text-anchor="middle">main_cpts</text>
+</g></a>
+<a href="#i-serdes2"><g class="blk"><title>SERDES2 (WIZ + Torrent): partial. Multi-protocol SERDES; QSGMII lanes for the EVM&#x27;s CPSW9G ports 5-8.</title>
+<rect x="558" y="662" width="150" height="46" rx="4" fill="#f6d36b" stroke="#000" stroke-width="3"/>
+<text x="633" y="682.5" text-anchor="middle">SERDES2 (WIZ +</text>
+<text x="633" y="695.5" text-anchor="middle">Torrent)</text>
+</g></a>
+<a href="#i-serdes014"><g class="blk"><title>SERDES0, 1, 4 (WIZ + Torrent): partial. SERDES 0, 1, 4.</title>
+<rect x="720" y="662" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="795" y="682.5" text-anchor="middle">SERDES0, 1, 4 (WIZ +</text>
+<text x="795" y="695.5" text-anchor="middle">Torrent)</text>
+</g></a>
+<a href="#i-ufs"><g class="blk"><title>UFS: unsupported. UFS flash storage host.</title>
+<rect x="882" y="662" width="150" height="46" rx="4" fill="#d0d0d0" stroke="#555" stroke-width="1"/>
+<text x="957" y="689.0" text-anchor="middle">UFS</text>
+</g></a>
+<a href="#i-pcie"><g class="blk"><title>PCIe: unsupported. PCIe root complexes.</title>
+<rect x="1044" y="662" width="150" height="46" rx="4" fill="#d0d0d0" stroke="#555" stroke-width="1"/>
+<text x="1119" y="689.0" text-anchor="middle">PCIe</text>
+</g></a>
+<a href="#i-usb"><g class="blk"><title>USB: unsupported. USB controllers.</title>
+<rect x="1206" y="662" width="150" height="46" rx="4" fill="#d0d0d0" stroke="#555" stroke-width="1"/>
+<text x="1281" y="689.0" text-anchor="middle">USB</text>
+</g></a>
+<a href="#i-display"><g class="blk"><title>DSS, DSI, DP, CSI-2: unsupported. Display subsystem, DSI/DP outputs, CSI-2 camera inputs.</title>
+<rect x="396" y="720" width="150" height="46" rx="4" fill="#d0d0d0" stroke="#555" stroke-width="1"/>
+<text x="471" y="747.0" text-anchor="middle">DSS, DSI, DP, CSI-2</text>
+</g></a>
+<a href="#i-mcasp"><g class="blk"><title>McASP: unsupported. Audio serial ports.</title>
+<rect x="558" y="720" width="150" height="46" rx="4" fill="#d0d0d0" stroke="#555" stroke-width="1"/>
+<text x="633" y="747.0" text-anchor="middle">McASP</text>
+</g></a>
+<rect x="1432" y="46" width="498" height="654" rx="6" class="dom"/>
+<text x="1444" y="66" class="domtitle">MCU domain</text>
+<text x="1444" y="87" class="grp">Compute and memory</text>
+<a href="#i-mcu_r5f"><g class="blk"><title>MCU R5FSS0 (2 x R5F): partial. Two R5F cores; core 0 runs TI&#x27;s R5 SPL, the first boot stage.</title>
+<rect x="1444" y="102" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1519" y="129.0" text-anchor="middle">MCU R5FSS0 (2 x R5F)</text>
+</g></a>
+<a href="#i-mcu_vim"><g class="blk"><title>MCU R5FSS0 VIM: implemented. Interrupt controller of the MCU R5 cores.</title>
+<rect x="1606" y="102" width="150" height="46" rx="4" fill="#7fd17f" stroke="#555" stroke-width="1"/>
+<text x="1681" y="129.0" text-anchor="middle">MCU R5FSS0 VIM</text>
+</g></a>
+<a href="#i-mcu_rat"><g class="blk"><title>MCU R5FSS0 RAT: partial. Maps the R5&#x27;s 32-bit addresses onto the 64-bit SoC map.</title>
+<rect x="1768" y="102" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1843" y="129.0" text-anchor="middle">MCU R5FSS0 RAT</text>
+</g></a>
+<a href="#i-mcu_sram"><g class="blk"><title>MCU SRAM 1 MB: partial. 1 MB on-chip SRAM in the MCU domain.</title>
+<rect x="1444" y="160" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1519" y="187.0" text-anchor="middle">MCU SRAM 1 MB</text>
+</g></a>
+<text x="1444" y="235" class="grp">NAVSS and system</text>
+<a href="#i-mcu_udmap"><g class="blk"><title>MCU NAVSS: mcu_udmap: partial. MCU-domain packet DMA, for CPSW2G Ethernet.</title>
+<rect x="1444" y="250" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1519" y="277.0" text-anchor="middle">MCU NAVSS: mcu_udmap</text>
+</g></a>
+<a href="#i-mcu_ringacc"><g class="blk"><title>mcu_ringacc: partial. MCU-domain ring queues for that DMA.</title>
+<rect x="1606" y="250" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1681" y="277.0" text-anchor="middle">mcu_ringacc</text>
+</g></a>
+<a href="#i-mcu_secproxy"><g class="blk"><title>MCU + SA3 secure proxies: partial. Secure proxies to TIFS used by the R5 boot chain.</title>
+<rect x="1768" y="250" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1843" y="270.5" text-anchor="middle">MCU + SA3 secure</text>
+<text x="1843" y="283.5" text-anchor="middle">proxies</text>
+</g></a>
+<a href="#i-sa2ul"><g class="blk"><title>SA2UL (TRNG only): partial. Crypto accelerator; here only its random number generator.</title>
+<rect x="1444" y="308" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1519" y="335.0" text-anchor="middle">SA2UL (TRNG only)</text>
+</g></a>
+<a href="#i-mcu_pll"><g class="blk"><title>MCU PLLs: partial. MCU-domain clock PLLs.</title>
+<rect x="1606" y="308" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1681" y="335.0" text-anchor="middle">MCU PLLs</text>
+</g></a>
+<a href="#i-mcu_ctrl_mmr"><g class="blk"><title>MCU CTRL_MMR: partial. MCU control registers: MAC address, clock selects.</title>
+<rect x="1768" y="308" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1843" y="335.0" text-anchor="middle">MCU CTRL_MMR</text>
+</g></a>
+<a href="#i-esm_mcu"><g class="blk"><title>ESM (mcu): partial. MCU error signalling, with the R5 lockstep compare unit (CCMR5).</title>
+<rect x="1444" y="366" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1519" y="393.0" text-anchor="middle">ESM (mcu)</text>
+</g></a>
+<text x="1444" y="441" class="grp">Peripherals</text>
+<a href="#i-mcu_cpsw2g"><g class="blk"><title>MCU CPSW2G (+ MDIO, CPTS): partial. One-port Ethernet in the MCU domain; the EVM&#x27;s Linux network.</title>
+<rect x="1444" y="456" width="150" height="46" rx="4" fill="#f6d36b" stroke="#000" stroke-width="3"/>
+<text x="1519" y="476.5" text-anchor="middle">MCU CPSW2G (+ MDIO,</text>
+<text x="1519" y="489.5" text-anchor="middle">CPTS)</text>
+</g></a>
+<a href="#i-ospi0"><g class="blk"><title>OSPI0 (Cadence): partial. Octal SPI NOR flash controller; the boot flash.</title>
+<rect x="1606" y="456" width="150" height="46" rx="4" fill="#f6d36b" stroke="#000" stroke-width="3"/>
+<text x="1681" y="483.0" text-anchor="middle">OSPI0 (Cadence)</text>
+</g></a>
+<a href="#i-ospi1"><g class="blk"><title>OSPI1 (Cadence): partial. Second OSPI controller (QSPI NOR on the EVM).</title>
+<rect x="1768" y="456" width="150" height="46" rx="4" fill="#f6d36b" stroke="#000" stroke-width="3"/>
+<text x="1843" y="483.0" text-anchor="middle">OSPI1 (Cadence)</text>
+</g></a>
+<a href="#i-mcu_uart0"><g class="blk"><title>mcu_uart0: implemented. MCU-domain UART.</title>
+<rect x="1444" y="514" width="150" height="46" rx="4" fill="#7fd17f" stroke="#555" stroke-width="1"/>
+<text x="1519" y="541.0" text-anchor="middle">mcu_uart0</text>
+</g></a>
+<a href="#i-mcu_i2c"><g class="blk"><title>mcu_i2c0-1: implemented. MCU I2C controllers.</title>
+<rect x="1606" y="514" width="150" height="46" rx="4" fill="#7fd17f" stroke="#555" stroke-width="1"/>
+<text x="1681" y="541.0" text-anchor="middle">mcu_i2c0-1</text>
+</g></a>
+<a href="#i-mcu_spi"><g class="blk"><title>mcu_spi0-2 (McSPI): partial. MCU SPI masters.</title>
+<rect x="1768" y="514" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1843" y="541.0" text-anchor="middle">mcu_spi0-2 (McSPI)</text>
+</g></a>
+<a href="#i-mcu_mcan"><g class="blk"><title>mcu_mcan0/1 (CAN FD): partial. MCU CAN FD.</title>
+<rect x="1444" y="572" width="150" height="46" rx="4" fill="#f6d36b" stroke="#000" stroke-width="3"/>
+<text x="1519" y="599.0" text-anchor="middle">mcu_mcan0/1 (CAN FD)</text>
+</g></a>
+<a href="#i-mcu_timer"><g class="blk"><title>mcu_timer0-9: implemented. MCU general-purpose timers. Not yet merged into the model.</title>
+<rect x="1606" y="572" width="150" height="46" rx="4" fill="#7fd17f" stroke="#555" stroke-width="1" stroke-dasharray="5 3"/>
+<text x="1681" y="599.0" text-anchor="middle">mcu_timer0-9</text>
+</g></a>
+<a href="#i-mcu_rti"><g class="blk"><title>mcu_watchdog0-1 (RTI): partial. MCU watchdogs.</title>
+<rect x="1768" y="572" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1843" y="599.0" text-anchor="middle">mcu_watchdog0-1 (RTI)</text>
+</g></a>
+<a href="#i-adc"><g class="blk"><title>ADCs (tscadc): partial. Two 12-bit ADCs in the MCU domain.</title>
+<rect x="1444" y="630" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1519" y="657.0" text-anchor="middle">ADCs (tscadc)</text>
+</g></a>
+<rect x="1432" y="716" width="498" height="332" rx="6" class="dom"/>
+<text x="1444" y="736" class="domtitle">WKUP domain</text>
+<text x="1444" y="757" class="grp">System</text>
+<a href="#i-dmsc"><g class="blk"><title>DMSC / TIFS (TISCI): partial. System controller (TIFS): TISCI power, clocks, resources, interrupt routes, security.</title>
+<rect x="1444" y="772" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1519" y="799.0" text-anchor="middle">DMSC / TIFS (TISCI)</text>
+</g></a>
+<a href="#i-wkup_psc"><g class="blk"><title>WKUP PSC: partial. WKUP power/sleep controller.</title>
+<rect x="1606" y="772" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1681" y="799.0" text-anchor="middle">WKUP PSC</text>
+</g></a>
+<a href="#i-wkup_ctrl_mmr"><g class="blk"><title>WKUP CTRL_MMR0 (JTAGID, boot pins): partial. Chip id, boot-mode pins, power-OK monitors.</title>
+<rect x="1768" y="772" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1843" y="792.5" text-anchor="middle">WKUP CTRL_MMR0</text>
+<text x="1843" y="805.5" text-anchor="middle">(JTAGID, boot pins)</text>
+</g></a>
+<a href="#i-wkup_intr"><g class="blk"><title>INTR: wkup GPIO router: implemented. Routes WKUP GPIO interrupts to the GIC.</title>
+<rect x="1444" y="830" width="150" height="46" rx="4" fill="#7fd17f" stroke="#555" stroke-width="1"/>
+<text x="1519" y="857.0" text-anchor="middle">INTR: wkup GPIO router</text>
+</g></a>
+<a href="#i-pad_wake"><g class="blk"><title>Pad wake-up (PADCONFIG62): partial. Wakes the SoC from a pad while it sleeps.</title>
+<rect x="1606" y="830" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1681" y="850.5" text-anchor="middle">Pad wake-up</text>
+<text x="1681" y="863.5" text-anchor="middle">(PADCONFIG62)</text>
+</g></a>
+<a href="#i-vtm"><g class="blk"><title>VTM (temperature): partial. Temperature and voltage sensors with thermal alerts.</title>
+<rect x="1768" y="830" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1843" y="857.0" text-anchor="middle">VTM (temperature)</text>
+</g></a>
+<a href="#i-safety"><g class="blk"><title>Safety blocks (PBIST, LBIST, DCC, MCRC, ECC): partial. Self-tests (PBIST, LBIST), clock checkers (DCC), CRC and ECC aggregators.</title>
+<rect x="1444" y="888" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1519" y="908.5" text-anchor="middle">Safety blocks (PBIST,</text>
+<text x="1519" y="921.5" text-anchor="middle">LBIST, DCC, MCRC, ECC)</text>
+</g></a>
+<a href="#i-esm_wkup"><g class="blk"><title>ESM (wkup): partial. WKUP error signalling module.</title>
+<rect x="1606" y="888" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1681" y="915.0" text-anchor="middle">ESM (wkup)</text>
+</g></a>
+<text x="1444" y="963" class="grp">Peripherals</text>
+<a href="#i-wkup_uart0"><g class="blk"><title>wkup_uart0: implemented. WKUP-domain UART.</title>
+<rect x="1444" y="978" width="150" height="46" rx="4" fill="#7fd17f" stroke="#555" stroke-width="1"/>
+<text x="1519" y="1005.0" text-anchor="middle">wkup_uart0</text>
+</g></a>
+<a href="#i-wkup_i2c0"><g class="blk"><title>wkup_i2c0: implemented. WKUP I2C: PMIC, board EEPROM, RTC.</title>
+<rect x="1606" y="978" width="150" height="46" rx="4" fill="#7fd17f" stroke="#000" stroke-width="3"/>
+<text x="1681" y="1005.0" text-anchor="middle">wkup_i2c0</text>
+</g></a>
+<a href="#i-wkup_gpio"><g class="blk"><title>wkup_gpio0/1: partial. WKUP GPIO.</title>
+<rect x="1768" y="978" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1843" y="1005.0" text-anchor="middle">wkup_gpio0/1</text>
+</g></a>
+<a href="#i-evm_console"><g class="blk"><title>Console UART (serial0): implemented. The EVM&#x27;s serial console.</title>
+<rect x="10" y="546" width="210" height="46" rx="4" fill="#7fd17f" stroke="#555" stroke-width="1"/>
+<text x="115" y="573.0" text-anchor="middle">Console UART (serial0)</text>
+</g></a>
+<a href="#i-evm_exp2"><g class="blk"><title>TCA6424 exp2 (i2c0 0x22): partial. I/O expander: board control lines incl. the CPSW9G MDIO reset.</title>
+<rect x="10" y="602" width="210" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="115" y="629.0" text-anchor="middle">TCA6424 exp2 (i2c0 0x22)</text>
+</g></a>
+<a href="#i-evm_can"><g class="blk"><title>CAN buses (QEMU can-bus): partial. The EVM&#x27;s CAN buses, as QEMU can-bus objects.</title>
+<rect x="10" y="658" width="210" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="115" y="685.0" text-anchor="middle">CAN buses (QEMU can-bus)</text>
+</g></a>
+<a href="#i-evm_dp83867_main"><g class="blk"><title>DP83867 PHY (main_cpsw1): partial. Gigabit PHY of main_cpsw1.</title>
+<rect x="10" y="714" width="210" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="115" y="741.0" text-anchor="middle">DP83867 PHY (main_cpsw1)</text>
+</g></a>
+<a href="#i-evm_emmc"><g class="blk"><title>eMMC card: partial. eMMC boot and root storage.</title>
+<rect x="10" y="770" width="210" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="115" y="797.0" text-anchor="middle">eMMC card</text>
+</g></a>
+<a href="#i-evm_sd"><g class="blk"><title>SD card slot: partial. SD card slot.</title>
+<rect x="10" y="826" width="210" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="115" y="853.0" text-anchor="middle">SD card slot</text>
+</g></a>
+<a href="#i-evm_vsc8514"><g class="blk"><title>VSC8514 quad QSGMII PHY: partial. Quad PHY on the EVM&#x27;s expansion board, CPSW9G ports 5-8.</title>
+<rect x="10" y="882" width="210" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="115" y="909.0" text-anchor="middle">VSC8514 quad QSGMII PHY</text>
+</g></a>
+<a href="#i-evm_i2c_rest"><g class="blk"><title>Other EEPROMs, expanders, TPS62873: unsupported. Other board EEPROMs, expanders, regulator.</title>
+<rect x="10" y="938" width="210" height="46" rx="4" fill="#d0d0d0" stroke="#555" stroke-width="1"/>
+<text x="115" y="958.5" text-anchor="middle">Other EEPROMs, expanders,</text>
+<text x="115" y="971.5" text-anchor="middle">TPS62873</text>
+</g></a>
+<a href="#i-evm_dp83867_mcu"><g class="blk"><title>DP83867 PHY (MDIO 0): partial. Gigabit PHY of the MCU Ethernet port.</title>
+<rect x="2094" y="456" width="210" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="2199" y="483.0" text-anchor="middle">DP83867 PHY (MDIO 0)</text>
+</g></a>
+<a href="#i-evm_ospi0_flash"><g class="blk"><title>S28HS512T 64 MiB flash: partial. 64 MiB octal NOR boot flash.</title>
+<rect x="2094" y="512" width="210" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="2199" y="539.0" text-anchor="middle">S28HS512T 64 MiB flash</text>
+</g></a>
+<a href="#i-evm_ospi1_flash"><g class="blk"><title>MT25QU512A flash: partial. 64 MiB quad NOR flash.</title>
+<rect x="2094" y="568" width="210" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="2199" y="595.0" text-anchor="middle">MT25QU512A flash</text>
+</g></a>
+<a href="#i-evm_pmic"><g class="blk"><title>TPS6594-Q1 PMIC-A (0x48): partial. Power management IC: regulators, RTC, interrupts.</title>
+<rect x="2094" y="978" width="210" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="2199" y="1005.0" text-anchor="middle">TPS6594-Q1 PMIC-A (0x48)</text>
+</g></a>
+<a href="#i-evm_eeprom"><g class="blk"><title>Board ID EEPROM (0x50): partial. Board ID EEPROM read by TI&#x27;s SPL and U-Boot.</title>
+<rect x="2094" y="1034" width="210" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="2199" y="1061.0" text-anchor="middle">Board ID EEPROM (0x50)</text>
+</g></a>
+<g><title>Console UART (serial0) to main_uart8</title><polyline points="220.0,569.0 235.0,569.0 235.0,537.5 410.0,537.5 410.0,546.0" class="halo"/><polyline points="220.0,569.0 235.0,569.0 235.0,537.5 410.0,537.5 410.0,546.0" class="wire" stroke="#1f5fbf"/><circle cx="410.0" cy="546.0" r="3" fill="#1f5fbf"/></g>
+<g><title>TCA6424 exp2 (i2c0 0x22) to main_i2c</title><polyline points="220.0,625.0 250.0,625.0 250.0,540.0 734.0,540.0 734.0,546.0" class="halo"/><polyline points="220.0,625.0 250.0,625.0 250.0,540.0 734.0,540.0 734.0,546.0" class="wire" stroke="#b8336a"/><circle cx="734.0" cy="546.0" r="3" fill="#b8336a"/></g>
+<g><title>CAN buses (QEMU can-bus) to main_mcan</title><polyline points="220.0,678.0 265.0,678.0 265.0,542.5 1220.0,542.5 1220.0,546.0" class="halo"/><polyline points="220.0,678.0 265.0,678.0 265.0,542.5 1220.0,542.5 1220.0,546.0" class="wire" stroke="#2a8a5a"/><circle cx="1220.0" cy="546.0" r="3" fill="#2a8a5a"/></g>
+<g><title>CAN buses (QEMU can-bus) to mcu_mcan</title><polyline points="220.0,684.0 265.0,684.0 265.0,1054.0 1426.0,1054.0 1426.0,563.5 1458.0,563.5 1458.0,572.0" class="halo"/><polyline points="220.0,684.0 265.0,684.0 265.0,1054.0 1426.0,1054.0 1426.0,563.5 1458.0,563.5 1458.0,572.0" class="wire" stroke="#2a8a5a"/><circle cx="1458.0" cy="572.0" r="3" fill="#2a8a5a"/></g>
+<g><title>DP83867 PHY (main_cpsw1) to cpsw2g_main</title><polyline points="220.0,737.0 280.0,737.0 280.0,595.5 1220.0,595.5 1220.0,604.0" class="halo"/><polyline points="220.0,737.0 280.0,737.0 280.0,595.5 1220.0,595.5 1220.0,604.0" class="wire" stroke="#8a5a00"/><circle cx="1220.0" cy="604.0" r="3" fill="#8a5a00"/></g>
+<g><title>eMMC card to sdhci0</title><polyline points="220.0,793.0 295.0,793.0 295.0,598.0 734.0,598.0 734.0,604.0" class="halo"/><polyline points="220.0,793.0 295.0,793.0 295.0,598.0 734.0,598.0 734.0,604.0" class="wire" stroke="#6a3fb5"/><circle cx="734.0" cy="604.0" r="3" fill="#6a3fb5"/></g>
+<g><title>SD card slot to sdhci1</title><polyline points="220.0,849.0 310.0,849.0 310.0,600.5 896.0,600.5 896.0,604.0" class="halo"/><polyline points="220.0,849.0 310.0,849.0 310.0,600.5 896.0,600.5 896.0,604.0" class="wire" stroke="#0f7f8f"/><circle cx="896.0" cy="604.0" r="3" fill="#0f7f8f"/></g>
+<g><title>VSC8514 quad QSGMII PHY to cpsw9g</title><polyline points="220.0,902.0 325.0,902.0 325.0,595.5 1058.0,595.5 1058.0,604.0" class="halo"/><polyline points="220.0,902.0 325.0,902.0 325.0,595.5 1058.0,595.5 1058.0,604.0" class="wire" stroke="#c0392b"/><circle cx="1058.0" cy="604.0" r="3" fill="#c0392b"/></g>
+<g><title>VSC8514 quad QSGMII PHY to serdes2</title><polyline points="220.0,908.0 325.0,908.0 325.0,656.0 572.0,656.0 572.0,662.0" class="halo"/><polyline points="220.0,908.0 325.0,908.0 325.0,656.0 572.0,656.0 572.0,662.0" class="wire" stroke="#c0392b"/><circle cx="572.0" cy="662.0" r="3" fill="#c0392b"/></g>
+<g><title>Other EEPROMs, expanders, TPS62873 to main_i2c</title><polyline points="220.0,958.0 340.0,958.0 340.0,540.0 756.0,540.0 756.0,546.0" class="halo"/><polyline points="220.0,958.0 340.0,958.0 340.0,540.0 756.0,540.0 756.0,546.0" class="wire" stroke="#556b2f"/><circle cx="756.0" cy="546.0" r="3" fill="#556b2f"/></g>
+<g><title>Other EEPROMs, expanders, TPS62873 to wkup_i2c0</title><polyline points="220.0,964.0 340.0,964.0 340.0,1060.0 1420.0,1060.0 1420.0,974.5 1620.0,974.5 1620.0,978.0" class="halo"/><polyline points="220.0,964.0 340.0,964.0 340.0,1060.0 1420.0,1060.0 1420.0,974.5 1620.0,974.5 1620.0,978.0" class="wire" stroke="#556b2f"/><circle cx="1620.0" cy="978.0" r="3" fill="#556b2f"/></g>
+<g><title>DP83867 PHY (MDIO 0) to mcu_cpsw2g</title><polyline points="2094.0,479.0 2079.0,479.0 2079.0,452.5 1458.0,452.5 1458.0,456.0" class="halo"/><polyline points="2094.0,479.0 2079.0,479.0 2079.0,452.5 1458.0,452.5 1458.0,456.0" class="wire" stroke="#7f4f9f"/><circle cx="1458.0" cy="456.0" r="3" fill="#7f4f9f"/></g>
+<g><title>S28HS512T 64 MiB flash to ospi0</title><polyline points="2094.0,535.0 2055.0,535.0 2055.0,447.5 1620.0,447.5 1620.0,456.0" class="halo"/><polyline points="2094.0,535.0 2055.0,535.0 2055.0,447.5 1620.0,447.5 1620.0,456.0" class="wire" stroke="#2f4f6f"/><circle cx="1620.0" cy="456.0" r="3" fill="#2f4f6f"/></g>
+<g><title>MT25QU512A flash to ospi1</title><polyline points="2094.0,591.0 2031.0,591.0 2031.0,450.0 1782.0,450.0 1782.0,456.0" class="halo"/><polyline points="2094.0,591.0 2031.0,591.0 2031.0,450.0 1782.0,450.0 1782.0,456.0" class="wire" stroke="#1f5fbf"/><circle cx="1782.0" cy="456.0" r="3" fill="#1f5fbf"/></g>
+<g><title>TPS6594-Q1 PMIC-A (0x48) to wkup_i2c0</title><polyline points="2094.0,1001.0 2007.0,1001.0 2007.0,974.5 1642.0,974.5 1642.0,978.0" class="halo"/><polyline points="2094.0,1001.0 2007.0,1001.0 2007.0,974.5 1642.0,974.5 1642.0,978.0" class="wire" stroke="#b8336a"/><circle cx="1642.0" cy="978.0" r="3" fill="#b8336a"/></g>
+<g><title>Board ID EEPROM (0x50) to wkup_i2c0</title><polyline points="2094.0,1057.0 1983.0,1057.0 1983.0,969.5 1664.0,969.5 1664.0,978.0" class="halo"/><polyline points="2094.0,1057.0 1983.0,1057.0 1983.0,969.5 1664.0,969.5 1664.0,978.0" class="wire" stroke="#2a8a5a"/><circle cx="1664.0" cy="978.0" r="3" fill="#2a8a5a"/></g>
+</svg>
+</div><h3>Board parts of j784s4-evm</h3><ul class="blist">
+<li><b>Console UART (serial0)</b> (on main_uart8) <span class="st" style="background:#7fd17f">implemented</span>: The EVM&#x27;s serial console.</li>
+<li><b>DP83867 PHY (MDIO 0)</b> (on mcu_cpsw2g) <span class="st" style="background:#f6d36b">partial</span>: Gigabit PHY of the MCU Ethernet port.</li>
+<li><b>DP83867 PHY (main_cpsw1)</b> (on cpsw2g_main) <span class="st" style="background:#f6d36b">partial</span>: Gigabit PHY of main_cpsw1.</li>
+<li><b>VSC8514 quad QSGMII PHY</b> (on cpsw9g, serdes2) <span class="st" style="background:#f6d36b">partial</span>: Quad PHY on the EVM&#x27;s expansion board, CPSW9G ports 5-8.</li>
+<li><b>CAN buses (QEMU can-bus)</b> (on main_mcan, mcu_mcan) <span class="st" style="background:#f6d36b">partial</span>: The EVM&#x27;s CAN buses, as QEMU can-bus objects.</li>
+<li><b>TCA6424 exp2 (i2c0 0x22)</b> (on main_i2c) <span class="st" style="background:#f6d36b">partial</span>: I/O expander: board control lines incl. the CPSW9G MDIO reset.</li>
+<li><b>Other EEPROMs, expanders, TPS62873</b> (on main_i2c, wkup_i2c0) <span class="st" style="background:#d0d0d0">unsupported</span>: Other board EEPROMs, expanders, regulator.</li>
+<li><b>TPS6594-Q1 PMIC-A (0x48)</b> (on wkup_i2c0) <span class="st" style="background:#f6d36b">partial</span>: Power management IC: regulators, RTC, interrupts.</li>
+<li><b>Board ID EEPROM (0x50)</b> (on wkup_i2c0) <span class="st" style="background:#f6d36b">partial</span>: Board ID EEPROM read by TI&#x27;s SPL and U-Boot.</li>
+<li><b>S28HS512T 64 MiB flash</b> (on ospi0) <span class="st" style="background:#f6d36b">partial</span>: 64 MiB octal NOR boot flash.</li>
+<li><b>MT25QU512A flash</b> (on ospi1) <span class="st" style="background:#f6d36b">partial</span>: 64 MiB quad NOR flash.</li>
+<li><b>eMMC card</b> (on sdhci0) <span class="st" style="background:#f6d36b">partial</span>: eMMC boot and root storage.</li>
+<li><b>SD card slot</b> (on sdhci1) <span class="st" style="background:#f6d36b">partial</span>: SD card slot.</li>
+</ul>
+<h2 id="am69-sk">Machine am69-sk (TI SK-AM69)</h2>
+<p> Board parts: 0 implemented, 10 partial, 0 stubbed-planned, 0 stubbed-final, 1 unsupported.</p>
+<div class="scroll">
+<svg xmlns="http://www.w3.org/2000/svg" style="width:100%;max-width:2314px;height:auto" viewBox="0 0 2314 1114" role="img" aria-label="am69-sk (TI SK-AM69)">
+<rect x="370" y="10" width="1574" height="1094" rx="8" class="soc"/>
+<text x="384" y="34" class="soctitle">TI J784S4 (TDA4VH) SoC, as modelled in QEMU</text>
+<rect x="384" y="46" width="984" height="744" rx="6" class="dom"/>
+<text x="396" y="66" class="domtitle">MAIN domain</text>
+<text x="396" y="87" class="grp">Compute</text>
+<a href="#i-a72_c0"><g class="blk"><title>A72 cluster 0 (4 x Cortex-A72): partial. Four Cortex-A72 application cores with MMU, EL3/EL2 and PMU; run Linux or the hypervisor.</title>
+<rect x="396" y="102" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="471" y="122.5" text-anchor="middle">A72 cluster 0 (4 x</text>
+<text x="471" y="135.5" text-anchor="middle">Cortex-A72)</text>
+</g></a>
+<a href="#i-a72_c1"><g class="blk"><title>A72 cluster 1 (4 x Cortex-A72): partial. The other four A72 cores.</title>
+<rect x="558" y="102" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="633" y="122.5" text-anchor="middle">A72 cluster 1 (4 x</text>
+<text x="633" y="135.5" text-anchor="middle">Cortex-A72)</text>
+</g></a>
+<a href="#i-gic"><g class="blk"><title>GICv3 (GIC-500): partial. Interrupt controller of the A72s: distributor, redistributors, CPU interfaces with virtualization.</title>
+<rect x="720" y="102" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="795" y="129.0" text-anchor="middle">GICv3 (GIC-500)</text>
+</g></a>
+<a href="#i-gic_its"><g class="blk"><title>GIC ITS, GICC/GICH/GICV: unsupported. Turns PCIe message interrupts (MSI) into GIC LPIs; also used to give guests MSIs.</title>
+<rect x="882" y="102" width="150" height="46" rx="4" fill="#d0d0d0" stroke="#555" stroke-width="1"/>
+<text x="957" y="122.5" text-anchor="middle">GIC ITS,</text>
+<text x="957" y="135.5" text-anchor="middle">GICC/GICH/GICV</text>
+</g></a>
+<a href="#i-arch_timer"><g class="blk"><title>Architectural timers: partial. Per-core generic timers: physical, virtual and hypervisor (CNTHP).</title>
+<rect x="1044" y="102" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1119" y="129.0" text-anchor="middle">Architectural timers</text>
+</g></a>
+<a href="#i-main_r5f"><g class="blk"><title>MAIN R5FSS0-2 (6 x R5F): partial. Six real-time R5F cores in three clusters, for TI&#x27;s MAIN-domain firmware.</title>
+<rect x="1206" y="102" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1281" y="122.5" text-anchor="middle">MAIN R5FSS0-2 (6 x</text>
+<text x="1281" y="135.5" text-anchor="middle">R5F)</text>
+</g></a>
+<a href="#i-r5f_lockstep"><g class="blk"><title>R5F cluster lockstep: partial. Runs a cluster&#x27;s two R5Fs in lockstep, comparing them for safety.</title>
+<rect x="396" y="160" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="471" y="187.0" text-anchor="middle">R5F cluster lockstep</text>
+</g></a>
+<a href="#i-c7x"><g class="blk"><title>C7x/C71 DSPs (4 x C7120): partial. Four C7x DSPs with matrix accelerators, for vision and AI.</title>
+<rect x="558" y="160" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="633" y="180.5" text-anchor="middle">C7x/C71 DSPs (4 x</text>
+<text x="633" y="193.5" text-anchor="middle">C7120)</text>
+</g></a>
+<a href="#i-gpu"><g class="blk"><title>GPU: unsupported. 3D graphics core.</title>
+<rect x="720" y="160" width="150" height="46" rx="4" fill="#d0d0d0" stroke="#555" stroke-width="1"/>
+<text x="795" y="187.0" text-anchor="middle">GPU</text>
+</g></a>
+<a href="#i-vpu"><g class="blk"><title>Video codec (VPU): unsupported. Hardware video encode and decode.</title>
+<rect x="882" y="160" width="150" height="46" rx="4" fill="#d0d0d0" stroke="#555" stroke-width="1"/>
+<text x="957" y="187.0" text-anchor="middle">Video codec (VPU)</text>
+</g></a>
+<a href="#i-clec"><g class="blk"><title>CLEC (compute cluster): partial. Routes SoC events into the C7x cluster&#x27;s interrupt inputs.</title>
+<rect x="1044" y="160" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1119" y="187.0" text-anchor="middle">CLEC (compute cluster)</text>
+</g></a>
+<a href="#i-cc_cfg"><g class="blk"><title>COMPUTE_CLUSTER CC: partial. Compute cluster control and self-test registers.</title>
+<rect x="1206" y="160" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1281" y="187.0" text-anchor="middle">COMPUTE_CLUSTER CC</text>
+</g></a>
+<text x="396" y="235" class="grp">Memory</text>
+<a href="#i-ddr"><g class="blk"><title>DDR (2 GB default, EVM): partial. Main DRAM: 2 GB on the EVM.</title>
+<rect x="396" y="250" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="471" y="270.5" text-anchor="middle">DDR (2 GB default,</text>
+<text x="471" y="283.5" text-anchor="middle">EVM)</text>
+</g></a>
+<a href="#i-ddrss"><g class="blk"><title>DDRSS0-3 controllers: partial. LPDDR4 controllers and PHYs: init, training, refresh, ECC.</title>
+<rect x="558" y="250" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="633" y="277.0" text-anchor="middle">DDRSS0-3 controllers</text>
+</g></a>
+<a href="#i-msmc"><g class="blk"><title>MSMC SRAM 8 MB: partial. 8 MB on-chip shared SRAM, partly usable as L3 cache.</title>
+<rect x="720" y="250" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="795" y="277.0" text-anchor="middle">MSMC SRAM 8 MB</text>
+</g></a>
+<text x="396" y="325" class="grp">Interconnect, DMA and system</text>
+<a href="#i-main_navss"><g class="blk"><title>MAIN NAVSS: partial. Navigator subsystem: packet DMA, rings, interrupt aggregation for Ethernet and peripherals.</title>
+<rect x="396" y="340" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="471" y="367.0" text-anchor="middle">MAIN NAVSS</text>
+</g></a>
+<a href="#i-main_udmap"><g class="blk"><title>main_udmap (UDMA-P): partial. Main DMA engine: CPSW9G packet DMA, memcpy for OSPI reads.</title>
+<rect x="558" y="340" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="633" y="367.0" text-anchor="middle">main_udmap (UDMA-P)</text>
+</g></a>
+<a href="#i-main_ringacc"><g class="blk"><title>main_ringacc: partial. Hardware ring queues that pass DMA descriptors between software and DMA.</title>
+<rect x="720" y="340" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="795" y="367.0" text-anchor="middle">main_ringacc</text>
+</g></a>
+<a href="#i-main_inta"><g class="blk"><title>INTA (main_udmass_inta): partial. Aggregates DMA and ring events into interrupts for the GIC.</title>
+<rect x="882" y="340" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="957" y="360.5" text-anchor="middle">INTA</text>
+<text x="957" y="373.5" text-anchor="middle">(main_udmass_inta)</text>
+</g></a>
+<a href="#i-main_intr"><g class="blk"><title>INTR: main GPIO + NAVSS routers: implemented. Interrupt routers: steer GPIO and NAVSS events to GIC lines, set by TISCI.</title>
+<rect x="1044" y="340" width="150" height="46" rx="4" fill="#7fd17f" stroke="#555" stroke-width="1"/>
+<text x="1119" y="360.5" text-anchor="middle">INTR: main GPIO +</text>
+<text x="1119" y="373.5" text-anchor="middle">NAVSS routers</text>
+</g></a>
+<a href="#i-bcdma"><g class="blk"><title>BCDMA (CSI): partial. Block-copy DMA for camera (CSI) data.</title>
+<rect x="1206" y="340" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1281" y="367.0" text-anchor="middle">BCDMA (CSI)</text>
+</g></a>
+<a href="#i-main_secproxy"><g class="blk"><title>Secure proxy (main): partial. Message channels to the system firmware: every TISCI call goes through it.</title>
+<rect x="396" y="398" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="471" y="425.0" text-anchor="middle">Secure proxy (main)</text>
+</g></a>
+<a href="#i-mailbox"><g class="blk"><title>Mailboxes 0-11: partial. Hardware mailboxes for messages between A72, R5 and DSP cores.</title>
+<rect x="558" y="398" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="633" y="425.0" text-anchor="middle">Mailboxes 0-11</text>
+</g></a>
+<a href="#i-spinlock"><g class="blk"><title>HW spinlock (256): partial. 256 hardware locks shared between cores.</title>
+<rect x="720" y="398" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="795" y="425.0" text-anchor="middle">HW spinlock (256)</text>
+</g></a>
+<a href="#i-gtc"><g class="blk"><title>GTC (timebase counter): partial. Global timebase counter feeding every core&#x27;s architectural timer.</title>
+<rect x="882" y="398" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="957" y="425.0" text-anchor="middle">GTC (timebase counter)</text>
+</g></a>
+<a href="#i-main_pll_psc"><g class="blk"><title>MAIN PLLs and PSC: partial. Clock PLLs and the power/sleep controller that switches power domains.</title>
+<rect x="1044" y="398" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1119" y="425.0" text-anchor="middle">MAIN PLLs and PSC</text>
+</g></a>
+<a href="#i-main_ctrl_mmr"><g class="blk"><title>CTRL_MMR0 (pinmux, lane sel.): partial. System control registers: pinmux, SERDES lane mux, clock selects.</title>
+<rect x="1206" y="398" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1281" y="418.5" text-anchor="middle">CTRL_MMR0 (pinmux,</text>
+<text x="1281" y="431.5" text-anchor="middle">lane sel.)</text>
+</g></a>
+<a href="#i-esm_main"><g class="blk"><title>ESM (main): partial. Error signalling module: collects hardware errors, raises interrupts and the error pin.</title>
+<rect x="396" y="456" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="471" y="483.0" text-anchor="middle">ESM (main)</text>
+</g></a>
+<a href="#i-cbass_err"><g class="blk"><title>CBASS null-error loggers (MAIN, MCU, WKUP): partial. Capture the first access to an unmapped hole: address, Route ID, Priv ID, direction; raise its interrupt.</title>
+<rect x="558" y="456" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="633" y="470.0" text-anchor="middle">CBASS null-error</text>
+<text x="633" y="483.0" text-anchor="middle">loggers (MAIN, MCU,</text>
+<text x="633" y="496.0" text-anchor="middle">WKUP)</text>
+</g></a>
+<text x="396" y="531" class="grp">Peripherals</text>
+<a href="#i-main_uart8"><g class="blk"><title>main_uart8 (EVM console): implemented. 16550-type UART with TI&#x27;s extras; the EVM&#x27;s console.</title>
+<rect x="396" y="546" width="150" height="46" rx="4" fill="#7fd17f" stroke="#000" stroke-width="3"/>
+<text x="471" y="566.5" text-anchor="middle">main_uart8 (EVM</text>
+<text x="471" y="579.5" text-anchor="middle">console)</text>
+</g></a>
+<a href="#i-main_uarts"><g class="blk"><title>main_uart0-7, 9: implemented. The other MAIN UARTs.</title>
+<rect x="558" y="546" width="150" height="46" rx="4" fill="#7fd17f" stroke="#555" stroke-width="1"/>
+<text x="633" y="573.0" text-anchor="middle">main_uart0-7, 9</text>
+</g></a>
+<a href="#i-main_i2c"><g class="blk"><title>main_i2c0-6: implemented. I2C controllers for board devices (expanders, sensors).</title>
+<rect x="720" y="546" width="150" height="46" rx="4" fill="#7fd17f" stroke="#000" stroke-width="3"/>
+<text x="795" y="573.0" text-anchor="middle">main_i2c0-6</text>
+</g></a>
+<a href="#i-main_spi"><g class="blk"><title>main_spi0-7 (McSPI): partial. SPI masters.</title>
+<rect x="882" y="546" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="957" y="573.0" text-anchor="middle">main_spi0-7 (McSPI)</text>
+</g></a>
+<a href="#i-main_gpio"><g class="blk"><title>main_gpio0/2/4/6: partial. GPIO banks with edge interrupts.</title>
+<rect x="1044" y="546" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1119" y="573.0" text-anchor="middle">main_gpio0/2/4/6</text>
+</g></a>
+<a href="#i-main_mcan"><g class="blk"><title>main_mcan0-17 (CAN FD): partial. CAN FD controllers.</title>
+<rect x="1206" y="546" width="150" height="46" rx="4" fill="#f6d36b" stroke="#000" stroke-width="3"/>
+<text x="1281" y="573.0" text-anchor="middle">main_mcan0-17 (CAN FD)</text>
+</g></a>
+<a href="#i-main_timer"><g class="blk"><title>main_timer0-19: implemented. General-purpose timers with compare, capture, PWM, the 1 ms tick and cascading. Not yet merged into the model.</title>
+<rect x="396" y="604" width="150" height="46" rx="4" fill="#7fd17f" stroke="#555" stroke-width="1" stroke-dasharray="5 3"/>
+<text x="471" y="631.0" text-anchor="middle">main_timer0-19</text>
+</g></a>
+<a href="#i-main_rti"><g class="blk"><title>RTI watchdog0-18: partial. Windowed watchdogs (RTI).</title>
+<rect x="558" y="604" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="633" y="631.0" text-anchor="middle">RTI watchdog0-18</text>
+</g></a>
+<a href="#i-sdhci0"><g class="blk"><title>MMCSD0 (eMMC host): partial. eMMC host controller (8-bit, HS200/HS400).</title>
+<rect x="720" y="604" width="150" height="46" rx="4" fill="#f6d36b" stroke="#000" stroke-width="3"/>
+<text x="795" y="631.0" text-anchor="middle">MMCSD0 (eMMC host)</text>
+</g></a>
+<a href="#i-sdhci1"><g class="blk"><title>MMCSD1 (SD host): partial. SD card host controller.</title>
+<rect x="882" y="604" width="150" height="46" rx="4" fill="#f6d36b" stroke="#000" stroke-width="3"/>
+<text x="957" y="631.0" text-anchor="middle">MMCSD1 (SD host)</text>
+</g></a>
+<a href="#i-cpsw9g"><g class="blk"><title>CPSW9G (8 ports): partial. 8-port Ethernet switch with ALE.</title>
+<rect x="1044" y="604" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1119" y="631.0" text-anchor="middle">CPSW9G (8 ports)</text>
+</g></a>
+<a href="#i-cpsw2g_main"><g class="blk"><title>CPSW2G (main_cpsw1): partial. One-port Ethernet switch in MAIN.</title>
+<rect x="1206" y="604" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1281" y="631.0" text-anchor="middle">CPSW2G (main_cpsw1)</text>
+</g></a>
+<a href="#i-main_cpts"><g class="blk"><title>main_cpts: unsupported. PTP time-sync timestamping for CPSW9G.</title>
+<rect x="396" y="662" width="150" height="46" rx="4" fill="#d0d0d0" stroke="#555" stroke-width="1"/>
+<text x="471" y="689.0" text-anchor="middle">main_cpts</text>
+</g></a>
+<a href="#i-serdes2"><g class="blk"><title>SERDES2 (WIZ + Torrent): partial. Multi-protocol SERDES; QSGMII lanes for the EVM&#x27;s CPSW9G ports 5-8.</title>
+<rect x="558" y="662" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="633" y="682.5" text-anchor="middle">SERDES2 (WIZ +</text>
+<text x="633" y="695.5" text-anchor="middle">Torrent)</text>
+</g></a>
+<a href="#i-serdes014"><g class="blk"><title>SERDES0, 1, 4 (WIZ + Torrent): partial. SERDES 0, 1, 4.</title>
+<rect x="720" y="662" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="795" y="682.5" text-anchor="middle">SERDES0, 1, 4 (WIZ +</text>
+<text x="795" y="695.5" text-anchor="middle">Torrent)</text>
+</g></a>
+<a href="#i-ufs"><g class="blk"><title>UFS: unsupported. UFS flash storage host.</title>
+<rect x="882" y="662" width="150" height="46" rx="4" fill="#d0d0d0" stroke="#555" stroke-width="1"/>
+<text x="957" y="689.0" text-anchor="middle">UFS</text>
+</g></a>
+<a href="#i-pcie"><g class="blk"><title>PCIe: unsupported. PCIe root complexes.</title>
+<rect x="1044" y="662" width="150" height="46" rx="4" fill="#d0d0d0" stroke="#555" stroke-width="1"/>
+<text x="1119" y="689.0" text-anchor="middle">PCIe</text>
+</g></a>
+<a href="#i-usb"><g class="blk"><title>USB: unsupported. USB controllers.</title>
+<rect x="1206" y="662" width="150" height="46" rx="4" fill="#d0d0d0" stroke="#555" stroke-width="1"/>
+<text x="1281" y="689.0" text-anchor="middle">USB</text>
+</g></a>
+<a href="#i-display"><g class="blk"><title>DSS, DSI, DP, CSI-2: unsupported. Display subsystem, DSI/DP outputs, CSI-2 camera inputs.</title>
+<rect x="396" y="720" width="150" height="46" rx="4" fill="#d0d0d0" stroke="#555" stroke-width="1"/>
+<text x="471" y="747.0" text-anchor="middle">DSS, DSI, DP, CSI-2</text>
+</g></a>
+<a href="#i-mcasp"><g class="blk"><title>McASP: unsupported. Audio serial ports.</title>
+<rect x="558" y="720" width="150" height="46" rx="4" fill="#d0d0d0" stroke="#555" stroke-width="1"/>
+<text x="633" y="747.0" text-anchor="middle">McASP</text>
+</g></a>
+<rect x="1432" y="46" width="498" height="654" rx="6" class="dom"/>
+<text x="1444" y="66" class="domtitle">MCU domain</text>
+<text x="1444" y="87" class="grp">Compute and memory</text>
+<a href="#i-mcu_r5f"><g class="blk"><title>MCU R5FSS0 (2 x R5F): partial. Two R5F cores; core 0 runs TI&#x27;s R5 SPL, the first boot stage.</title>
+<rect x="1444" y="102" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1519" y="129.0" text-anchor="middle">MCU R5FSS0 (2 x R5F)</text>
+</g></a>
+<a href="#i-mcu_vim"><g class="blk"><title>MCU R5FSS0 VIM: implemented. Interrupt controller of the MCU R5 cores.</title>
+<rect x="1606" y="102" width="150" height="46" rx="4" fill="#7fd17f" stroke="#555" stroke-width="1"/>
+<text x="1681" y="129.0" text-anchor="middle">MCU R5FSS0 VIM</text>
+</g></a>
+<a href="#i-mcu_rat"><g class="blk"><title>MCU R5FSS0 RAT: partial. Maps the R5&#x27;s 32-bit addresses onto the 64-bit SoC map.</title>
+<rect x="1768" y="102" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1843" y="129.0" text-anchor="middle">MCU R5FSS0 RAT</text>
+</g></a>
+<a href="#i-mcu_sram"><g class="blk"><title>MCU SRAM 1 MB: partial. 1 MB on-chip SRAM in the MCU domain.</title>
+<rect x="1444" y="160" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1519" y="187.0" text-anchor="middle">MCU SRAM 1 MB</text>
+</g></a>
+<text x="1444" y="235" class="grp">NAVSS and system</text>
+<a href="#i-mcu_udmap"><g class="blk"><title>MCU NAVSS: mcu_udmap: partial. MCU-domain packet DMA, for CPSW2G Ethernet.</title>
+<rect x="1444" y="250" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1519" y="277.0" text-anchor="middle">MCU NAVSS: mcu_udmap</text>
+</g></a>
+<a href="#i-mcu_ringacc"><g class="blk"><title>mcu_ringacc: partial. MCU-domain ring queues for that DMA.</title>
+<rect x="1606" y="250" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1681" y="277.0" text-anchor="middle">mcu_ringacc</text>
+</g></a>
+<a href="#i-mcu_secproxy"><g class="blk"><title>MCU + SA3 secure proxies: partial. Secure proxies to TIFS used by the R5 boot chain.</title>
+<rect x="1768" y="250" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1843" y="270.5" text-anchor="middle">MCU + SA3 secure</text>
+<text x="1843" y="283.5" text-anchor="middle">proxies</text>
+</g></a>
+<a href="#i-sa2ul"><g class="blk"><title>SA2UL (TRNG only): partial. Crypto accelerator; here only its random number generator.</title>
+<rect x="1444" y="308" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1519" y="335.0" text-anchor="middle">SA2UL (TRNG only)</text>
+</g></a>
+<a href="#i-mcu_pll"><g class="blk"><title>MCU PLLs: partial. MCU-domain clock PLLs.</title>
+<rect x="1606" y="308" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1681" y="335.0" text-anchor="middle">MCU PLLs</text>
+</g></a>
+<a href="#i-mcu_ctrl_mmr"><g class="blk"><title>MCU CTRL_MMR: partial. MCU control registers: MAC address, clock selects.</title>
+<rect x="1768" y="308" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1843" y="335.0" text-anchor="middle">MCU CTRL_MMR</text>
+</g></a>
+<a href="#i-esm_mcu"><g class="blk"><title>ESM (mcu): partial. MCU error signalling, with the R5 lockstep compare unit (CCMR5).</title>
+<rect x="1444" y="366" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1519" y="393.0" text-anchor="middle">ESM (mcu)</text>
+</g></a>
+<text x="1444" y="441" class="grp">Peripherals</text>
+<a href="#i-mcu_cpsw2g"><g class="blk"><title>MCU CPSW2G (+ MDIO, CPTS): partial. One-port Ethernet in the MCU domain; the EVM&#x27;s Linux network.</title>
+<rect x="1444" y="456" width="150" height="46" rx="4" fill="#f6d36b" stroke="#000" stroke-width="3"/>
+<text x="1519" y="476.5" text-anchor="middle">MCU CPSW2G (+ MDIO,</text>
+<text x="1519" y="489.5" text-anchor="middle">CPTS)</text>
+</g></a>
+<a href="#i-ospi0"><g class="blk"><title>OSPI0 (Cadence): partial. Octal SPI NOR flash controller; the boot flash.</title>
+<rect x="1606" y="456" width="150" height="46" rx="4" fill="#f6d36b" stroke="#000" stroke-width="3"/>
+<text x="1681" y="483.0" text-anchor="middle">OSPI0 (Cadence)</text>
+</g></a>
+<a href="#i-ospi1"><g class="blk"><title>OSPI1 (Cadence): partial. Second OSPI controller (QSPI NOR on the EVM).</title>
+<rect x="1768" y="456" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1843" y="483.0" text-anchor="middle">OSPI1 (Cadence)</text>
+</g></a>
+<a href="#i-mcu_uart0"><g class="blk"><title>mcu_uart0: implemented. MCU-domain UART.</title>
+<rect x="1444" y="514" width="150" height="46" rx="4" fill="#7fd17f" stroke="#555" stroke-width="1"/>
+<text x="1519" y="541.0" text-anchor="middle">mcu_uart0</text>
+</g></a>
+<a href="#i-mcu_i2c"><g class="blk"><title>mcu_i2c0-1: implemented. MCU I2C controllers.</title>
+<rect x="1606" y="514" width="150" height="46" rx="4" fill="#7fd17f" stroke="#555" stroke-width="1"/>
+<text x="1681" y="541.0" text-anchor="middle">mcu_i2c0-1</text>
+</g></a>
+<a href="#i-mcu_spi"><g class="blk"><title>mcu_spi0-2 (McSPI): partial. MCU SPI masters.</title>
+<rect x="1768" y="514" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1843" y="541.0" text-anchor="middle">mcu_spi0-2 (McSPI)</text>
+</g></a>
+<a href="#i-mcu_mcan"><g class="blk"><title>mcu_mcan0/1 (CAN FD): partial. MCU CAN FD.</title>
+<rect x="1444" y="572" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1519" y="599.0" text-anchor="middle">mcu_mcan0/1 (CAN FD)</text>
+</g></a>
+<a href="#i-mcu_timer"><g class="blk"><title>mcu_timer0-9: implemented. MCU general-purpose timers. Not yet merged into the model.</title>
+<rect x="1606" y="572" width="150" height="46" rx="4" fill="#7fd17f" stroke="#555" stroke-width="1" stroke-dasharray="5 3"/>
+<text x="1681" y="599.0" text-anchor="middle">mcu_timer0-9</text>
+</g></a>
+<a href="#i-mcu_rti"><g class="blk"><title>mcu_watchdog0-1 (RTI): partial. MCU watchdogs.</title>
+<rect x="1768" y="572" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1843" y="599.0" text-anchor="middle">mcu_watchdog0-1 (RTI)</text>
+</g></a>
+<a href="#i-adc"><g class="blk"><title>ADCs (tscadc): partial. Two 12-bit ADCs in the MCU domain.</title>
+<rect x="1444" y="630" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1519" y="657.0" text-anchor="middle">ADCs (tscadc)</text>
+</g></a>
+<rect x="1432" y="716" width="498" height="332" rx="6" class="dom"/>
+<text x="1444" y="736" class="domtitle">WKUP domain</text>
+<text x="1444" y="757" class="grp">System</text>
+<a href="#i-dmsc"><g class="blk"><title>DMSC / TIFS (TISCI): partial. System controller (TIFS): TISCI power, clocks, resources, interrupt routes, security.</title>
+<rect x="1444" y="772" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1519" y="799.0" text-anchor="middle">DMSC / TIFS (TISCI)</text>
+</g></a>
+<a href="#i-wkup_psc"><g class="blk"><title>WKUP PSC: partial. WKUP power/sleep controller.</title>
+<rect x="1606" y="772" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1681" y="799.0" text-anchor="middle">WKUP PSC</text>
+</g></a>
+<a href="#i-wkup_ctrl_mmr"><g class="blk"><title>WKUP CTRL_MMR0 (JTAGID, boot pins): partial. Chip id, boot-mode pins, power-OK monitors.</title>
+<rect x="1768" y="772" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1843" y="792.5" text-anchor="middle">WKUP CTRL_MMR0</text>
+<text x="1843" y="805.5" text-anchor="middle">(JTAGID, boot pins)</text>
+</g></a>
+<a href="#i-wkup_intr"><g class="blk"><title>INTR: wkup GPIO router: implemented. Routes WKUP GPIO interrupts to the GIC.</title>
+<rect x="1444" y="830" width="150" height="46" rx="4" fill="#7fd17f" stroke="#555" stroke-width="1"/>
+<text x="1519" y="857.0" text-anchor="middle">INTR: wkup GPIO router</text>
+</g></a>
+<a href="#i-pad_wake"><g class="blk"><title>Pad wake-up (PADCONFIG62): partial. Wakes the SoC from a pad while it sleeps.</title>
+<rect x="1606" y="830" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1681" y="850.5" text-anchor="middle">Pad wake-up</text>
+<text x="1681" y="863.5" text-anchor="middle">(PADCONFIG62)</text>
+</g></a>
+<a href="#i-vtm"><g class="blk"><title>VTM (temperature): partial. Temperature and voltage sensors with thermal alerts.</title>
+<rect x="1768" y="830" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1843" y="857.0" text-anchor="middle">VTM (temperature)</text>
+</g></a>
+<a href="#i-safety"><g class="blk"><title>Safety blocks (PBIST, LBIST, DCC, MCRC, ECC): partial. Self-tests (PBIST, LBIST), clock checkers (DCC), CRC and ECC aggregators.</title>
+<rect x="1444" y="888" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1519" y="908.5" text-anchor="middle">Safety blocks (PBIST,</text>
+<text x="1519" y="921.5" text-anchor="middle">LBIST, DCC, MCRC, ECC)</text>
+</g></a>
+<a href="#i-esm_wkup"><g class="blk"><title>ESM (wkup): partial. WKUP error signalling module.</title>
+<rect x="1606" y="888" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1681" y="915.0" text-anchor="middle">ESM (wkup)</text>
+</g></a>
+<text x="1444" y="963" class="grp">Peripherals</text>
+<a href="#i-wkup_uart0"><g class="blk"><title>wkup_uart0: implemented. WKUP-domain UART.</title>
+<rect x="1444" y="978" width="150" height="46" rx="4" fill="#7fd17f" stroke="#555" stroke-width="1"/>
+<text x="1519" y="1005.0" text-anchor="middle">wkup_uart0</text>
+</g></a>
+<a href="#i-wkup_i2c0"><g class="blk"><title>wkup_i2c0: implemented. WKUP I2C: PMIC, board EEPROM, RTC.</title>
+<rect x="1606" y="978" width="150" height="46" rx="4" fill="#7fd17f" stroke="#000" stroke-width="3"/>
+<text x="1681" y="1005.0" text-anchor="middle">wkup_i2c0</text>
+</g></a>
+<a href="#i-wkup_gpio"><g class="blk"><title>wkup_gpio0/1: partial. WKUP GPIO.</title>
+<rect x="1768" y="978" width="150" height="46" rx="4" fill="#f6d36b" stroke="#000" stroke-width="3"/>
+<text x="1843" y="1005.0" text-anchor="middle">wkup_gpio0/1</text>
+</g></a>
+<a href="#i-am_console"><g class="blk"><title>Console UART (serial0): partial. The SK-AM69&#x27;s serial console.</title>
+<rect x="10" y="546" width="210" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="115" y="573.0" text-anchor="middle">Console UART (serial0)</text>
+</g></a>
+<a href="#i-am_tca6416"><g class="blk"><title>TCA6416 exp1 (i2c0 0x21): partial. I/O expander; line 2 powers the SD slot.</title>
+<rect x="10" y="602" width="210" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="115" y="629.0" text-anchor="middle">TCA6416 exp1 (i2c0 0x21)</text>
+</g></a>
+<a href="#i-am_tca6408"><g class="blk"><title>TCA6408 exp2 (i2c1 0x21): partial. Second I/O expander.</title>
+<rect x="10" y="658" width="210" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="115" y="685.0" text-anchor="middle">TCA6408 exp2 (i2c1 0x21)</text>
+</g></a>
+<a href="#i-am_pca9543"><g class="blk"><title>PCA9543 camera mux (0x70): partial. I2C mux to the camera connectors.</title>
+<rect x="10" y="714" width="210" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="115" y="741.0" text-anchor="middle">PCA9543 camera mux (0x70)</text>
+</g></a>
+<a href="#i-am_emmc"><g class="blk"><title>eMMC: partial. eMMC storage.</title>
+<rect x="10" y="770" width="210" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="115" y="797.0" text-anchor="middle">eMMC</text>
+</g></a>
+<a href="#i-am_sd"><g class="blk"><title>SD card slot: partial. SD card slot.</title>
+<rect x="10" y="826" width="210" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="115" y="853.0" text-anchor="middle">SD card slot</text>
+</g></a>
+<a href="#i-am_unmod"><g class="blk"><title>TPS62873, TCAN1042, PCIe/USB/DP parts: unsupported. Regulator, CAN transceiver, PCIe/USB/DP parts.</title>
+<rect x="10" y="882" width="210" height="46" rx="4" fill="#d0d0d0" stroke="#555" stroke-width="1"/>
+<text x="115" y="902.5" text-anchor="middle">TPS62873, TCAN1042, PCIe/USB/DP</text>
+<text x="115" y="915.5" text-anchor="middle">parts</text>
+</g></a>
+<a href="#i-am_dp83867"><g class="blk"><title>DP83867 PHY (MDIO 0): partial. Gigabit PHY of the MCU Ethernet port.</title>
+<rect x="2094" y="456" width="210" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="2199" y="483.0" text-anchor="middle">DP83867 PHY (MDIO 0)</text>
+</g></a>
+<a href="#i-am_flash"><g class="blk"><title>OSPI0 flash (S28HS512T): partial. OSPI boot flash.</title>
+<rect x="2094" y="512" width="210" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="2199" y="539.0" text-anchor="middle">OSPI0 flash (S28HS512T)</text>
+</g></a>
+<a href="#i-am_eeprom"><g class="blk"><title>AT24C512C EEPROM (0x51): partial. Board ID EEPROM.</title>
+<rect x="2094" y="978" width="210" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="2199" y="1005.0" text-anchor="middle">AT24C512C EEPROM (0x51)</text>
+</g></a>
+<a href="#i-am_pmic"><g class="blk"><title>TPS6594 PMIC-A (0x48): partial. Power management IC with its interrupt line.</title>
+<rect x="2094" y="1034" width="210" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="2199" y="1061.0" text-anchor="middle">TPS6594 PMIC-A (0x48)</text>
+</g></a>
+<g><title>Console UART (serial0) to main_uart8</title><polyline points="220.0,569.0 235.0,569.0 235.0,537.5 410.0,537.5 410.0,546.0" class="halo"/><polyline points="220.0,569.0 235.0,569.0 235.0,537.5 410.0,537.5 410.0,546.0" class="wire" stroke="#1f5fbf"/><circle cx="410.0" cy="546.0" r="3" fill="#1f5fbf"/></g>
+<g><title>TCA6416 exp1 (i2c0 0x21) to main_i2c</title><polyline points="220.0,625.0 252.1,625.0 252.1,540.0 734.0,540.0 734.0,546.0" class="halo"/><polyline points="220.0,625.0 252.1,625.0 252.1,540.0 734.0,540.0 734.0,546.0" class="wire" stroke="#b8336a"/><circle cx="734.0" cy="546.0" r="3" fill="#b8336a"/></g>
+<g><title>TCA6408 exp2 (i2c1 0x21) to main_i2c</title><polyline points="220.0,681.0 269.3,681.0 269.3,542.5 756.0,542.5 756.0,546.0" class="halo"/><polyline points="220.0,681.0 269.3,681.0 269.3,542.5 756.0,542.5 756.0,546.0" class="wire" stroke="#2a8a5a"/><circle cx="756.0" cy="546.0" r="3" fill="#2a8a5a"/></g>
+<g><title>PCA9543 camera mux (0x70) to main_i2c</title><polyline points="220.0,737.0 286.4,737.0 286.4,537.5 778.0,537.5 778.0,546.0" class="halo"/><polyline points="220.0,737.0 286.4,737.0 286.4,537.5 778.0,537.5 778.0,546.0" class="wire" stroke="#8a5a00"/><circle cx="778.0" cy="546.0" r="3" fill="#8a5a00"/></g>
+<g><title>eMMC to sdhci0</title><polyline points="220.0,793.0 303.6,793.0 303.6,598.0 734.0,598.0 734.0,604.0" class="halo"/><polyline points="220.0,793.0 303.6,793.0 303.6,598.0 734.0,598.0 734.0,604.0" class="wire" stroke="#6a3fb5"/><circle cx="734.0" cy="604.0" r="3" fill="#6a3fb5"/></g>
+<g><title>SD card slot to sdhci1</title><polyline points="220.0,849.0 320.7,849.0 320.7,600.5 896.0,600.5 896.0,604.0" class="halo"/><polyline points="220.0,849.0 320.7,849.0 320.7,600.5 896.0,600.5 896.0,604.0" class="wire" stroke="#0f7f8f"/><circle cx="896.0" cy="604.0" r="3" fill="#0f7f8f"/></g>
+<g><title>TPS62873, TCAN1042, PCIe/USB/DP parts to wkup_i2c0</title><polyline points="220.0,902.0 337.9,902.0 337.9,1054.0 1426.0,1054.0 1426.0,969.5 1620.0,969.5 1620.0,978.0" class="halo"/><polyline points="220.0,902.0 337.9,902.0 337.9,1054.0 1426.0,1054.0 1426.0,969.5 1620.0,969.5 1620.0,978.0" class="wire" stroke="#c0392b"/><circle cx="1620.0" cy="978.0" r="3" fill="#c0392b"/></g>
+<g><title>TPS62873, TCAN1042, PCIe/USB/DP parts to main_mcan</title><polyline points="220.0,908.0 337.9,908.0 337.9,540.0 1220.0,540.0 1220.0,546.0" class="halo"/><polyline points="220.0,908.0 337.9,908.0 337.9,540.0 1220.0,540.0 1220.0,546.0" class="wire" stroke="#c0392b"/><circle cx="1220.0" cy="546.0" r="3" fill="#c0392b"/></g>
+<g><title>DP83867 PHY (MDIO 0) to mcu_cpsw2g</title><polyline points="2094.0,479.0 2079.0,479.0 2079.0,450.0 1458.0,450.0 1458.0,456.0" class="halo"/><polyline points="2094.0,479.0 2079.0,479.0 2079.0,450.0 1458.0,450.0 1458.0,456.0" class="wire" stroke="#556b2f"/><circle cx="1458.0" cy="456.0" r="3" fill="#556b2f"/></g>
+<g><title>OSPI0 flash (S28HS512T) to ospi0</title><polyline points="2094.0,535.0 2049.0,535.0 2049.0,452.5 1620.0,452.5 1620.0,456.0" class="halo"/><polyline points="2094.0,535.0 2049.0,535.0 2049.0,452.5 1620.0,452.5 1620.0,456.0" class="wire" stroke="#7f4f9f"/><circle cx="1620.0" cy="456.0" r="3" fill="#7f4f9f"/></g>
+<g><title>AT24C512C EEPROM (0x51) to wkup_i2c0</title><polyline points="2094.0,1001.0 2019.0,1001.0 2019.0,969.5 1642.0,969.5 1642.0,978.0" class="halo"/><polyline points="2094.0,1001.0 2019.0,1001.0 2019.0,969.5 1642.0,969.5 1642.0,978.0" class="wire" stroke="#2f4f6f"/><circle cx="1642.0" cy="978.0" r="3" fill="#2f4f6f"/></g>
+<g><title>TPS6594 PMIC-A (0x48) to wkup_i2c0</title><polyline points="2094.0,1054.0 1989.0,1054.0 1989.0,972.0 1664.0,972.0 1664.0,978.0" class="halo"/><polyline points="2094.0,1054.0 1989.0,1054.0 1989.0,972.0 1664.0,972.0 1664.0,978.0" class="wire" stroke="#1f5fbf"/><circle cx="1664.0" cy="978.0" r="3" fill="#1f5fbf"/></g>
+<g><title>TPS6594 PMIC-A (0x48) to wkup_gpio</title><polyline points="2094.0,1060.0 1989.0,1060.0 1989.0,974.5 1782.0,974.5 1782.0,978.0" class="halo"/><polyline points="2094.0,1060.0 1989.0,1060.0 1989.0,974.5 1782.0,974.5 1782.0,978.0" class="wire" stroke="#1f5fbf"/><circle cx="1782.0" cy="978.0" r="3" fill="#1f5fbf"/></g>
+</svg>
+</div><h3>Board parts of am69-sk</h3><ul class="blist">
+<li><b>Console UART (serial0)</b> (on main_uart8) <span class="st" style="background:#f6d36b">partial</span>: The SK-AM69&#x27;s serial console.</li>
+<li><b>DP83867 PHY (MDIO 0)</b> (on mcu_cpsw2g) <span class="st" style="background:#f6d36b">partial</span>: Gigabit PHY of the MCU Ethernet port.</li>
+<li><b>AT24C512C EEPROM (0x51)</b> (on wkup_i2c0) <span class="st" style="background:#f6d36b">partial</span>: Board ID EEPROM.</li>
+<li><b>TPS6594 PMIC-A (0x48)</b> (on wkup_i2c0, wkup_gpio) <span class="st" style="background:#f6d36b">partial</span>: Power management IC with its interrupt line.</li>
+<li><b>TCA6416 exp1 (i2c0 0x21)</b> (on main_i2c) <span class="st" style="background:#f6d36b">partial</span>: I/O expander; line 2 powers the SD slot.</li>
+<li><b>TCA6408 exp2 (i2c1 0x21)</b> (on main_i2c) <span class="st" style="background:#f6d36b">partial</span>: Second I/O expander.</li>
+<li><b>PCA9543 camera mux (0x70)</b> (on main_i2c) <span class="st" style="background:#f6d36b">partial</span>: I2C mux to the camera connectors.</li>
+<li><b>OSPI0 flash (S28HS512T)</b> (on ospi0) <span class="st" style="background:#f6d36b">partial</span>: OSPI boot flash.</li>
+<li><b>eMMC</b> (on sdhci0) <span class="st" style="background:#f6d36b">partial</span>: eMMC storage.</li>
+<li><b>SD card slot</b> (on sdhci1) <span class="st" style="background:#f6d36b">partial</span>: SD card slot.</li>
+<li><b>TPS62873, TCAN1042, PCIe/USB/DP parts</b> (on wkup_i2c0, main_mcan) <span class="st" style="background:#d0d0d0">unsupported</span>: Regulator, CAN transceiver, PCIe/USB/DP parts.</li>
+</ul>
+<h2 id="aquila-am69">Machine aquila-am69-dev / -clover (Toradex Aquila AM69)</h2>
+<p>Not yet merged into the model; its parts are drawn dashed. Board parts: 0 implemented, 9 partial, 0 stubbed-planned, 0 stubbed-final, 1 unsupported.</p>
+<div class="scroll">
+<svg xmlns="http://www.w3.org/2000/svg" style="width:100%;max-width:2314px;height:auto" viewBox="0 0 2314 1114" role="img" aria-label="aquila-am69-dev / -clover (Toradex Aquila AM69)">
+<rect x="370" y="10" width="1574" height="1094" rx="8" class="soc"/>
+<text x="384" y="34" class="soctitle">TI J784S4 (TDA4VH) SoC, as modelled in QEMU</text>
+<rect x="384" y="46" width="984" height="744" rx="6" class="dom"/>
+<text x="396" y="66" class="domtitle">MAIN domain</text>
+<text x="396" y="87" class="grp">Compute</text>
+<a href="#i-a72_c0"><g class="blk"><title>A72 cluster 0 (4 x Cortex-A72): partial. Four Cortex-A72 application cores with MMU, EL3/EL2 and PMU; run Linux or the hypervisor.</title>
+<rect x="396" y="102" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="471" y="122.5" text-anchor="middle">A72 cluster 0 (4 x</text>
+<text x="471" y="135.5" text-anchor="middle">Cortex-A72)</text>
+</g></a>
+<a href="#i-a72_c1"><g class="blk"><title>A72 cluster 1 (4 x Cortex-A72): partial. The other four A72 cores.</title>
+<rect x="558" y="102" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="633" y="122.5" text-anchor="middle">A72 cluster 1 (4 x</text>
+<text x="633" y="135.5" text-anchor="middle">Cortex-A72)</text>
+</g></a>
+<a href="#i-gic"><g class="blk"><title>GICv3 (GIC-500): partial. Interrupt controller of the A72s: distributor, redistributors, CPU interfaces with virtualization.</title>
+<rect x="720" y="102" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="795" y="129.0" text-anchor="middle">GICv3 (GIC-500)</text>
+</g></a>
+<a href="#i-gic_its"><g class="blk"><title>GIC ITS, GICC/GICH/GICV: unsupported. Turns PCIe message interrupts (MSI) into GIC LPIs; also used to give guests MSIs.</title>
+<rect x="882" y="102" width="150" height="46" rx="4" fill="#d0d0d0" stroke="#555" stroke-width="1"/>
+<text x="957" y="122.5" text-anchor="middle">GIC ITS,</text>
+<text x="957" y="135.5" text-anchor="middle">GICC/GICH/GICV</text>
+</g></a>
+<a href="#i-arch_timer"><g class="blk"><title>Architectural timers: partial. Per-core generic timers: physical, virtual and hypervisor (CNTHP).</title>
+<rect x="1044" y="102" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1119" y="129.0" text-anchor="middle">Architectural timers</text>
+</g></a>
+<a href="#i-main_r5f"><g class="blk"><title>MAIN R5FSS0-2 (6 x R5F): partial. Six real-time R5F cores in three clusters, for TI&#x27;s MAIN-domain firmware.</title>
+<rect x="1206" y="102" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1281" y="122.5" text-anchor="middle">MAIN R5FSS0-2 (6 x</text>
+<text x="1281" y="135.5" text-anchor="middle">R5F)</text>
+</g></a>
+<a href="#i-r5f_lockstep"><g class="blk"><title>R5F cluster lockstep: partial. Runs a cluster&#x27;s two R5Fs in lockstep, comparing them for safety.</title>
+<rect x="396" y="160" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="471" y="187.0" text-anchor="middle">R5F cluster lockstep</text>
+</g></a>
+<a href="#i-c7x"><g class="blk"><title>C7x/C71 DSPs (4 x C7120): partial. Four C7x DSPs with matrix accelerators, for vision and AI.</title>
+<rect x="558" y="160" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="633" y="180.5" text-anchor="middle">C7x/C71 DSPs (4 x</text>
+<text x="633" y="193.5" text-anchor="middle">C7120)</text>
+</g></a>
+<a href="#i-gpu"><g class="blk"><title>GPU: unsupported. 3D graphics core.</title>
+<rect x="720" y="160" width="150" height="46" rx="4" fill="#d0d0d0" stroke="#555" stroke-width="1"/>
+<text x="795" y="187.0" text-anchor="middle">GPU</text>
+</g></a>
+<a href="#i-vpu"><g class="blk"><title>Video codec (VPU): unsupported. Hardware video encode and decode.</title>
+<rect x="882" y="160" width="150" height="46" rx="4" fill="#d0d0d0" stroke="#555" stroke-width="1"/>
+<text x="957" y="187.0" text-anchor="middle">Video codec (VPU)</text>
+</g></a>
+<a href="#i-clec"><g class="blk"><title>CLEC (compute cluster): partial. Routes SoC events into the C7x cluster&#x27;s interrupt inputs.</title>
+<rect x="1044" y="160" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1119" y="187.0" text-anchor="middle">CLEC (compute cluster)</text>
+</g></a>
+<a href="#i-cc_cfg"><g class="blk"><title>COMPUTE_CLUSTER CC: partial. Compute cluster control and self-test registers.</title>
+<rect x="1206" y="160" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1281" y="187.0" text-anchor="middle">COMPUTE_CLUSTER CC</text>
+</g></a>
+<text x="396" y="235" class="grp">Memory</text>
+<a href="#i-ddr"><g class="blk"><title>DDR (2 GB default, EVM): partial. Main DRAM: 2 GB on the EVM.</title>
+<rect x="396" y="250" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="471" y="270.5" text-anchor="middle">DDR (2 GB default,</text>
+<text x="471" y="283.5" text-anchor="middle">EVM)</text>
+</g></a>
+<a href="#i-ddrss"><g class="blk"><title>DDRSS0-3 controllers: partial. LPDDR4 controllers and PHYs: init, training, refresh, ECC.</title>
+<rect x="558" y="250" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="633" y="277.0" text-anchor="middle">DDRSS0-3 controllers</text>
+</g></a>
+<a href="#i-msmc"><g class="blk"><title>MSMC SRAM 8 MB: partial. 8 MB on-chip shared SRAM, partly usable as L3 cache.</title>
+<rect x="720" y="250" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="795" y="277.0" text-anchor="middle">MSMC SRAM 8 MB</text>
+</g></a>
+<text x="396" y="325" class="grp">Interconnect, DMA and system</text>
+<a href="#i-main_navss"><g class="blk"><title>MAIN NAVSS: partial. Navigator subsystem: packet DMA, rings, interrupt aggregation for Ethernet and peripherals.</title>
+<rect x="396" y="340" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="471" y="367.0" text-anchor="middle">MAIN NAVSS</text>
+</g></a>
+<a href="#i-main_udmap"><g class="blk"><title>main_udmap (UDMA-P): partial. Main DMA engine: CPSW9G packet DMA, memcpy for OSPI reads.</title>
+<rect x="558" y="340" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="633" y="367.0" text-anchor="middle">main_udmap (UDMA-P)</text>
+</g></a>
+<a href="#i-main_ringacc"><g class="blk"><title>main_ringacc: partial. Hardware ring queues that pass DMA descriptors between software and DMA.</title>
+<rect x="720" y="340" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="795" y="367.0" text-anchor="middle">main_ringacc</text>
+</g></a>
+<a href="#i-main_inta"><g class="blk"><title>INTA (main_udmass_inta): partial. Aggregates DMA and ring events into interrupts for the GIC.</title>
+<rect x="882" y="340" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="957" y="360.5" text-anchor="middle">INTA</text>
+<text x="957" y="373.5" text-anchor="middle">(main_udmass_inta)</text>
+</g></a>
+<a href="#i-main_intr"><g class="blk"><title>INTR: main GPIO + NAVSS routers: implemented. Interrupt routers: steer GPIO and NAVSS events to GIC lines, set by TISCI.</title>
+<rect x="1044" y="340" width="150" height="46" rx="4" fill="#7fd17f" stroke="#555" stroke-width="1"/>
+<text x="1119" y="360.5" text-anchor="middle">INTR: main GPIO +</text>
+<text x="1119" y="373.5" text-anchor="middle">NAVSS routers</text>
+</g></a>
+<a href="#i-bcdma"><g class="blk"><title>BCDMA (CSI): partial. Block-copy DMA for camera (CSI) data.</title>
+<rect x="1206" y="340" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1281" y="367.0" text-anchor="middle">BCDMA (CSI)</text>
+</g></a>
+<a href="#i-main_secproxy"><g class="blk"><title>Secure proxy (main): partial. Message channels to the system firmware: every TISCI call goes through it.</title>
+<rect x="396" y="398" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="471" y="425.0" text-anchor="middle">Secure proxy (main)</text>
+</g></a>
+<a href="#i-mailbox"><g class="blk"><title>Mailboxes 0-11: partial. Hardware mailboxes for messages between A72, R5 and DSP cores.</title>
+<rect x="558" y="398" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="633" y="425.0" text-anchor="middle">Mailboxes 0-11</text>
+</g></a>
+<a href="#i-spinlock"><g class="blk"><title>HW spinlock (256): partial. 256 hardware locks shared between cores.</title>
+<rect x="720" y="398" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="795" y="425.0" text-anchor="middle">HW spinlock (256)</text>
+</g></a>
+<a href="#i-gtc"><g class="blk"><title>GTC (timebase counter): partial. Global timebase counter feeding every core&#x27;s architectural timer.</title>
+<rect x="882" y="398" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="957" y="425.0" text-anchor="middle">GTC (timebase counter)</text>
+</g></a>
+<a href="#i-main_pll_psc"><g class="blk"><title>MAIN PLLs and PSC: partial. Clock PLLs and the power/sleep controller that switches power domains.</title>
+<rect x="1044" y="398" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1119" y="425.0" text-anchor="middle">MAIN PLLs and PSC</text>
+</g></a>
+<a href="#i-main_ctrl_mmr"><g class="blk"><title>CTRL_MMR0 (pinmux, lane sel.): partial. System control registers: pinmux, SERDES lane mux, clock selects.</title>
+<rect x="1206" y="398" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1281" y="418.5" text-anchor="middle">CTRL_MMR0 (pinmux,</text>
+<text x="1281" y="431.5" text-anchor="middle">lane sel.)</text>
+</g></a>
+<a href="#i-esm_main"><g class="blk"><title>ESM (main): partial. Error signalling module: collects hardware errors, raises interrupts and the error pin.</title>
+<rect x="396" y="456" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="471" y="483.0" text-anchor="middle">ESM (main)</text>
+</g></a>
+<a href="#i-cbass_err"><g class="blk"><title>CBASS null-error loggers (MAIN, MCU, WKUP): partial. Capture the first access to an unmapped hole: address, Route ID, Priv ID, direction; raise its interrupt.</title>
+<rect x="558" y="456" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="633" y="470.0" text-anchor="middle">CBASS null-error</text>
+<text x="633" y="483.0" text-anchor="middle">loggers (MAIN, MCU,</text>
+<text x="633" y="496.0" text-anchor="middle">WKUP)</text>
+</g></a>
+<text x="396" y="531" class="grp">Peripherals</text>
+<a href="#i-main_uart8"><g class="blk"><title>main_uart8 (EVM console): implemented. 16550-type UART with TI&#x27;s extras; the EVM&#x27;s console.</title>
+<rect x="396" y="546" width="150" height="46" rx="4" fill="#7fd17f" stroke="#000" stroke-width="3"/>
+<text x="471" y="566.5" text-anchor="middle">main_uart8 (EVM</text>
+<text x="471" y="579.5" text-anchor="middle">console)</text>
+</g></a>
+<a href="#i-main_uarts"><g class="blk"><title>main_uart0-7, 9: implemented. The other MAIN UARTs.</title>
+<rect x="558" y="546" width="150" height="46" rx="4" fill="#7fd17f" stroke="#555" stroke-width="1"/>
+<text x="633" y="573.0" text-anchor="middle">main_uart0-7, 9</text>
+</g></a>
+<a href="#i-main_i2c"><g class="blk"><title>main_i2c0-6: implemented. I2C controllers for board devices (expanders, sensors).</title>
+<rect x="720" y="546" width="150" height="46" rx="4" fill="#7fd17f" stroke="#000" stroke-width="3"/>
+<text x="795" y="573.0" text-anchor="middle">main_i2c0-6</text>
+</g></a>
+<a href="#i-main_spi"><g class="blk"><title>main_spi0-7 (McSPI): partial. SPI masters.</title>
+<rect x="882" y="546" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="957" y="573.0" text-anchor="middle">main_spi0-7 (McSPI)</text>
+</g></a>
+<a href="#i-main_gpio"><g class="blk"><title>main_gpio0/2/4/6: partial. GPIO banks with edge interrupts.</title>
+<rect x="1044" y="546" width="150" height="46" rx="4" fill="#f6d36b" stroke="#000" stroke-width="3"/>
+<text x="1119" y="573.0" text-anchor="middle">main_gpio0/2/4/6</text>
+</g></a>
+<a href="#i-main_mcan"><g class="blk"><title>main_mcan0-17 (CAN FD): partial. CAN FD controllers.</title>
+<rect x="1206" y="546" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1281" y="573.0" text-anchor="middle">main_mcan0-17 (CAN FD)</text>
+</g></a>
+<a href="#i-main_timer"><g class="blk"><title>main_timer0-19: implemented. General-purpose timers with compare, capture, PWM, the 1 ms tick and cascading. Not yet merged into the model.</title>
+<rect x="396" y="604" width="150" height="46" rx="4" fill="#7fd17f" stroke="#555" stroke-width="1" stroke-dasharray="5 3"/>
+<text x="471" y="631.0" text-anchor="middle">main_timer0-19</text>
+</g></a>
+<a href="#i-main_rti"><g class="blk"><title>RTI watchdog0-18: partial. Windowed watchdogs (RTI).</title>
+<rect x="558" y="604" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="633" y="631.0" text-anchor="middle">RTI watchdog0-18</text>
+</g></a>
+<a href="#i-sdhci0"><g class="blk"><title>MMCSD0 (eMMC host): partial. eMMC host controller (8-bit, HS200/HS400).</title>
+<rect x="720" y="604" width="150" height="46" rx="4" fill="#f6d36b" stroke="#000" stroke-width="3"/>
+<text x="795" y="631.0" text-anchor="middle">MMCSD0 (eMMC host)</text>
+</g></a>
+<a href="#i-sdhci1"><g class="blk"><title>MMCSD1 (SD host): partial. SD card host controller.</title>
+<rect x="882" y="604" width="150" height="46" rx="4" fill="#f6d36b" stroke="#000" stroke-width="3"/>
+<text x="957" y="631.0" text-anchor="middle">MMCSD1 (SD host)</text>
+</g></a>
+<a href="#i-cpsw9g"><g class="blk"><title>CPSW9G (8 ports): partial. 8-port Ethernet switch with ALE.</title>
+<rect x="1044" y="604" width="150" height="46" rx="4" fill="#f6d36b" stroke="#000" stroke-width="3"/>
+<text x="1119" y="631.0" text-anchor="middle">CPSW9G (8 ports)</text>
+</g></a>
+<a href="#i-cpsw2g_main"><g class="blk"><title>CPSW2G (main_cpsw1): partial. One-port Ethernet switch in MAIN.</title>
+<rect x="1206" y="604" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1281" y="631.0" text-anchor="middle">CPSW2G (main_cpsw1)</text>
+</g></a>
+<a href="#i-main_cpts"><g class="blk"><title>main_cpts: unsupported. PTP time-sync timestamping for CPSW9G.</title>
+<rect x="396" y="662" width="150" height="46" rx="4" fill="#d0d0d0" stroke="#555" stroke-width="1"/>
+<text x="471" y="689.0" text-anchor="middle">main_cpts</text>
+</g></a>
+<a href="#i-serdes2"><g class="blk"><title>SERDES2 (WIZ + Torrent): partial. Multi-protocol SERDES; QSGMII lanes for the EVM&#x27;s CPSW9G ports 5-8.</title>
+<rect x="558" y="662" width="150" height="46" rx="4" fill="#f6d36b" stroke="#000" stroke-width="3"/>
+<text x="633" y="682.5" text-anchor="middle">SERDES2 (WIZ +</text>
+<text x="633" y="695.5" text-anchor="middle">Torrent)</text>
+</g></a>
+<a href="#i-serdes014"><g class="blk"><title>SERDES0, 1, 4 (WIZ + Torrent): partial. SERDES 0, 1, 4.</title>
+<rect x="720" y="662" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="795" y="682.5" text-anchor="middle">SERDES0, 1, 4 (WIZ +</text>
+<text x="795" y="695.5" text-anchor="middle">Torrent)</text>
+</g></a>
+<a href="#i-ufs"><g class="blk"><title>UFS: unsupported. UFS flash storage host.</title>
+<rect x="882" y="662" width="150" height="46" rx="4" fill="#d0d0d0" stroke="#555" stroke-width="1"/>
+<text x="957" y="689.0" text-anchor="middle">UFS</text>
+</g></a>
+<a href="#i-pcie"><g class="blk"><title>PCIe: unsupported. PCIe root complexes.</title>
+<rect x="1044" y="662" width="150" height="46" rx="4" fill="#d0d0d0" stroke="#555" stroke-width="1"/>
+<text x="1119" y="689.0" text-anchor="middle">PCIe</text>
+</g></a>
+<a href="#i-usb"><g class="blk"><title>USB: unsupported. USB controllers.</title>
+<rect x="1206" y="662" width="150" height="46" rx="4" fill="#d0d0d0" stroke="#555" stroke-width="1"/>
+<text x="1281" y="689.0" text-anchor="middle">USB</text>
+</g></a>
+<a href="#i-display"><g class="blk"><title>DSS, DSI, DP, CSI-2: unsupported. Display subsystem, DSI/DP outputs, CSI-2 camera inputs.</title>
+<rect x="396" y="720" width="150" height="46" rx="4" fill="#d0d0d0" stroke="#555" stroke-width="1"/>
+<text x="471" y="747.0" text-anchor="middle">DSS, DSI, DP, CSI-2</text>
+</g></a>
+<a href="#i-mcasp"><g class="blk"><title>McASP: unsupported. Audio serial ports.</title>
+<rect x="558" y="720" width="150" height="46" rx="4" fill="#d0d0d0" stroke="#555" stroke-width="1"/>
+<text x="633" y="747.0" text-anchor="middle">McASP</text>
+</g></a>
+<rect x="1432" y="46" width="498" height="654" rx="6" class="dom"/>
+<text x="1444" y="66" class="domtitle">MCU domain</text>
+<text x="1444" y="87" class="grp">Compute and memory</text>
+<a href="#i-mcu_r5f"><g class="blk"><title>MCU R5FSS0 (2 x R5F): partial. Two R5F cores; core 0 runs TI&#x27;s R5 SPL, the first boot stage.</title>
+<rect x="1444" y="102" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1519" y="129.0" text-anchor="middle">MCU R5FSS0 (2 x R5F)</text>
+</g></a>
+<a href="#i-mcu_vim"><g class="blk"><title>MCU R5FSS0 VIM: implemented. Interrupt controller of the MCU R5 cores.</title>
+<rect x="1606" y="102" width="150" height="46" rx="4" fill="#7fd17f" stroke="#555" stroke-width="1"/>
+<text x="1681" y="129.0" text-anchor="middle">MCU R5FSS0 VIM</text>
+</g></a>
+<a href="#i-mcu_rat"><g class="blk"><title>MCU R5FSS0 RAT: partial. Maps the R5&#x27;s 32-bit addresses onto the 64-bit SoC map.</title>
+<rect x="1768" y="102" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1843" y="129.0" text-anchor="middle">MCU R5FSS0 RAT</text>
+</g></a>
+<a href="#i-mcu_sram"><g class="blk"><title>MCU SRAM 1 MB: partial. 1 MB on-chip SRAM in the MCU domain.</title>
+<rect x="1444" y="160" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1519" y="187.0" text-anchor="middle">MCU SRAM 1 MB</text>
+</g></a>
+<text x="1444" y="235" class="grp">NAVSS and system</text>
+<a href="#i-mcu_udmap"><g class="blk"><title>MCU NAVSS: mcu_udmap: partial. MCU-domain packet DMA, for CPSW2G Ethernet.</title>
+<rect x="1444" y="250" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1519" y="277.0" text-anchor="middle">MCU NAVSS: mcu_udmap</text>
+</g></a>
+<a href="#i-mcu_ringacc"><g class="blk"><title>mcu_ringacc: partial. MCU-domain ring queues for that DMA.</title>
+<rect x="1606" y="250" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1681" y="277.0" text-anchor="middle">mcu_ringacc</text>
+</g></a>
+<a href="#i-mcu_secproxy"><g class="blk"><title>MCU + SA3 secure proxies: partial. Secure proxies to TIFS used by the R5 boot chain.</title>
+<rect x="1768" y="250" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1843" y="270.5" text-anchor="middle">MCU + SA3 secure</text>
+<text x="1843" y="283.5" text-anchor="middle">proxies</text>
+</g></a>
+<a href="#i-sa2ul"><g class="blk"><title>SA2UL (TRNG only): partial. Crypto accelerator; here only its random number generator.</title>
+<rect x="1444" y="308" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1519" y="335.0" text-anchor="middle">SA2UL (TRNG only)</text>
+</g></a>
+<a href="#i-mcu_pll"><g class="blk"><title>MCU PLLs: partial. MCU-domain clock PLLs.</title>
+<rect x="1606" y="308" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1681" y="335.0" text-anchor="middle">MCU PLLs</text>
+</g></a>
+<a href="#i-mcu_ctrl_mmr"><g class="blk"><title>MCU CTRL_MMR: partial. MCU control registers: MAC address, clock selects.</title>
+<rect x="1768" y="308" width="150" height="46" rx="4" fill="#f6d36b" stroke="#000" stroke-width="3"/>
+<text x="1843" y="335.0" text-anchor="middle">MCU CTRL_MMR</text>
+</g></a>
+<a href="#i-esm_mcu"><g class="blk"><title>ESM (mcu): partial. MCU error signalling, with the R5 lockstep compare unit (CCMR5).</title>
+<rect x="1444" y="366" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1519" y="393.0" text-anchor="middle">ESM (mcu)</text>
+</g></a>
+<text x="1444" y="441" class="grp">Peripherals</text>
+<a href="#i-mcu_cpsw2g"><g class="blk"><title>MCU CPSW2G (+ MDIO, CPTS): partial. One-port Ethernet in the MCU domain; the EVM&#x27;s Linux network.</title>
+<rect x="1444" y="456" width="150" height="46" rx="4" fill="#f6d36b" stroke="#000" stroke-width="3"/>
+<text x="1519" y="476.5" text-anchor="middle">MCU CPSW2G (+ MDIO,</text>
+<text x="1519" y="489.5" text-anchor="middle">CPTS)</text>
+</g></a>
+<a href="#i-ospi0"><g class="blk"><title>OSPI0 (Cadence): partial. Octal SPI NOR flash controller; the boot flash.</title>
+<rect x="1606" y="456" width="150" height="46" rx="4" fill="#f6d36b" stroke="#000" stroke-width="3"/>
+<text x="1681" y="483.0" text-anchor="middle">OSPI0 (Cadence)</text>
+</g></a>
+<a href="#i-ospi1"><g class="blk"><title>OSPI1 (Cadence): partial. Second OSPI controller (QSPI NOR on the EVM).</title>
+<rect x="1768" y="456" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1843" y="483.0" text-anchor="middle">OSPI1 (Cadence)</text>
+</g></a>
+<a href="#i-mcu_uart0"><g class="blk"><title>mcu_uart0: implemented. MCU-domain UART.</title>
+<rect x="1444" y="514" width="150" height="46" rx="4" fill="#7fd17f" stroke="#555" stroke-width="1"/>
+<text x="1519" y="541.0" text-anchor="middle">mcu_uart0</text>
+</g></a>
+<a href="#i-mcu_i2c"><g class="blk"><title>mcu_i2c0-1: implemented. MCU I2C controllers.</title>
+<rect x="1606" y="514" width="150" height="46" rx="4" fill="#7fd17f" stroke="#000" stroke-width="3"/>
+<text x="1681" y="541.0" text-anchor="middle">mcu_i2c0-1</text>
+</g></a>
+<a href="#i-mcu_spi"><g class="blk"><title>mcu_spi0-2 (McSPI): partial. MCU SPI masters.</title>
+<rect x="1768" y="514" width="150" height="46" rx="4" fill="#f6d36b" stroke="#000" stroke-width="3"/>
+<text x="1843" y="541.0" text-anchor="middle">mcu_spi0-2 (McSPI)</text>
+</g></a>
+<a href="#i-mcu_mcan"><g class="blk"><title>mcu_mcan0/1 (CAN FD): partial. MCU CAN FD.</title>
+<rect x="1444" y="572" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1519" y="599.0" text-anchor="middle">mcu_mcan0/1 (CAN FD)</text>
+</g></a>
+<a href="#i-mcu_timer"><g class="blk"><title>mcu_timer0-9: implemented. MCU general-purpose timers. Not yet merged into the model.</title>
+<rect x="1606" y="572" width="150" height="46" rx="4" fill="#7fd17f" stroke="#555" stroke-width="1" stroke-dasharray="5 3"/>
+<text x="1681" y="599.0" text-anchor="middle">mcu_timer0-9</text>
+</g></a>
+<a href="#i-mcu_rti"><g class="blk"><title>mcu_watchdog0-1 (RTI): partial. MCU watchdogs.</title>
+<rect x="1768" y="572" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1843" y="599.0" text-anchor="middle">mcu_watchdog0-1 (RTI)</text>
+</g></a>
+<a href="#i-adc"><g class="blk"><title>ADCs (tscadc): partial. Two 12-bit ADCs in the MCU domain.</title>
+<rect x="1444" y="630" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1519" y="657.0" text-anchor="middle">ADCs (tscadc)</text>
+</g></a>
+<rect x="1432" y="716" width="498" height="332" rx="6" class="dom"/>
+<text x="1444" y="736" class="domtitle">WKUP domain</text>
+<text x="1444" y="757" class="grp">System</text>
+<a href="#i-dmsc"><g class="blk"><title>DMSC / TIFS (TISCI): partial. System controller (TIFS): TISCI power, clocks, resources, interrupt routes, security.</title>
+<rect x="1444" y="772" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1519" y="799.0" text-anchor="middle">DMSC / TIFS (TISCI)</text>
+</g></a>
+<a href="#i-wkup_psc"><g class="blk"><title>WKUP PSC: partial. WKUP power/sleep controller.</title>
+<rect x="1606" y="772" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1681" y="799.0" text-anchor="middle">WKUP PSC</text>
+</g></a>
+<a href="#i-wkup_ctrl_mmr"><g class="blk"><title>WKUP CTRL_MMR0 (JTAGID, boot pins): partial. Chip id, boot-mode pins, power-OK monitors.</title>
+<rect x="1768" y="772" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1843" y="792.5" text-anchor="middle">WKUP CTRL_MMR0</text>
+<text x="1843" y="805.5" text-anchor="middle">(JTAGID, boot pins)</text>
+</g></a>
+<a href="#i-wkup_intr"><g class="blk"><title>INTR: wkup GPIO router: implemented. Routes WKUP GPIO interrupts to the GIC.</title>
+<rect x="1444" y="830" width="150" height="46" rx="4" fill="#7fd17f" stroke="#555" stroke-width="1"/>
+<text x="1519" y="857.0" text-anchor="middle">INTR: wkup GPIO router</text>
+</g></a>
+<a href="#i-pad_wake"><g class="blk"><title>Pad wake-up (PADCONFIG62): partial. Wakes the SoC from a pad while it sleeps.</title>
+<rect x="1606" y="830" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1681" y="850.5" text-anchor="middle">Pad wake-up</text>
+<text x="1681" y="863.5" text-anchor="middle">(PADCONFIG62)</text>
+</g></a>
+<a href="#i-vtm"><g class="blk"><title>VTM (temperature): partial. Temperature and voltage sensors with thermal alerts.</title>
+<rect x="1768" y="830" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1843" y="857.0" text-anchor="middle">VTM (temperature)</text>
+</g></a>
+<a href="#i-safety"><g class="blk"><title>Safety blocks (PBIST, LBIST, DCC, MCRC, ECC): partial. Self-tests (PBIST, LBIST), clock checkers (DCC), CRC and ECC aggregators.</title>
+<rect x="1444" y="888" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1519" y="908.5" text-anchor="middle">Safety blocks (PBIST,</text>
+<text x="1519" y="921.5" text-anchor="middle">LBIST, DCC, MCRC, ECC)</text>
+</g></a>
+<a href="#i-esm_wkup"><g class="blk"><title>ESM (wkup): partial. WKUP error signalling module.</title>
+<rect x="1606" y="888" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1681" y="915.0" text-anchor="middle">ESM (wkup)</text>
+</g></a>
+<text x="1444" y="963" class="grp">Peripherals</text>
+<a href="#i-wkup_uart0"><g class="blk"><title>wkup_uart0: implemented. WKUP-domain UART.</title>
+<rect x="1444" y="978" width="150" height="46" rx="4" fill="#7fd17f" stroke="#555" stroke-width="1"/>
+<text x="1519" y="1005.0" text-anchor="middle">wkup_uart0</text>
+</g></a>
+<a href="#i-wkup_i2c0"><g class="blk"><title>wkup_i2c0: implemented. WKUP I2C: PMIC, board EEPROM, RTC.</title>
+<rect x="1606" y="978" width="150" height="46" rx="4" fill="#7fd17f" stroke="#000" stroke-width="3"/>
+<text x="1681" y="1005.0" text-anchor="middle">wkup_i2c0</text>
+</g></a>
+<a href="#i-wkup_gpio"><g class="blk"><title>wkup_gpio0/1: partial. WKUP GPIO.</title>
+<rect x="1768" y="978" width="150" height="46" rx="4" fill="#f6d36b" stroke="#000" stroke-width="3"/>
+<text x="1843" y="1005.0" text-anchor="middle">wkup_gpio0/1</text>
+</g></a>
+<a href="#i-aq_console"><g class="blk"><title>Console UART (serial2): partial. The Aquila&#x27;s Linux console.</title>
+<rect x="10" y="546" width="210" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="115" y="573.0" text-anchor="middle">Console UART (serial2)</text>
+</g></a>
+<a href="#i-aq_storage"><g class="blk"><title>eMMC, SD, OSPI0 flash: partial. Boot and root storage.</title>
+<rect x="10" y="602" width="210" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="115" y="629.0" text-anchor="middle">eMMC, SD, OSPI0 flash</text>
+</g></a>
+<a href="#i-aq_eth1"><g class="blk"><title>ETH_2 PHY (CPSW9G port 8, MDIO 4): partial. Gigabit PHY of eth1 over SGMII.</title>
+<rect x="10" y="658" width="210" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="115" y="678.5" text-anchor="middle">ETH_2 PHY (CPSW9G port 8, MDIO</text>
+<text x="115" y="691.5" text-anchor="middle">4)</text>
+</g></a>
+<a href="#i-aq_pmic"><g class="blk"><title>TPS6594 PMIC-A (0x48): partial. SoM PMIC; U-Boot reads BUCK5 for the SoM version.</title>
+<rect x="10" y="762" width="210" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="115" y="789.0" text-anchor="middle">TPS6594 PMIC-A (0x48)</text>
+</g></a>
+<a href="#i-aq_eth0"><g class="blk"><title>DP83867 PHY (MDIO 0): partial. Gigabit PHY of eth0.</title>
+<rect x="2094" y="456" width="210" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="2199" y="483.0" text-anchor="middle">DP83867 PHY (MDIO 0)</text>
+</g></a>
+<a href="#i-aq_straps"><g class="blk"><title>HW_CFG straps (wkup_gpio0 82-86): partial. SoM RAM-size straps U-Boot reads.</title>
+<rect x="2094" y="643" width="210" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="2199" y="670.0" text-anchor="middle">HW_CFG straps (wkup_gpio0 82-86)</text>
+</g></a>
+<a href="#i-aq_unmod"><g class="blk"><title>AMC6821, WM8904, INA226, PTN5110, TPS62873, TPMs: unsupported. Fan, audio, power monitor, USB-C, regulators, TPMs.</title>
+<rect x="2094" y="699" width="210" height="46" rx="4" fill="#d0d0d0" stroke="#555" stroke-width="1"/>
+<text x="2199" y="719.5" text-anchor="middle">AMC6821, WM8904, INA226,</text>
+<text x="2199" y="732.5" text-anchor="middle">PTN5110, TPS62873, TPMs</text>
+</g></a>
+<a href="#i-aq_i2c"><g class="blk"><title>TCA6408, 24C02 EEPROMs, PCA9543: partial. SoM GPIO expander, blank EEPROMs, Dev&#x27;s mux.</title>
+<rect x="2094" y="755" width="210" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="2199" y="782.0" text-anchor="middle">TCA6408, 24C02 EEPROMs, PCA9543</text>
+</g></a>
+<a href="#i-aq_temp"><g class="blk"><title>TMP1075 sensors (0x4f x2): partial. SoM and carrier temperature sensors.</title>
+<rect x="2094" y="811" width="210" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="2199" y="838.0" text-anchor="middle">TMP1075 sensors (0x4f x2)</text>
+</g></a>
+<a href="#i-aq_rtc"><g class="blk"><title>RX8130 RTC (0x32): partial. SoM real-time clock.</title>
+<rect x="2094" y="978" width="210" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="2199" y="1005.0" text-anchor="middle">RX8130 RTC (0x32)</text>
+</g></a>
+<g><title>Console UART (serial2) to main_uart8</title><polyline points="220.0,569.0 235.0,569.0 235.0,537.5 410.0,537.5 410.0,546.0" class="halo"/><polyline points="220.0,569.0 235.0,569.0 235.0,537.5 410.0,537.5 410.0,546.0" class="wire" stroke="#1f5fbf"/><circle cx="410.0" cy="546.0" r="3" fill="#1f5fbf"/></g>
+<g><title>eMMC, SD, OSPI0 flash to sdhci0</title><polyline points="220.0,619.0 265.0,619.0 265.0,598.0 734.0,598.0 734.0,604.0" class="halo"/><polyline points="220.0,619.0 265.0,619.0 265.0,598.0 734.0,598.0 734.0,604.0" class="wire" stroke="#b8336a"/><circle cx="734.0" cy="604.0" r="3" fill="#b8336a"/></g>
+<g><title>eMMC, SD, OSPI0 flash to sdhci1</title><polyline points="220.0,625.0 265.0,625.0 265.0,600.5 896.0,600.5 896.0,604.0" class="halo"/><polyline points="220.0,625.0 265.0,625.0 265.0,600.5 896.0,600.5 896.0,604.0" class="wire" stroke="#b8336a"/><circle cx="896.0" cy="604.0" r="3" fill="#b8336a"/></g>
+<g><title>eMMC, SD, OSPI0 flash to ospi0</title><polyline points="220.0,631.0 265.0,631.0 265.0,1054.0 1426.0,1054.0 1426.0,447.5 1620.0,447.5 1620.0,456.0" class="halo"/><polyline points="220.0,631.0 265.0,631.0 265.0,1054.0 1426.0,1054.0 1426.0,447.5 1620.0,447.5 1620.0,456.0" class="wire" stroke="#b8336a"/><circle cx="1620.0" cy="456.0" r="3" fill="#b8336a"/></g>
+<g><title>ETH_2 PHY (CPSW9G port 8, MDIO 4) to cpsw9g</title><polyline points="220.0,678.0 295.0,678.0 295.0,600.5 1058.0,600.5 1058.0,604.0" class="halo"/><polyline points="220.0,678.0 295.0,678.0 295.0,600.5 1058.0,600.5 1058.0,604.0" class="wire" stroke="#2a8a5a"/><circle cx="1058.0" cy="604.0" r="3" fill="#2a8a5a"/></g>
+<g><title>ETH_2 PHY (CPSW9G port 8, MDIO 4) to serdes2</title><polyline points="220.0,684.0 295.0,684.0 295.0,653.5 572.0,653.5 572.0,662.0" class="halo"/><polyline points="220.0,684.0 295.0,684.0 295.0,653.5 572.0,653.5 572.0,662.0" class="wire" stroke="#2a8a5a"/><circle cx="572.0" cy="662.0" r="3" fill="#2a8a5a"/></g>
+<g><title>TPS6594 PMIC-A (0x48) to wkup_i2c0</title><polyline points="220.0,782.0 325.0,782.0 325.0,1060.0 1420.0,1060.0 1420.0,969.5 1620.0,969.5 1620.0,978.0" class="halo"/><polyline points="220.0,782.0 325.0,782.0 325.0,1060.0 1420.0,1060.0 1420.0,969.5 1620.0,969.5 1620.0,978.0" class="wire" stroke="#8a5a00"/><circle cx="1620.0" cy="978.0" r="3" fill="#8a5a00"/></g>
+<g><title>TPS6594 PMIC-A (0x48) to main_gpio</title><polyline points="220.0,788.0 325.0,788.0 325.0,540.0 1058.0,540.0 1058.0,546.0" class="halo"/><polyline points="220.0,788.0 325.0,788.0 325.0,540.0 1058.0,540.0 1058.0,546.0" class="wire" stroke="#8a5a00"/><circle cx="1058.0" cy="546.0" r="3" fill="#8a5a00"/></g>
+<g><title>DP83867 PHY (MDIO 0) to mcu_cpsw2g</title><polyline points="2094.0,479.0 2079.0,479.0 2079.0,450.0 1458.0,450.0 1458.0,456.0" class="halo"/><polyline points="2094.0,479.0 2079.0,479.0 2079.0,450.0 1458.0,450.0 1458.0,456.0" class="wire" stroke="#6a3fb5"/><circle cx="1458.0" cy="456.0" r="3" fill="#6a3fb5"/></g>
+<g><title>HW_CFG straps (wkup_gpio0 82-86) to wkup_gpio</title><polyline points="2094.0,663.0 2059.0,663.0 2059.0,974.5 1782.0,974.5 1782.0,978.0" class="halo"/><polyline points="2094.0,663.0 2059.0,663.0 2059.0,974.5 1782.0,974.5 1782.0,978.0" class="wire" stroke="#0f7f8f"/><circle cx="1782.0" cy="978.0" r="3" fill="#0f7f8f"/></g>
+<g><title>HW_CFG straps (wkup_gpio0 82-86) to mcu_ctrl_mmr</title><polyline points="2094.0,669.0 2059.0,669.0 2059.0,299.5 1782.0,299.5 1782.0,308.0" class="halo"/><polyline points="2094.0,669.0 2059.0,669.0 2059.0,299.5 1782.0,299.5 1782.0,308.0" class="wire" stroke="#0f7f8f"/><circle cx="1782.0" cy="308.0" r="3" fill="#0f7f8f"/></g>
+<g><title>AMC6821, WM8904, INA226, PTN5110, TPS62873, TPMs to mcu_i2c</title><polyline points="2094.0,716.0 2039.0,716.0 2039.0,505.5 1620.0,505.5 1620.0,514.0" class="halo"/><polyline points="2094.0,716.0 2039.0,716.0 2039.0,505.5 1620.0,505.5 1620.0,514.0" class="wire" stroke="#c0392b"/><circle cx="1620.0" cy="514.0" r="3" fill="#c0392b"/></g>
+<g><title>AMC6821, WM8904, INA226, PTN5110, TPS62873, TPMs to wkup_i2c0</title><polyline points="2094.0,722.0 2039.0,722.0 2039.0,972.0 1642.0,972.0 1642.0,978.0" class="halo"/><polyline points="2094.0,722.0 2039.0,722.0 2039.0,972.0 1642.0,972.0 1642.0,978.0" class="wire" stroke="#c0392b"/><circle cx="1642.0" cy="978.0" r="3" fill="#c0392b"/></g>
+<g><title>AMC6821, WM8904, INA226, PTN5110, TPS62873, TPMs to mcu_spi</title><polyline points="2094.0,728.0 2039.0,728.0 2039.0,510.5 1782.0,510.5 1782.0,514.0" class="halo"/><polyline points="2094.0,728.0 2039.0,728.0 2039.0,510.5 1782.0,510.5 1782.0,514.0" class="wire" stroke="#c0392b"/><circle cx="1782.0" cy="514.0" r="3" fill="#c0392b"/></g>
+<g><title>TCA6408, 24C02 EEPROMs, PCA9543 to wkup_i2c0</title><polyline points="2094.0,772.0 2019.0,772.0 2019.0,972.0 1664.0,972.0 1664.0,978.0" class="halo"/><polyline points="2094.0,772.0 2019.0,772.0 2019.0,972.0 1664.0,972.0 1664.0,978.0" class="wire" stroke="#556b2f"/><circle cx="1664.0" cy="978.0" r="3" fill="#556b2f"/></g>
+<g><title>TCA6408, 24C02 EEPROMs, PCA9543 to mcu_i2c</title><polyline points="2094.0,778.0 2019.0,778.0 2019.0,510.5 1642.0,510.5 1642.0,514.0" class="halo"/><polyline points="2094.0,778.0 2019.0,778.0 2019.0,510.5 1642.0,510.5 1642.0,514.0" class="wire" stroke="#556b2f"/><circle cx="1642.0" cy="514.0" r="3" fill="#556b2f"/></g>
+<g><title>TCA6408, 24C02 EEPROMs, PCA9543 to main_i2c</title><polyline points="2094.0,784.0 2019.0,784.0 2019.0,1066.0 1386.0,1066.0 1386.0,537.5 734.0,537.5 734.0,546.0" class="halo"/><polyline points="2094.0,784.0 2019.0,784.0 2019.0,1066.0 1386.0,1066.0 1386.0,537.5 734.0,537.5 734.0,546.0" class="wire" stroke="#556b2f"/><circle cx="734.0" cy="546.0" r="3" fill="#556b2f"/></g>
+<g><title>TMP1075 sensors (0x4f x2) to wkup_i2c0</title><polyline points="2094.0,831.0 1999.0,831.0 1999.0,974.5 1686.0,974.5 1686.0,978.0" class="halo"/><polyline points="2094.0,831.0 1999.0,831.0 1999.0,974.5 1686.0,974.5 1686.0,978.0" class="wire" stroke="#7f4f9f"/><circle cx="1686.0" cy="978.0" r="3" fill="#7f4f9f"/></g>
+<g><title>TMP1075 sensors (0x4f x2) to mcu_i2c</title><polyline points="2094.0,837.0 1999.0,837.0 1999.0,505.5 1664.0,505.5 1664.0,514.0" class="halo"/><polyline points="2094.0,837.0 1999.0,837.0 1999.0,505.5 1664.0,505.5 1664.0,514.0" class="wire" stroke="#7f4f9f"/><circle cx="1664.0" cy="514.0" r="3" fill="#7f4f9f"/></g>
+<g><title>RX8130 RTC (0x32) to wkup_i2c0</title><polyline points="2094.0,1001.0 1979.0,1001.0 1979.0,969.5 1708.0,969.5 1708.0,978.0" class="halo"/><polyline points="2094.0,1001.0 1979.0,1001.0 1979.0,969.5 1708.0,969.5 1708.0,978.0" class="wire" stroke="#2f4f6f"/><circle cx="1708.0" cy="978.0" r="3" fill="#2f4f6f"/></g>
+</svg>
+</div><h3>Board parts of aquila-am69</h3><ul class="blist">
+<li><b>Console UART (serial2)</b> (on main_uart8) <span class="st" style="background:#f6d36b">partial</span>: The Aquila&#x27;s Linux console.</li>
+<li><b>HW_CFG straps (wkup_gpio0 82-86)</b> (on wkup_gpio, mcu_ctrl_mmr) <span class="st" style="background:#f6d36b">partial</span>: SoM RAM-size straps U-Boot reads.</li>
+<li><b>TPS6594 PMIC-A (0x48)</b> (on wkup_i2c0, main_gpio) <span class="st" style="background:#f6d36b">partial</span>: SoM PMIC; U-Boot reads BUCK5 for the SoM version.</li>
+<li><b>RX8130 RTC (0x32)</b> (on wkup_i2c0) <span class="st" style="background:#f6d36b">partial</span>: SoM real-time clock.</li>
+<li><b>TMP1075 sensors (0x4f x2)</b> (on wkup_i2c0, mcu_i2c) <span class="st" style="background:#f6d36b">partial</span>: SoM and carrier temperature sensors.</li>
+<li><b>TCA6408, 24C02 EEPROMs, PCA9543</b> (on wkup_i2c0, mcu_i2c, main_i2c) <span class="st" style="background:#f6d36b">partial</span>: SoM GPIO expander, blank EEPROMs, Dev&#x27;s mux.</li>
+<li><b>DP83867 PHY (MDIO 0)</b> (on mcu_cpsw2g) <span class="st" style="background:#f6d36b">partial</span>: Gigabit PHY of eth0.</li>
+<li><b>ETH_2 PHY (CPSW9G port 8, MDIO 4)</b> (on cpsw9g, serdes2) <span class="st" style="background:#f6d36b">partial</span>: Gigabit PHY of eth1 over SGMII.</li>
+<li><b>eMMC, SD, OSPI0 flash</b> (on sdhci0, sdhci1, ospi0) <span class="st" style="background:#f6d36b">partial</span>: Boot and root storage.</li>
+<li><b>AMC6821, WM8904, INA226, PTN5110, TPS62873, TPMs</b> (on mcu_i2c, wkup_i2c0, mcu_spi) <span class="st" style="background:#d0d0d0">unsupported</span>: Fan, audio, power monitor, USB-C, regulators, TPMs.</li>
+</ul>
+<h2 id="j742s2-evm">Machine j742s2-evm (TI J742S2 EVM)</h2>
+<p>Not yet merged into the model; its parts are drawn dashed. Board parts: 0 implemented, 2 partial, 0 stubbed-planned, 0 stubbed-final, 0 unsupported.</p>
+<div class="scroll">
+<svg xmlns="http://www.w3.org/2000/svg" style="width:100%;max-width:2314px;height:auto" viewBox="0 0 2314 1114" role="img" aria-label="j742s2-evm (TI J742S2 EVM)">
+<rect x="370" y="10" width="1574" height="1094" rx="8" class="soc"/>
+<text x="384" y="34" class="soctitle">TI J784S4 (TDA4VH) SoC, as modelled in QEMU</text>
+<rect x="384" y="46" width="984" height="744" rx="6" class="dom"/>
+<text x="396" y="66" class="domtitle">MAIN domain</text>
+<text x="396" y="87" class="grp">Compute</text>
+<a href="#i-a72_c0"><g class="blk"><title>A72 cluster 0 (4 x Cortex-A72): partial. Four Cortex-A72 application cores with MMU, EL3/EL2 and PMU; run Linux or the hypervisor.</title>
+<rect x="396" y="102" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="471" y="122.5" text-anchor="middle">A72 cluster 0 (4 x</text>
+<text x="471" y="135.5" text-anchor="middle">Cortex-A72)</text>
+</g></a>
+<a href="#i-a72_c1"><g class="blk"><title>A72 cluster 1 (4 x Cortex-A72): partial. The other four A72 cores.</title>
+<rect x="558" y="102" width="150" height="46" rx="4" fill="#f6d36b" stroke="#000" stroke-width="3"/>
+<text x="633" y="122.5" text-anchor="middle">A72 cluster 1 (4 x</text>
+<text x="633" y="135.5" text-anchor="middle">Cortex-A72)</text>
+</g></a>
+<a href="#i-gic"><g class="blk"><title>GICv3 (GIC-500): partial. Interrupt controller of the A72s: distributor, redistributors, CPU interfaces with virtualization.</title>
+<rect x="720" y="102" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="795" y="129.0" text-anchor="middle">GICv3 (GIC-500)</text>
+</g></a>
+<a href="#i-gic_its"><g class="blk"><title>GIC ITS, GICC/GICH/GICV: unsupported. Turns PCIe message interrupts (MSI) into GIC LPIs; also used to give guests MSIs.</title>
+<rect x="882" y="102" width="150" height="46" rx="4" fill="#d0d0d0" stroke="#555" stroke-width="1"/>
+<text x="957" y="122.5" text-anchor="middle">GIC ITS,</text>
+<text x="957" y="135.5" text-anchor="middle">GICC/GICH/GICV</text>
+</g></a>
+<a href="#i-arch_timer"><g class="blk"><title>Architectural timers: partial. Per-core generic timers: physical, virtual and hypervisor (CNTHP).</title>
+<rect x="1044" y="102" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1119" y="129.0" text-anchor="middle">Architectural timers</text>
+</g></a>
+<a href="#i-main_r5f"><g class="blk"><title>MAIN R5FSS0-2 (6 x R5F): partial. Six real-time R5F cores in three clusters, for TI&#x27;s MAIN-domain firmware.</title>
+<rect x="1206" y="102" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1281" y="122.5" text-anchor="middle">MAIN R5FSS0-2 (6 x</text>
+<text x="1281" y="135.5" text-anchor="middle">R5F)</text>
+</g></a>
+<a href="#i-r5f_lockstep"><g class="blk"><title>R5F cluster lockstep: partial. Runs a cluster&#x27;s two R5Fs in lockstep, comparing them for safety.</title>
+<rect x="396" y="160" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="471" y="187.0" text-anchor="middle">R5F cluster lockstep</text>
+</g></a>
+<a href="#i-c7x"><g class="blk"><title>C7x/C71 DSPs (4 x C7120): partial. Four C7x DSPs with matrix accelerators, for vision and AI.</title>
+<rect x="558" y="160" width="150" height="46" rx="4" fill="#f6d36b" stroke="#000" stroke-width="3"/>
+<text x="633" y="180.5" text-anchor="middle">C7x/C71 DSPs (4 x</text>
+<text x="633" y="193.5" text-anchor="middle">C7120)</text>
+</g></a>
+<a href="#i-gpu"><g class="blk"><title>GPU: unsupported. 3D graphics core.</title>
+<rect x="720" y="160" width="150" height="46" rx="4" fill="#d0d0d0" stroke="#555" stroke-width="1"/>
+<text x="795" y="187.0" text-anchor="middle">GPU</text>
+</g></a>
+<a href="#i-vpu"><g class="blk"><title>Video codec (VPU): unsupported. Hardware video encode and decode.</title>
+<rect x="882" y="160" width="150" height="46" rx="4" fill="#d0d0d0" stroke="#555" stroke-width="1"/>
+<text x="957" y="187.0" text-anchor="middle">Video codec (VPU)</text>
+</g></a>
+<a href="#i-clec"><g class="blk"><title>CLEC (compute cluster): partial. Routes SoC events into the C7x cluster&#x27;s interrupt inputs.</title>
+<rect x="1044" y="160" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1119" y="187.0" text-anchor="middle">CLEC (compute cluster)</text>
+</g></a>
+<a href="#i-cc_cfg"><g class="blk"><title>COMPUTE_CLUSTER CC: partial. Compute cluster control and self-test registers.</title>
+<rect x="1206" y="160" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1281" y="187.0" text-anchor="middle">COMPUTE_CLUSTER CC</text>
+</g></a>
+<text x="396" y="235" class="grp">Memory</text>
+<a href="#i-ddr"><g class="blk"><title>DDR (2 GB default, EVM): partial. Main DRAM: 2 GB on the EVM.</title>
+<rect x="396" y="250" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="471" y="270.5" text-anchor="middle">DDR (2 GB default,</text>
+<text x="471" y="283.5" text-anchor="middle">EVM)</text>
+</g></a>
+<a href="#i-ddrss"><g class="blk"><title>DDRSS0-3 controllers: partial. LPDDR4 controllers and PHYs: init, training, refresh, ECC.</title>
+<rect x="558" y="250" width="150" height="46" rx="4" fill="#f6d36b" stroke="#000" stroke-width="3"/>
+<text x="633" y="277.0" text-anchor="middle">DDRSS0-3 controllers</text>
+</g></a>
+<a href="#i-msmc"><g class="blk"><title>MSMC SRAM 8 MB: partial. 8 MB on-chip shared SRAM, partly usable as L3 cache.</title>
+<rect x="720" y="250" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="795" y="277.0" text-anchor="middle">MSMC SRAM 8 MB</text>
+</g></a>
+<text x="396" y="325" class="grp">Interconnect, DMA and system</text>
+<a href="#i-main_navss"><g class="blk"><title>MAIN NAVSS: partial. Navigator subsystem: packet DMA, rings, interrupt aggregation for Ethernet and peripherals.</title>
+<rect x="396" y="340" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="471" y="367.0" text-anchor="middle">MAIN NAVSS</text>
+</g></a>
+<a href="#i-main_udmap"><g class="blk"><title>main_udmap (UDMA-P): partial. Main DMA engine: CPSW9G packet DMA, memcpy for OSPI reads.</title>
+<rect x="558" y="340" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="633" y="367.0" text-anchor="middle">main_udmap (UDMA-P)</text>
+</g></a>
+<a href="#i-main_ringacc"><g class="blk"><title>main_ringacc: partial. Hardware ring queues that pass DMA descriptors between software and DMA.</title>
+<rect x="720" y="340" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="795" y="367.0" text-anchor="middle">main_ringacc</text>
+</g></a>
+<a href="#i-main_inta"><g class="blk"><title>INTA (main_udmass_inta): partial. Aggregates DMA and ring events into interrupts for the GIC.</title>
+<rect x="882" y="340" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="957" y="360.5" text-anchor="middle">INTA</text>
+<text x="957" y="373.5" text-anchor="middle">(main_udmass_inta)</text>
+</g></a>
+<a href="#i-main_intr"><g class="blk"><title>INTR: main GPIO + NAVSS routers: implemented. Interrupt routers: steer GPIO and NAVSS events to GIC lines, set by TISCI.</title>
+<rect x="1044" y="340" width="150" height="46" rx="4" fill="#7fd17f" stroke="#555" stroke-width="1"/>
+<text x="1119" y="360.5" text-anchor="middle">INTR: main GPIO +</text>
+<text x="1119" y="373.5" text-anchor="middle">NAVSS routers</text>
+</g></a>
+<a href="#i-bcdma"><g class="blk"><title>BCDMA (CSI): partial. Block-copy DMA for camera (CSI) data.</title>
+<rect x="1206" y="340" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1281" y="367.0" text-anchor="middle">BCDMA (CSI)</text>
+</g></a>
+<a href="#i-main_secproxy"><g class="blk"><title>Secure proxy (main): partial. Message channels to the system firmware: every TISCI call goes through it.</title>
+<rect x="396" y="398" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="471" y="425.0" text-anchor="middle">Secure proxy (main)</text>
+</g></a>
+<a href="#i-mailbox"><g class="blk"><title>Mailboxes 0-11: partial. Hardware mailboxes for messages between A72, R5 and DSP cores.</title>
+<rect x="558" y="398" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="633" y="425.0" text-anchor="middle">Mailboxes 0-11</text>
+</g></a>
+<a href="#i-spinlock"><g class="blk"><title>HW spinlock (256): partial. 256 hardware locks shared between cores.</title>
+<rect x="720" y="398" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="795" y="425.0" text-anchor="middle">HW spinlock (256)</text>
+</g></a>
+<a href="#i-gtc"><g class="blk"><title>GTC (timebase counter): partial. Global timebase counter feeding every core&#x27;s architectural timer.</title>
+<rect x="882" y="398" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="957" y="425.0" text-anchor="middle">GTC (timebase counter)</text>
+</g></a>
+<a href="#i-main_pll_psc"><g class="blk"><title>MAIN PLLs and PSC: partial. Clock PLLs and the power/sleep controller that switches power domains.</title>
+<rect x="1044" y="398" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1119" y="425.0" text-anchor="middle">MAIN PLLs and PSC</text>
+</g></a>
+<a href="#i-main_ctrl_mmr"><g class="blk"><title>CTRL_MMR0 (pinmux, lane sel.): partial. System control registers: pinmux, SERDES lane mux, clock selects.</title>
+<rect x="1206" y="398" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1281" y="418.5" text-anchor="middle">CTRL_MMR0 (pinmux,</text>
+<text x="1281" y="431.5" text-anchor="middle">lane sel.)</text>
+</g></a>
+<a href="#i-esm_main"><g class="blk"><title>ESM (main): partial. Error signalling module: collects hardware errors, raises interrupts and the error pin.</title>
+<rect x="396" y="456" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="471" y="483.0" text-anchor="middle">ESM (main)</text>
+</g></a>
+<a href="#i-cbass_err"><g class="blk"><title>CBASS null-error loggers (MAIN, MCU, WKUP): partial. Capture the first access to an unmapped hole: address, Route ID, Priv ID, direction; raise its interrupt.</title>
+<rect x="558" y="456" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="633" y="470.0" text-anchor="middle">CBASS null-error</text>
+<text x="633" y="483.0" text-anchor="middle">loggers (MAIN, MCU,</text>
+<text x="633" y="496.0" text-anchor="middle">WKUP)</text>
+</g></a>
+<text x="396" y="531" class="grp">Peripherals</text>
+<a href="#i-main_uart8"><g class="blk"><title>main_uart8 (EVM console): implemented. 16550-type UART with TI&#x27;s extras; the EVM&#x27;s console.</title>
+<rect x="396" y="546" width="150" height="46" rx="4" fill="#7fd17f" stroke="#555" stroke-width="1"/>
+<text x="471" y="566.5" text-anchor="middle">main_uart8 (EVM</text>
+<text x="471" y="579.5" text-anchor="middle">console)</text>
+</g></a>
+<a href="#i-main_uarts"><g class="blk"><title>main_uart0-7, 9: implemented. The other MAIN UARTs.</title>
+<rect x="558" y="546" width="150" height="46" rx="4" fill="#7fd17f" stroke="#555" stroke-width="1"/>
+<text x="633" y="573.0" text-anchor="middle">main_uart0-7, 9</text>
+</g></a>
+<a href="#i-main_i2c"><g class="blk"><title>main_i2c0-6: implemented. I2C controllers for board devices (expanders, sensors).</title>
+<rect x="720" y="546" width="150" height="46" rx="4" fill="#7fd17f" stroke="#000" stroke-width="3"/>
+<text x="795" y="573.0" text-anchor="middle">main_i2c0-6</text>
+</g></a>
+<a href="#i-main_spi"><g class="blk"><title>main_spi0-7 (McSPI): partial. SPI masters.</title>
+<rect x="882" y="546" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="957" y="573.0" text-anchor="middle">main_spi0-7 (McSPI)</text>
+</g></a>
+<a href="#i-main_gpio"><g class="blk"><title>main_gpio0/2/4/6: partial. GPIO banks with edge interrupts.</title>
+<rect x="1044" y="546" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1119" y="573.0" text-anchor="middle">main_gpio0/2/4/6</text>
+</g></a>
+<a href="#i-main_mcan"><g class="blk"><title>main_mcan0-17 (CAN FD): partial. CAN FD controllers.</title>
+<rect x="1206" y="546" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1281" y="573.0" text-anchor="middle">main_mcan0-17 (CAN FD)</text>
+</g></a>
+<a href="#i-main_timer"><g class="blk"><title>main_timer0-19: implemented. General-purpose timers with compare, capture, PWM, the 1 ms tick and cascading. Not yet merged into the model.</title>
+<rect x="396" y="604" width="150" height="46" rx="4" fill="#7fd17f" stroke="#555" stroke-width="1" stroke-dasharray="5 3"/>
+<text x="471" y="631.0" text-anchor="middle">main_timer0-19</text>
+</g></a>
+<a href="#i-main_rti"><g class="blk"><title>RTI watchdog0-18: partial. Windowed watchdogs (RTI).</title>
+<rect x="558" y="604" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="633" y="631.0" text-anchor="middle">RTI watchdog0-18</text>
+</g></a>
+<a href="#i-sdhci0"><g class="blk"><title>MMCSD0 (eMMC host): partial. eMMC host controller (8-bit, HS200/HS400).</title>
+<rect x="720" y="604" width="150" height="46" rx="4" fill="#f6d36b" stroke="#000" stroke-width="3"/>
+<text x="795" y="631.0" text-anchor="middle">MMCSD0 (eMMC host)</text>
+</g></a>
+<a href="#i-sdhci1"><g class="blk"><title>MMCSD1 (SD host): partial. SD card host controller.</title>
+<rect x="882" y="604" width="150" height="46" rx="4" fill="#f6d36b" stroke="#000" stroke-width="3"/>
+<text x="957" y="631.0" text-anchor="middle">MMCSD1 (SD host)</text>
+</g></a>
+<a href="#i-cpsw9g"><g class="blk"><title>CPSW9G (8 ports): partial. 8-port Ethernet switch with ALE.</title>
+<rect x="1044" y="604" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1119" y="631.0" text-anchor="middle">CPSW9G (8 ports)</text>
+</g></a>
+<a href="#i-cpsw2g_main"><g class="blk"><title>CPSW2G (main_cpsw1): partial. One-port Ethernet switch in MAIN.</title>
+<rect x="1206" y="604" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1281" y="631.0" text-anchor="middle">CPSW2G (main_cpsw1)</text>
+</g></a>
+<a href="#i-main_cpts"><g class="blk"><title>main_cpts: unsupported. PTP time-sync timestamping for CPSW9G.</title>
+<rect x="396" y="662" width="150" height="46" rx="4" fill="#d0d0d0" stroke="#555" stroke-width="1"/>
+<text x="471" y="689.0" text-anchor="middle">main_cpts</text>
+</g></a>
+<a href="#i-serdes2"><g class="blk"><title>SERDES2 (WIZ + Torrent): partial. Multi-protocol SERDES; QSGMII lanes for the EVM&#x27;s CPSW9G ports 5-8.</title>
+<rect x="558" y="662" width="150" height="46" rx="4" fill="#f6d36b" stroke="#000" stroke-width="3"/>
+<text x="633" y="682.5" text-anchor="middle">SERDES2 (WIZ +</text>
+<text x="633" y="695.5" text-anchor="middle">Torrent)</text>
+</g></a>
+<a href="#i-serdes014"><g class="blk"><title>SERDES0, 1, 4 (WIZ + Torrent): partial. SERDES 0, 1, 4.</title>
+<rect x="720" y="662" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="795" y="682.5" text-anchor="middle">SERDES0, 1, 4 (WIZ +</text>
+<text x="795" y="695.5" text-anchor="middle">Torrent)</text>
+</g></a>
+<a href="#i-ufs"><g class="blk"><title>UFS: unsupported. UFS flash storage host.</title>
+<rect x="882" y="662" width="150" height="46" rx="4" fill="#d0d0d0" stroke="#555" stroke-width="1"/>
+<text x="957" y="689.0" text-anchor="middle">UFS</text>
+</g></a>
+<a href="#i-pcie"><g class="blk"><title>PCIe: unsupported. PCIe root complexes.</title>
+<rect x="1044" y="662" width="150" height="46" rx="4" fill="#d0d0d0" stroke="#555" stroke-width="1"/>
+<text x="1119" y="689.0" text-anchor="middle">PCIe</text>
+</g></a>
+<a href="#i-usb"><g class="blk"><title>USB: unsupported. USB controllers.</title>
+<rect x="1206" y="662" width="150" height="46" rx="4" fill="#d0d0d0" stroke="#555" stroke-width="1"/>
+<text x="1281" y="689.0" text-anchor="middle">USB</text>
+</g></a>
+<a href="#i-display"><g class="blk"><title>DSS, DSI, DP, CSI-2: unsupported. Display subsystem, DSI/DP outputs, CSI-2 camera inputs.</title>
+<rect x="396" y="720" width="150" height="46" rx="4" fill="#d0d0d0" stroke="#555" stroke-width="1"/>
+<text x="471" y="747.0" text-anchor="middle">DSS, DSI, DP, CSI-2</text>
+</g></a>
+<a href="#i-mcasp"><g class="blk"><title>McASP: unsupported. Audio serial ports.</title>
+<rect x="558" y="720" width="150" height="46" rx="4" fill="#d0d0d0" stroke="#555" stroke-width="1"/>
+<text x="633" y="747.0" text-anchor="middle">McASP</text>
+</g></a>
+<rect x="1432" y="46" width="498" height="654" rx="6" class="dom"/>
+<text x="1444" y="66" class="domtitle">MCU domain</text>
+<text x="1444" y="87" class="grp">Compute and memory</text>
+<a href="#i-mcu_r5f"><g class="blk"><title>MCU R5FSS0 (2 x R5F): partial. Two R5F cores; core 0 runs TI&#x27;s R5 SPL, the first boot stage.</title>
+<rect x="1444" y="102" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1519" y="129.0" text-anchor="middle">MCU R5FSS0 (2 x R5F)</text>
+</g></a>
+<a href="#i-mcu_vim"><g class="blk"><title>MCU R5FSS0 VIM: implemented. Interrupt controller of the MCU R5 cores.</title>
+<rect x="1606" y="102" width="150" height="46" rx="4" fill="#7fd17f" stroke="#555" stroke-width="1"/>
+<text x="1681" y="129.0" text-anchor="middle">MCU R5FSS0 VIM</text>
+</g></a>
+<a href="#i-mcu_rat"><g class="blk"><title>MCU R5FSS0 RAT: partial. Maps the R5&#x27;s 32-bit addresses onto the 64-bit SoC map.</title>
+<rect x="1768" y="102" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1843" y="129.0" text-anchor="middle">MCU R5FSS0 RAT</text>
+</g></a>
+<a href="#i-mcu_sram"><g class="blk"><title>MCU SRAM 1 MB: partial. 1 MB on-chip SRAM in the MCU domain.</title>
+<rect x="1444" y="160" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1519" y="187.0" text-anchor="middle">MCU SRAM 1 MB</text>
+</g></a>
+<text x="1444" y="235" class="grp">NAVSS and system</text>
+<a href="#i-mcu_udmap"><g class="blk"><title>MCU NAVSS: mcu_udmap: partial. MCU-domain packet DMA, for CPSW2G Ethernet.</title>
+<rect x="1444" y="250" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1519" y="277.0" text-anchor="middle">MCU NAVSS: mcu_udmap</text>
+</g></a>
+<a href="#i-mcu_ringacc"><g class="blk"><title>mcu_ringacc: partial. MCU-domain ring queues for that DMA.</title>
+<rect x="1606" y="250" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1681" y="277.0" text-anchor="middle">mcu_ringacc</text>
+</g></a>
+<a href="#i-mcu_secproxy"><g class="blk"><title>MCU + SA3 secure proxies: partial. Secure proxies to TIFS used by the R5 boot chain.</title>
+<rect x="1768" y="250" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1843" y="270.5" text-anchor="middle">MCU + SA3 secure</text>
+<text x="1843" y="283.5" text-anchor="middle">proxies</text>
+</g></a>
+<a href="#i-sa2ul"><g class="blk"><title>SA2UL (TRNG only): partial. Crypto accelerator; here only its random number generator.</title>
+<rect x="1444" y="308" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1519" y="335.0" text-anchor="middle">SA2UL (TRNG only)</text>
+</g></a>
+<a href="#i-mcu_pll"><g class="blk"><title>MCU PLLs: partial. MCU-domain clock PLLs.</title>
+<rect x="1606" y="308" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1681" y="335.0" text-anchor="middle">MCU PLLs</text>
+</g></a>
+<a href="#i-mcu_ctrl_mmr"><g class="blk"><title>MCU CTRL_MMR: partial. MCU control registers: MAC address, clock selects.</title>
+<rect x="1768" y="308" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1843" y="335.0" text-anchor="middle">MCU CTRL_MMR</text>
+</g></a>
+<a href="#i-esm_mcu"><g class="blk"><title>ESM (mcu): partial. MCU error signalling, with the R5 lockstep compare unit (CCMR5).</title>
+<rect x="1444" y="366" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1519" y="393.0" text-anchor="middle">ESM (mcu)</text>
+</g></a>
+<text x="1444" y="441" class="grp">Peripherals</text>
+<a href="#i-mcu_cpsw2g"><g class="blk"><title>MCU CPSW2G (+ MDIO, CPTS): partial. One-port Ethernet in the MCU domain; the EVM&#x27;s Linux network.</title>
+<rect x="1444" y="456" width="150" height="46" rx="4" fill="#f6d36b" stroke="#000" stroke-width="3"/>
+<text x="1519" y="476.5" text-anchor="middle">MCU CPSW2G (+ MDIO,</text>
+<text x="1519" y="489.5" text-anchor="middle">CPTS)</text>
+</g></a>
+<a href="#i-ospi0"><g class="blk"><title>OSPI0 (Cadence): partial. Octal SPI NOR flash controller; the boot flash.</title>
+<rect x="1606" y="456" width="150" height="46" rx="4" fill="#f6d36b" stroke="#000" stroke-width="3"/>
+<text x="1681" y="483.0" text-anchor="middle">OSPI0 (Cadence)</text>
+</g></a>
+<a href="#i-ospi1"><g class="blk"><title>OSPI1 (Cadence): partial. Second OSPI controller (QSPI NOR on the EVM).</title>
+<rect x="1768" y="456" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1843" y="483.0" text-anchor="middle">OSPI1 (Cadence)</text>
+</g></a>
+<a href="#i-mcu_uart0"><g class="blk"><title>mcu_uart0: implemented. MCU-domain UART.</title>
+<rect x="1444" y="514" width="150" height="46" rx="4" fill="#7fd17f" stroke="#555" stroke-width="1"/>
+<text x="1519" y="541.0" text-anchor="middle">mcu_uart0</text>
+</g></a>
+<a href="#i-mcu_i2c"><g class="blk"><title>mcu_i2c0-1: implemented. MCU I2C controllers.</title>
+<rect x="1606" y="514" width="150" height="46" rx="4" fill="#7fd17f" stroke="#555" stroke-width="1"/>
+<text x="1681" y="541.0" text-anchor="middle">mcu_i2c0-1</text>
+</g></a>
+<a href="#i-mcu_spi"><g class="blk"><title>mcu_spi0-2 (McSPI): partial. MCU SPI masters.</title>
+<rect x="1768" y="514" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1843" y="541.0" text-anchor="middle">mcu_spi0-2 (McSPI)</text>
+</g></a>
+<a href="#i-mcu_mcan"><g class="blk"><title>mcu_mcan0/1 (CAN FD): partial. MCU CAN FD.</title>
+<rect x="1444" y="572" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1519" y="599.0" text-anchor="middle">mcu_mcan0/1 (CAN FD)</text>
+</g></a>
+<a href="#i-mcu_timer"><g class="blk"><title>mcu_timer0-9: implemented. MCU general-purpose timers. Not yet merged into the model.</title>
+<rect x="1606" y="572" width="150" height="46" rx="4" fill="#7fd17f" stroke="#555" stroke-width="1" stroke-dasharray="5 3"/>
+<text x="1681" y="599.0" text-anchor="middle">mcu_timer0-9</text>
+</g></a>
+<a href="#i-mcu_rti"><g class="blk"><title>mcu_watchdog0-1 (RTI): partial. MCU watchdogs.</title>
+<rect x="1768" y="572" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1843" y="599.0" text-anchor="middle">mcu_watchdog0-1 (RTI)</text>
+</g></a>
+<a href="#i-adc"><g class="blk"><title>ADCs (tscadc): partial. Two 12-bit ADCs in the MCU domain.</title>
+<rect x="1444" y="630" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1519" y="657.0" text-anchor="middle">ADCs (tscadc)</text>
+</g></a>
+<rect x="1432" y="716" width="498" height="332" rx="6" class="dom"/>
+<text x="1444" y="736" class="domtitle">WKUP domain</text>
+<text x="1444" y="757" class="grp">System</text>
+<a href="#i-dmsc"><g class="blk"><title>DMSC / TIFS (TISCI): partial. System controller (TIFS): TISCI power, clocks, resources, interrupt routes, security.</title>
+<rect x="1444" y="772" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1519" y="799.0" text-anchor="middle">DMSC / TIFS (TISCI)</text>
+</g></a>
+<a href="#i-wkup_psc"><g class="blk"><title>WKUP PSC: partial. WKUP power/sleep controller.</title>
+<rect x="1606" y="772" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1681" y="799.0" text-anchor="middle">WKUP PSC</text>
+</g></a>
+<a href="#i-wkup_ctrl_mmr"><g class="blk"><title>WKUP CTRL_MMR0 (JTAGID, boot pins): partial. Chip id, boot-mode pins, power-OK monitors.</title>
+<rect x="1768" y="772" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1843" y="792.5" text-anchor="middle">WKUP CTRL_MMR0</text>
+<text x="1843" y="805.5" text-anchor="middle">(JTAGID, boot pins)</text>
+</g></a>
+<a href="#i-wkup_intr"><g class="blk"><title>INTR: wkup GPIO router: implemented. Routes WKUP GPIO interrupts to the GIC.</title>
+<rect x="1444" y="830" width="150" height="46" rx="4" fill="#7fd17f" stroke="#555" stroke-width="1"/>
+<text x="1519" y="857.0" text-anchor="middle">INTR: wkup GPIO router</text>
+</g></a>
+<a href="#i-pad_wake"><g class="blk"><title>Pad wake-up (PADCONFIG62): partial. Wakes the SoC from a pad while it sleeps.</title>
+<rect x="1606" y="830" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1681" y="850.5" text-anchor="middle">Pad wake-up</text>
+<text x="1681" y="863.5" text-anchor="middle">(PADCONFIG62)</text>
+</g></a>
+<a href="#i-vtm"><g class="blk"><title>VTM (temperature): partial. Temperature and voltage sensors with thermal alerts.</title>
+<rect x="1768" y="830" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1843" y="857.0" text-anchor="middle">VTM (temperature)</text>
+</g></a>
+<a href="#i-safety"><g class="blk"><title>Safety blocks (PBIST, LBIST, DCC, MCRC, ECC): partial. Self-tests (PBIST, LBIST), clock checkers (DCC), CRC and ECC aggregators.</title>
+<rect x="1444" y="888" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1519" y="908.5" text-anchor="middle">Safety blocks (PBIST,</text>
+<text x="1519" y="921.5" text-anchor="middle">LBIST, DCC, MCRC, ECC)</text>
+</g></a>
+<a href="#i-esm_wkup"><g class="blk"><title>ESM (wkup): partial. WKUP error signalling module.</title>
+<rect x="1606" y="888" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1681" y="915.0" text-anchor="middle">ESM (wkup)</text>
+</g></a>
+<text x="1444" y="963" class="grp">Peripherals</text>
+<a href="#i-wkup_uart0"><g class="blk"><title>wkup_uart0: implemented. WKUP-domain UART.</title>
+<rect x="1444" y="978" width="150" height="46" rx="4" fill="#7fd17f" stroke="#555" stroke-width="1"/>
+<text x="1519" y="1005.0" text-anchor="middle">wkup_uart0</text>
+</g></a>
+<a href="#i-wkup_i2c0"><g class="blk"><title>wkup_i2c0: implemented. WKUP I2C: PMIC, board EEPROM, RTC.</title>
+<rect x="1606" y="978" width="150" height="46" rx="4" fill="#7fd17f" stroke="#000" stroke-width="3"/>
+<text x="1681" y="1005.0" text-anchor="middle">wkup_i2c0</text>
+</g></a>
+<a href="#i-wkup_gpio"><g class="blk"><title>wkup_gpio0/1: partial. WKUP GPIO.</title>
+<rect x="1768" y="978" width="150" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="1843" y="1005.0" text-anchor="middle">wkup_gpio0/1</text>
+</g></a>
+<a href="#i-j2_variant"><g class="blk"><title>J742S2 die (soc-variant=1): partial. 4 A72, DDRSS0-1, no SERDES2, C71SS0-2.</title>
+<rect x="10" y="293" width="210" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="115" y="320.5" text-anchor="middle">J742S2 die (soc-variant=1)</text>
+</g></a>
+<a href="#i-j2_evm"><g class="blk"><title>The J784S4 EVM parts: partial. Same board parts as j784s4-evm.</title>
+<rect x="10" y="607" width="210" height="46" rx="4" fill="#f6d36b" stroke="#555" stroke-width="1"/>
+<text x="115" y="634.3" text-anchor="middle">The J784S4 EVM parts</text>
+</g></a>
+<g><title>J742S2 die (soc-variant=1) to a72_c1</title><polyline points="220.0,307.5 235.0,307.5 235.0,93.5 572.0,93.5 572.0,102.0" class="halo"/><polyline points="220.0,307.5 235.0,307.5 235.0,93.5 572.0,93.5 572.0,102.0" class="wire" stroke="#1f5fbf"/><circle cx="572.0" cy="102.0" r="3" fill="#1f5fbf"/></g>
+<g><title>J742S2 die (soc-variant=1) to ddrss</title><polyline points="220.0,313.5 235.0,313.5 235.0,244.0 572.0,244.0 572.0,250.0" class="halo"/><polyline points="220.0,313.5 235.0,313.5 235.0,244.0 572.0,244.0 572.0,250.0" class="wire" stroke="#1f5fbf"/><circle cx="572.0" cy="250.0" r="3" fill="#1f5fbf"/></g>
+<g><title>J742S2 die (soc-variant=1) to serdes2</title><polyline points="220.0,319.5 235.0,319.5 235.0,658.5 572.0,658.5 572.0,662.0" class="halo"/><polyline points="220.0,319.5 235.0,319.5 235.0,658.5 572.0,658.5 572.0,662.0" class="wire" stroke="#1f5fbf"/><circle cx="572.0" cy="662.0" r="3" fill="#1f5fbf"/></g>
+<g><title>J742S2 die (soc-variant=1) to c7x</title><polyline points="220.0,325.5 235.0,325.5 235.0,151.5 572.0,151.5 572.0,160.0" class="halo"/><polyline points="220.0,325.5 235.0,325.5 235.0,151.5 572.0,151.5 572.0,160.0" class="wire" stroke="#1f5fbf"/><circle cx="572.0" cy="160.0" r="3" fill="#1f5fbf"/></g>
+<g><title>The J784S4 EVM parts to main_i2c</title><polyline points="220.0,615.3 295.0,615.3 295.0,540.0 734.0,540.0 734.0,546.0" class="halo"/><polyline points="220.0,615.3 295.0,615.3 295.0,540.0 734.0,540.0 734.0,546.0" class="wire" stroke="#b8336a"/><circle cx="734.0" cy="546.0" r="3" fill="#b8336a"/></g>
+<g><title>The J784S4 EVM parts to wkup_i2c0</title><polyline points="220.0,621.3 295.0,621.3 295.0,1054.0 1426.0,1054.0 1426.0,974.5 1620.0,974.5 1620.0,978.0" class="halo"/><polyline points="220.0,621.3 295.0,621.3 295.0,1054.0 1426.0,1054.0 1426.0,974.5 1620.0,974.5 1620.0,978.0" class="wire" stroke="#b8336a"/><circle cx="1620.0" cy="978.0" r="3" fill="#b8336a"/></g>
+<g><title>The J784S4 EVM parts to mcu_cpsw2g</title><polyline points="220.0,627.3 295.0,627.3 295.0,1060.0 1420.0,1060.0 1420.0,447.5 1458.0,447.5 1458.0,456.0" class="halo"/><polyline points="220.0,627.3 295.0,627.3 295.0,1060.0 1420.0,1060.0 1420.0,447.5 1458.0,447.5 1458.0,456.0" class="wire" stroke="#b8336a"/><circle cx="1458.0" cy="456.0" r="3" fill="#b8336a"/></g>
+<g><title>The J784S4 EVM parts to sdhci0</title><polyline points="220.0,633.3 295.0,633.3 295.0,598.0 734.0,598.0 734.0,604.0" class="halo"/><polyline points="220.0,633.3 295.0,633.3 295.0,598.0 734.0,598.0 734.0,604.0" class="wire" stroke="#b8336a"/><circle cx="734.0" cy="604.0" r="3" fill="#b8336a"/></g>
+<g><title>The J784S4 EVM parts to sdhci1</title><polyline points="220.0,639.3 295.0,639.3 295.0,600.5 896.0,600.5 896.0,604.0" class="halo"/><polyline points="220.0,639.3 295.0,639.3 295.0,600.5 896.0,600.5 896.0,604.0" class="wire" stroke="#b8336a"/><circle cx="896.0" cy="604.0" r="3" fill="#b8336a"/></g>
+<g><title>The J784S4 EVM parts to ospi0</title><polyline points="220.0,645.3 295.0,645.3 295.0,1066.0 1414.0,1066.0 1414.0,447.5 1620.0,447.5 1620.0,456.0" class="halo"/><polyline points="220.0,645.3 295.0,645.3 295.0,1066.0 1414.0,1066.0 1414.0,447.5 1620.0,447.5 1620.0,456.0" class="wire" stroke="#b8336a"/><circle cx="1620.0" cy="456.0" r="3" fill="#b8336a"/></g>
+</svg>
+</div><h3>Board parts of j742s2-evm</h3><ul class="blist">
+<li><b>J742S2 die (soc-variant=1)</b> (on a72_c1, ddrss, serdes2, c7x) <span class="st" style="background:#f6d36b">partial</span>: 4 A72, DDRSS0-1, no SERDES2, C71SS0-2.</li>
+<li><b>The J784S4 EVM parts</b> (on main_i2c, wkup_i2c0, mcu_cpsw2g, sdhci0, sdhci1, ospi0) <span class="st" style="background:#f6d36b">partial</span>: Same board parts as j784s4-evm.</li>
+</ul>
+<h2 id="blocks">All SoC blocks, by domain</h2>
+<h3>MAIN domain</h3><ul class="blist">
+<li><b>A72 cluster 0 (4 x Cortex-A72)</b> <span class="st" style="background:#f6d36b">partial</span>: Four Cortex-A72 application cores with MMU, EL3/EL2 and PMU; run Linux or the hypervisor.</li>
+<li><b>A72 cluster 1 (4 x Cortex-A72)</b> <span class="st" style="background:#f6d36b">partial</span>: The other four A72 cores.</li>
+<li><b>GICv3 (GIC-500)</b> <span class="st" style="background:#f6d36b">partial</span>: Interrupt controller of the A72s: distributor, redistributors, CPU interfaces with virtualization.</li>
+<li><b>GIC ITS, GICC/GICH/GICV</b> <span class="st" style="background:#d0d0d0">unsupported</span>: Turns PCIe message interrupts (MSI) into GIC LPIs; also used to give guests MSIs.</li>
+<li><b>Architectural timers</b> <span class="st" style="background:#f6d36b">partial</span>: Per-core generic timers: physical, virtual and hypervisor (CNTHP).</li>
+<li><b>MAIN R5FSS0-2 (6 x R5F)</b> <span class="st" style="background:#f6d36b">partial</span>: Six real-time R5F cores in three clusters, for TI&#x27;s MAIN-domain firmware.</li>
+<li><b>R5F cluster lockstep</b> <span class="st" style="background:#f6d36b">partial</span>: Runs a cluster&#x27;s two R5Fs in lockstep, comparing them for safety.</li>
+<li><b>C7x/C71 DSPs (4 x C7120)</b> <span class="st" style="background:#f6d36b">partial</span>: Four C7x DSPs with matrix accelerators, for vision and AI.</li>
+<li><b>GPU</b> <span class="st" style="background:#d0d0d0">unsupported</span>: 3D graphics core.</li>
+<li><b>Video codec (VPU)</b> <span class="st" style="background:#d0d0d0">unsupported</span>: Hardware video encode and decode.</li>
+<li><b>CLEC (compute cluster)</b> <span class="st" style="background:#f6d36b">partial</span>: Routes SoC events into the C7x cluster&#x27;s interrupt inputs.</li>
+<li><b>COMPUTE_CLUSTER CC</b> <span class="st" style="background:#f6d36b">partial</span>: Compute cluster control and self-test registers.</li>
+<li><b>DDR (2 GB default, EVM)</b> <span class="st" style="background:#f6d36b">partial</span>: Main DRAM: 2 GB on the EVM.</li>
+<li><b>DDRSS0-3 controllers</b> <span class="st" style="background:#f6d36b">partial</span>: LPDDR4 controllers and PHYs: init, training, refresh, ECC.</li>
+<li><b>MSMC SRAM 8 MB</b> <span class="st" style="background:#f6d36b">partial</span>: 8 MB on-chip shared SRAM, partly usable as L3 cache.</li>
+<li><b>MAIN NAVSS</b> <span class="st" style="background:#f6d36b">partial</span>: Navigator subsystem: packet DMA, rings, interrupt aggregation for Ethernet and peripherals.</li>
+<li><b>main_udmap (UDMA-P)</b> <span class="st" style="background:#f6d36b">partial</span>: Main DMA engine: CPSW9G packet DMA, memcpy for OSPI reads.</li>
+<li><b>main_ringacc</b> <span class="st" style="background:#f6d36b">partial</span>: Hardware ring queues that pass DMA descriptors between software and DMA.</li>
+<li><b>INTA (main_udmass_inta)</b> <span class="st" style="background:#f6d36b">partial</span>: Aggregates DMA and ring events into interrupts for the GIC.</li>
+<li><b>INTR: main GPIO + NAVSS routers</b> <span class="st" style="background:#7fd17f">implemented</span>: Interrupt routers: steer GPIO and NAVSS events to GIC lines, set by TISCI.</li>
+<li><b>BCDMA (CSI)</b> <span class="st" style="background:#f6d36b">partial</span>: Block-copy DMA for camera (CSI) data.</li>
+<li><b>Secure proxy (main)</b> <span class="st" style="background:#f6d36b">partial</span>: Message channels to the system firmware: every TISCI call goes through it.</li>
+<li><b>Mailboxes 0-11</b> <span class="st" style="background:#f6d36b">partial</span>: Hardware mailboxes for messages between A72, R5 and DSP cores.</li>
+<li><b>HW spinlock (256)</b> <span class="st" style="background:#f6d36b">partial</span>: 256 hardware locks shared between cores.</li>
+<li><b>GTC (timebase counter)</b> <span class="st" style="background:#f6d36b">partial</span>: Global timebase counter feeding every core&#x27;s architectural timer.</li>
+<li><b>MAIN PLLs and PSC</b> <span class="st" style="background:#f6d36b">partial</span>: Clock PLLs and the power/sleep controller that switches power domains.</li>
+<li><b>CTRL_MMR0 (pinmux, lane sel.)</b> <span class="st" style="background:#f6d36b">partial</span>: System control registers: pinmux, SERDES lane mux, clock selects.</li>
+<li><b>ESM (main)</b> <span class="st" style="background:#f6d36b">partial</span>: Error signalling module: collects hardware errors, raises interrupts and the error pin.</li>
+<li><b>CBASS null-error loggers (MAIN, MCU, WKUP)</b> <span class="st" style="background:#f6d36b">partial</span>: Capture the first access to an unmapped hole: address, Route ID, Priv ID, direction; raise its interrupt.</li>
+<li><b>main_uart8 (EVM console)</b> <span class="st" style="background:#7fd17f">implemented</span>: 16550-type UART with TI&#x27;s extras; the EVM&#x27;s console.</li>
+<li><b>main_uart0-7, 9</b> <span class="st" style="background:#7fd17f">implemented</span>: The other MAIN UARTs.</li>
+<li><b>main_i2c0-6</b> <span class="st" style="background:#7fd17f">implemented</span>: I2C controllers for board devices (expanders, sensors).</li>
+<li><b>main_spi0-7 (McSPI)</b> <span class="st" style="background:#f6d36b">partial</span>: SPI masters.</li>
+<li><b>main_gpio0/2/4/6</b> <span class="st" style="background:#f6d36b">partial</span>: GPIO banks with edge interrupts.</li>
+<li><b>main_mcan0-17 (CAN FD)</b> <span class="st" style="background:#f6d36b">partial</span>: CAN FD controllers.</li>
+<li><b>main_timer0-19</b> <span class="st" style="background:#7fd17f">implemented</span> <i>(not yet merged)</i>: General-purpose timers with compare, capture, PWM, the 1 ms tick and cascading.</li>
+<li><b>RTI watchdog0-18</b> <span class="st" style="background:#f6d36b">partial</span>: Windowed watchdogs (RTI).</li>
+<li><b>MMCSD0 (eMMC host)</b> <span class="st" style="background:#f6d36b">partial</span>: eMMC host controller (8-bit, HS200/HS400).</li>
+<li><b>MMCSD1 (SD host)</b> <span class="st" style="background:#f6d36b">partial</span>: SD card host controller.</li>
+<li><b>CPSW9G (8 ports)</b> <span class="st" style="background:#f6d36b">partial</span>: 8-port Ethernet switch with ALE.</li>
+<li><b>CPSW2G (main_cpsw1)</b> <span class="st" style="background:#f6d36b">partial</span>: One-port Ethernet switch in MAIN.</li>
+<li><b>main_cpts</b> <span class="st" style="background:#d0d0d0">unsupported</span>: PTP time-sync timestamping for CPSW9G.</li>
+<li><b>SERDES2 (WIZ + Torrent)</b> <span class="st" style="background:#f6d36b">partial</span>: Multi-protocol SERDES; QSGMII lanes for the EVM&#x27;s CPSW9G ports 5-8.</li>
+<li><b>SERDES0, 1, 4 (WIZ + Torrent)</b> <span class="st" style="background:#f6d36b">partial</span>: SERDES 0, 1, 4.</li>
+<li><b>UFS</b> <span class="st" style="background:#d0d0d0">unsupported</span>: UFS flash storage host.</li>
+<li><b>PCIe</b> <span class="st" style="background:#d0d0d0">unsupported</span>: PCIe root complexes.</li>
+<li><b>USB</b> <span class="st" style="background:#d0d0d0">unsupported</span>: USB controllers.</li>
+<li><b>DSS, DSI, DP, CSI-2</b> <span class="st" style="background:#d0d0d0">unsupported</span>: Display subsystem, DSI/DP outputs, CSI-2 camera inputs.</li>
+<li><b>McASP</b> <span class="st" style="background:#d0d0d0">unsupported</span>: Audio serial ports.</li>
+</ul>
+<h3>MCU domain</h3><ul class="blist">
+<li><b>MCU R5FSS0 (2 x R5F)</b> <span class="st" style="background:#f6d36b">partial</span>: Two R5F cores; core 0 runs TI&#x27;s R5 SPL, the first boot stage.</li>
+<li><b>MCU R5FSS0 VIM</b> <span class="st" style="background:#7fd17f">implemented</span>: Interrupt controller of the MCU R5 cores.</li>
+<li><b>MCU R5FSS0 RAT</b> <span class="st" style="background:#f6d36b">partial</span>: Maps the R5&#x27;s 32-bit addresses onto the 64-bit SoC map.</li>
+<li><b>MCU SRAM 1 MB</b> <span class="st" style="background:#f6d36b">partial</span>: 1 MB on-chip SRAM in the MCU domain.</li>
+<li><b>MCU NAVSS: mcu_udmap</b> <span class="st" style="background:#f6d36b">partial</span>: MCU-domain packet DMA, for CPSW2G Ethernet.</li>
+<li><b>mcu_ringacc</b> <span class="st" style="background:#f6d36b">partial</span>: MCU-domain ring queues for that DMA.</li>
+<li><b>MCU + SA3 secure proxies</b> <span class="st" style="background:#f6d36b">partial</span>: Secure proxies to TIFS used by the R5 boot chain.</li>
+<li><b>SA2UL (TRNG only)</b> <span class="st" style="background:#f6d36b">partial</span>: Crypto accelerator; here only its random number generator.</li>
+<li><b>MCU PLLs</b> <span class="st" style="background:#f6d36b">partial</span>: MCU-domain clock PLLs.</li>
+<li><b>MCU CTRL_MMR</b> <span class="st" style="background:#f6d36b">partial</span>: MCU control registers: MAC address, clock selects.</li>
+<li><b>ESM (mcu)</b> <span class="st" style="background:#f6d36b">partial</span>: MCU error signalling, with the R5 lockstep compare unit (CCMR5).</li>
+<li><b>MCU CPSW2G (+ MDIO, CPTS)</b> <span class="st" style="background:#f6d36b">partial</span>: One-port Ethernet in the MCU domain; the EVM&#x27;s Linux network.</li>
+<li><b>OSPI0 (Cadence)</b> <span class="st" style="background:#f6d36b">partial</span>: Octal SPI NOR flash controller; the boot flash.</li>
+<li><b>OSPI1 (Cadence)</b> <span class="st" style="background:#f6d36b">partial</span>: Second OSPI controller (QSPI NOR on the EVM).</li>
+<li><b>mcu_uart0</b> <span class="st" style="background:#7fd17f">implemented</span>: MCU-domain UART.</li>
+<li><b>mcu_i2c0-1</b> <span class="st" style="background:#7fd17f">implemented</span>: MCU I2C controllers.</li>
+<li><b>mcu_spi0-2 (McSPI)</b> <span class="st" style="background:#f6d36b">partial</span>: MCU SPI masters.</li>
+<li><b>mcu_mcan0/1 (CAN FD)</b> <span class="st" style="background:#f6d36b">partial</span>: MCU CAN FD.</li>
+<li><b>mcu_timer0-9</b> <span class="st" style="background:#7fd17f">implemented</span> <i>(not yet merged)</i>: MCU general-purpose timers.</li>
+<li><b>mcu_watchdog0-1 (RTI)</b> <span class="st" style="background:#f6d36b">partial</span>: MCU watchdogs.</li>
+<li><b>ADCs (tscadc)</b> <span class="st" style="background:#f6d36b">partial</span>: Two 12-bit ADCs in the MCU domain.</li>
+</ul>
+<h3>WKUP domain</h3><ul class="blist">
+<li><b>DMSC / TIFS (TISCI)</b> <span class="st" style="background:#f6d36b">partial</span>: System controller (TIFS): TISCI power, clocks, resources, interrupt routes, security.</li>
+<li><b>WKUP PSC</b> <span class="st" style="background:#f6d36b">partial</span>: WKUP power/sleep controller.</li>
+<li><b>WKUP CTRL_MMR0 (JTAGID, boot pins)</b> <span class="st" style="background:#f6d36b">partial</span>: Chip id, boot-mode pins, power-OK monitors.</li>
+<li><b>INTR: wkup GPIO router</b> <span class="st" style="background:#7fd17f">implemented</span>: Routes WKUP GPIO interrupts to the GIC.</li>
+<li><b>Pad wake-up (PADCONFIG62)</b> <span class="st" style="background:#f6d36b">partial</span>: Wakes the SoC from a pad while it sleeps.</li>
+<li><b>VTM (temperature)</b> <span class="st" style="background:#f6d36b">partial</span>: Temperature and voltage sensors with thermal alerts.</li>
+<li><b>Safety blocks (PBIST, LBIST, DCC, MCRC, ECC)</b> <span class="st" style="background:#f6d36b">partial</span>: Self-tests (PBIST, LBIST), clock checkers (DCC), CRC and ECC aggregators.</li>
+<li><b>ESM (wkup)</b> <span class="st" style="background:#f6d36b">partial</span>: WKUP error signalling module.</li>
+<li><b>wkup_uart0</b> <span class="st" style="background:#7fd17f">implemented</span>: WKUP-domain UART.</li>
+<li><b>wkup_i2c0</b> <span class="st" style="background:#7fd17f">implemented</span>: WKUP I2C: PMIC, board EEPROM, RTC.</li>
+<li><b>wkup_gpio0/1</b> <span class="st" style="background:#f6d36b">partial</span>: WKUP GPIO.</li>
+</ul>
+<div class="info" id="i-a72_c0"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>A72 cluster 0 (4 x Cortex-A72) <span class="st" style="background:#f6d36b">partial</span></h3><p>Four Cortex-A72 application cores with MMU, EL3/EL2 and PMU; run Linux or the hypervisor.</p></div>
+<div class="info" id="i-a72_c1"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>A72 cluster 1 (4 x Cortex-A72) <span class="st" style="background:#f6d36b">partial</span></h3><p>The other four A72 cores.</p></div>
+<div class="info" id="i-gic"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>GICv3 (GIC-500) <span class="st" style="background:#f6d36b">partial</span></h3><p>Interrupt controller of the A72s: distributor, redistributors, CPU interfaces with virtualization.</p></div>
+<div class="info" id="i-gic_its"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>GIC ITS, GICC/GICH/GICV <span class="st" style="background:#d0d0d0">unsupported</span></h3><p>Turns PCIe message interrupts (MSI) into GIC LPIs; also used to give guests MSIs.</p></div>
+<div class="info" id="i-arch_timer"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>Architectural timers <span class="st" style="background:#f6d36b">partial</span></h3><p>Per-core generic timers: physical, virtual and hypervisor (CNTHP).</p></div>
+<div class="info" id="i-main_r5f"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>MAIN R5FSS0-2 (6 x R5F) <span class="st" style="background:#f6d36b">partial</span></h3><p>Six real-time R5F cores in three clusters, for TI&#x27;s MAIN-domain firmware.</p></div>
+<div class="info" id="i-r5f_lockstep"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>R5F cluster lockstep <span class="st" style="background:#f6d36b">partial</span></h3><p>Runs a cluster&#x27;s two R5Fs in lockstep, comparing them for safety.</p></div>
+<div class="info" id="i-c7x"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>C7x/C71 DSPs (4 x C7120) <span class="st" style="background:#f6d36b">partial</span></h3><p>Four C7x DSPs with matrix accelerators, for vision and AI.</p></div>
+<div class="info" id="i-gpu"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>GPU <span class="st" style="background:#d0d0d0">unsupported</span></h3><p>3D graphics core.</p></div>
+<div class="info" id="i-vpu"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>Video codec (VPU) <span class="st" style="background:#d0d0d0">unsupported</span></h3><p>Hardware video encode and decode.</p></div>
+<div class="info" id="i-clec"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>CLEC (compute cluster) <span class="st" style="background:#f6d36b">partial</span></h3><p>Routes SoC events into the C7x cluster&#x27;s interrupt inputs.</p></div>
+<div class="info" id="i-cc_cfg"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>COMPUTE_CLUSTER CC <span class="st" style="background:#f6d36b">partial</span></h3><p>Compute cluster control and self-test registers.</p></div>
+<div class="info" id="i-ddr"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>DDR (2 GB default, EVM) <span class="st" style="background:#f6d36b">partial</span></h3><p>Main DRAM: 2 GB on the EVM.</p></div>
+<div class="info" id="i-ddrss"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>DDRSS0-3 controllers <span class="st" style="background:#f6d36b">partial</span></h3><p>LPDDR4 controllers and PHYs: init, training, refresh, ECC.</p></div>
+<div class="info" id="i-msmc"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>MSMC SRAM 8 MB <span class="st" style="background:#f6d36b">partial</span></h3><p>8 MB on-chip shared SRAM, partly usable as L3 cache.</p></div>
+<div class="info" id="i-main_navss"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>MAIN NAVSS <span class="st" style="background:#f6d36b">partial</span></h3><p>Navigator subsystem: packet DMA, rings, interrupt aggregation for Ethernet and peripherals.</p></div>
+<div class="info" id="i-main_udmap"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>main_udmap (UDMA-P) <span class="st" style="background:#f6d36b">partial</span></h3><p>Main DMA engine: CPSW9G packet DMA, memcpy for OSPI reads.</p></div>
+<div class="info" id="i-main_ringacc"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>main_ringacc <span class="st" style="background:#f6d36b">partial</span></h3><p>Hardware ring queues that pass DMA descriptors between software and DMA.</p></div>
+<div class="info" id="i-main_inta"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>INTA (main_udmass_inta) <span class="st" style="background:#f6d36b">partial</span></h3><p>Aggregates DMA and ring events into interrupts for the GIC.</p></div>
+<div class="info" id="i-main_intr"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>INTR: main GPIO + NAVSS routers <span class="st" style="background:#7fd17f">implemented</span></h3><p>Interrupt routers: steer GPIO and NAVSS events to GIC lines, set by TISCI.</p></div>
+<div class="info" id="i-bcdma"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>BCDMA (CSI) <span class="st" style="background:#f6d36b">partial</span></h3><p>Block-copy DMA for camera (CSI) data.</p></div>
+<div class="info" id="i-main_secproxy"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>Secure proxy (main) <span class="st" style="background:#f6d36b">partial</span></h3><p>Message channels to the system firmware: every TISCI call goes through it.</p></div>
+<div class="info" id="i-mailbox"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>Mailboxes 0-11 <span class="st" style="background:#f6d36b">partial</span></h3><p>Hardware mailboxes for messages between A72, R5 and DSP cores.</p></div>
+<div class="info" id="i-spinlock"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>HW spinlock (256) <span class="st" style="background:#f6d36b">partial</span></h3><p>256 hardware locks shared between cores.</p></div>
+<div class="info" id="i-gtc"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>GTC (timebase counter) <span class="st" style="background:#f6d36b">partial</span></h3><p>Global timebase counter feeding every core&#x27;s architectural timer.</p></div>
+<div class="info" id="i-main_pll_psc"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>MAIN PLLs and PSC <span class="st" style="background:#f6d36b">partial</span></h3><p>Clock PLLs and the power/sleep controller that switches power domains.</p></div>
+<div class="info" id="i-main_ctrl_mmr"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>CTRL_MMR0 (pinmux, lane sel.) <span class="st" style="background:#f6d36b">partial</span></h3><p>System control registers: pinmux, SERDES lane mux, clock selects.</p></div>
+<div class="info" id="i-esm_main"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>ESM (main) <span class="st" style="background:#f6d36b">partial</span></h3><p>Error signalling module: collects hardware errors, raises interrupts and the error pin.</p></div>
+<div class="info" id="i-cbass_err"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>CBASS null-error loggers (MAIN, MCU, WKUP) <span class="st" style="background:#f6d36b">partial</span></h3><p>Capture the first access to an unmapped hole: address, Route ID, Priv ID, direction; raise its interrupt.</p></div>
+<div class="info" id="i-main_uart8"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>main_uart8 (EVM console) <span class="st" style="background:#7fd17f">implemented</span></h3><p>16550-type UART with TI&#x27;s extras; the EVM&#x27;s console.</p></div>
+<div class="info" id="i-main_uarts"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>main_uart0-7, 9 <span class="st" style="background:#7fd17f">implemented</span></h3><p>The other MAIN UARTs.</p></div>
+<div class="info" id="i-main_i2c"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>main_i2c0-6 <span class="st" style="background:#7fd17f">implemented</span></h3><p>I2C controllers for board devices (expanders, sensors).</p></div>
+<div class="info" id="i-main_spi"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>main_spi0-7 (McSPI) <span class="st" style="background:#f6d36b">partial</span></h3><p>SPI masters.</p></div>
+<div class="info" id="i-main_gpio"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>main_gpio0/2/4/6 <span class="st" style="background:#f6d36b">partial</span></h3><p>GPIO banks with edge interrupts.</p></div>
+<div class="info" id="i-main_mcan"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>main_mcan0-17 (CAN FD) <span class="st" style="background:#f6d36b">partial</span></h3><p>CAN FD controllers.</p></div>
+<div class="info" id="i-main_timer"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>main_timer0-19 <span class="st" style="background:#7fd17f">implemented</span></h3><p>General-purpose timers with compare, capture, PWM, the 1 ms tick and cascading.</p><p class="src"> Not yet merged into the model.</p></div>
+<div class="info" id="i-main_rti"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>RTI watchdog0-18 <span class="st" style="background:#f6d36b">partial</span></h3><p>Windowed watchdogs (RTI).</p></div>
+<div class="info" id="i-sdhci0"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>MMCSD0 (eMMC host) <span class="st" style="background:#f6d36b">partial</span></h3><p>eMMC host controller (8-bit, HS200/HS400).</p></div>
+<div class="info" id="i-sdhci1"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>MMCSD1 (SD host) <span class="st" style="background:#f6d36b">partial</span></h3><p>SD card host controller.</p></div>
+<div class="info" id="i-cpsw9g"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>CPSW9G (8 ports) <span class="st" style="background:#f6d36b">partial</span></h3><p>8-port Ethernet switch with ALE.</p></div>
+<div class="info" id="i-cpsw2g_main"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>CPSW2G (main_cpsw1) <span class="st" style="background:#f6d36b">partial</span></h3><p>One-port Ethernet switch in MAIN.</p></div>
+<div class="info" id="i-main_cpts"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>main_cpts <span class="st" style="background:#d0d0d0">unsupported</span></h3><p>PTP time-sync timestamping for CPSW9G.</p></div>
+<div class="info" id="i-serdes2"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>SERDES2 (WIZ + Torrent) <span class="st" style="background:#f6d36b">partial</span></h3><p>Multi-protocol SERDES; QSGMII lanes for the EVM&#x27;s CPSW9G ports 5-8.</p></div>
+<div class="info" id="i-serdes014"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>SERDES0, 1, 4 (WIZ + Torrent) <span class="st" style="background:#f6d36b">partial</span></h3><p>SERDES 0, 1, 4.</p></div>
+<div class="info" id="i-ufs"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>UFS <span class="st" style="background:#d0d0d0">unsupported</span></h3><p>UFS flash storage host.</p></div>
+<div class="info" id="i-pcie"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>PCIe <span class="st" style="background:#d0d0d0">unsupported</span></h3><p>PCIe root complexes.</p></div>
+<div class="info" id="i-usb"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>USB <span class="st" style="background:#d0d0d0">unsupported</span></h3><p>USB controllers.</p></div>
+<div class="info" id="i-display"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>DSS, DSI, DP, CSI-2 <span class="st" style="background:#d0d0d0">unsupported</span></h3><p>Display subsystem, DSI/DP outputs, CSI-2 camera inputs.</p></div>
+<div class="info" id="i-mcasp"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>McASP <span class="st" style="background:#d0d0d0">unsupported</span></h3><p>Audio serial ports.</p></div>
+<div class="info" id="i-mcu_r5f"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>MCU R5FSS0 (2 x R5F) <span class="st" style="background:#f6d36b">partial</span></h3><p>Two R5F cores; core 0 runs TI&#x27;s R5 SPL, the first boot stage.</p></div>
+<div class="info" id="i-mcu_vim"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>MCU R5FSS0 VIM <span class="st" style="background:#7fd17f">implemented</span></h3><p>Interrupt controller of the MCU R5 cores.</p></div>
+<div class="info" id="i-mcu_rat"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>MCU R5FSS0 RAT <span class="st" style="background:#f6d36b">partial</span></h3><p>Maps the R5&#x27;s 32-bit addresses onto the 64-bit SoC map.</p></div>
+<div class="info" id="i-mcu_sram"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>MCU SRAM 1 MB <span class="st" style="background:#f6d36b">partial</span></h3><p>1 MB on-chip SRAM in the MCU domain.</p></div>
+<div class="info" id="i-mcu_udmap"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>MCU NAVSS: mcu_udmap <span class="st" style="background:#f6d36b">partial</span></h3><p>MCU-domain packet DMA, for CPSW2G Ethernet.</p></div>
+<div class="info" id="i-mcu_ringacc"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>mcu_ringacc <span class="st" style="background:#f6d36b">partial</span></h3><p>MCU-domain ring queues for that DMA.</p></div>
+<div class="info" id="i-mcu_secproxy"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>MCU + SA3 secure proxies <span class="st" style="background:#f6d36b">partial</span></h3><p>Secure proxies to TIFS used by the R5 boot chain.</p></div>
+<div class="info" id="i-sa2ul"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>SA2UL (TRNG only) <span class="st" style="background:#f6d36b">partial</span></h3><p>Crypto accelerator; here only its random number generator.</p></div>
+<div class="info" id="i-mcu_pll"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>MCU PLLs <span class="st" style="background:#f6d36b">partial</span></h3><p>MCU-domain clock PLLs.</p></div>
+<div class="info" id="i-mcu_ctrl_mmr"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>MCU CTRL_MMR <span class="st" style="background:#f6d36b">partial</span></h3><p>MCU control registers: MAC address, clock selects.</p></div>
+<div class="info" id="i-esm_mcu"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>ESM (mcu) <span class="st" style="background:#f6d36b">partial</span></h3><p>MCU error signalling, with the R5 lockstep compare unit (CCMR5).</p></div>
+<div class="info" id="i-mcu_cpsw2g"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>MCU CPSW2G (+ MDIO, CPTS) <span class="st" style="background:#f6d36b">partial</span></h3><p>One-port Ethernet in the MCU domain; the EVM&#x27;s Linux network.</p></div>
+<div class="info" id="i-ospi0"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>OSPI0 (Cadence) <span class="st" style="background:#f6d36b">partial</span></h3><p>Octal SPI NOR flash controller; the boot flash.</p></div>
+<div class="info" id="i-ospi1"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>OSPI1 (Cadence) <span class="st" style="background:#f6d36b">partial</span></h3><p>Second OSPI controller (QSPI NOR on the EVM).</p></div>
+<div class="info" id="i-mcu_uart0"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>mcu_uart0 <span class="st" style="background:#7fd17f">implemented</span></h3><p>MCU-domain UART.</p></div>
+<div class="info" id="i-mcu_i2c"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>mcu_i2c0-1 <span class="st" style="background:#7fd17f">implemented</span></h3><p>MCU I2C controllers.</p></div>
+<div class="info" id="i-mcu_spi"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>mcu_spi0-2 (McSPI) <span class="st" style="background:#f6d36b">partial</span></h3><p>MCU SPI masters.</p></div>
+<div class="info" id="i-mcu_mcan"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>mcu_mcan0/1 (CAN FD) <span class="st" style="background:#f6d36b">partial</span></h3><p>MCU CAN FD.</p></div>
+<div class="info" id="i-mcu_timer"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>mcu_timer0-9 <span class="st" style="background:#7fd17f">implemented</span></h3><p>MCU general-purpose timers.</p><p class="src"> Not yet merged into the model.</p></div>
+<div class="info" id="i-mcu_rti"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>mcu_watchdog0-1 (RTI) <span class="st" style="background:#f6d36b">partial</span></h3><p>MCU watchdogs.</p></div>
+<div class="info" id="i-adc"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>ADCs (tscadc) <span class="st" style="background:#f6d36b">partial</span></h3><p>Two 12-bit ADCs in the MCU domain.</p></div>
+<div class="info" id="i-dmsc"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>DMSC / TIFS (TISCI) <span class="st" style="background:#f6d36b">partial</span></h3><p>System controller (TIFS): TISCI power, clocks, resources, interrupt routes, security.</p></div>
+<div class="info" id="i-wkup_psc"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>WKUP PSC <span class="st" style="background:#f6d36b">partial</span></h3><p>WKUP power/sleep controller.</p></div>
+<div class="info" id="i-wkup_ctrl_mmr"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>WKUP CTRL_MMR0 (JTAGID, boot pins) <span class="st" style="background:#f6d36b">partial</span></h3><p>Chip id, boot-mode pins, power-OK monitors.</p></div>
+<div class="info" id="i-wkup_intr"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>INTR: wkup GPIO router <span class="st" style="background:#7fd17f">implemented</span></h3><p>Routes WKUP GPIO interrupts to the GIC.</p></div>
+<div class="info" id="i-pad_wake"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>Pad wake-up (PADCONFIG62) <span class="st" style="background:#f6d36b">partial</span></h3><p>Wakes the SoC from a pad while it sleeps.</p></div>
+<div class="info" id="i-vtm"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>VTM (temperature) <span class="st" style="background:#f6d36b">partial</span></h3><p>Temperature and voltage sensors with thermal alerts.</p></div>
+<div class="info" id="i-safety"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>Safety blocks (PBIST, LBIST, DCC, MCRC, ECC) <span class="st" style="background:#f6d36b">partial</span></h3><p>Self-tests (PBIST, LBIST), clock checkers (DCC), CRC and ECC aggregators.</p></div>
+<div class="info" id="i-esm_wkup"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>ESM (wkup) <span class="st" style="background:#f6d36b">partial</span></h3><p>WKUP error signalling module.</p></div>
+<div class="info" id="i-wkup_uart0"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>wkup_uart0 <span class="st" style="background:#7fd17f">implemented</span></h3><p>WKUP-domain UART.</p></div>
+<div class="info" id="i-wkup_i2c0"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>wkup_i2c0 <span class="st" style="background:#7fd17f">implemented</span></h3><p>WKUP I2C: PMIC, board EEPROM, RTC.</p></div>
+<div class="info" id="i-wkup_gpio"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>wkup_gpio0/1 <span class="st" style="background:#f6d36b">partial</span></h3><p>WKUP GPIO.</p></div>
+<div class="info" id="i-evm_console"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>Console UART (serial0) <span class="st" style="background:#7fd17f">implemented</span></h3><p>The EVM&#x27;s serial console.</p><p class="src">j784s4-evm board part, on main_uart8.</p></div>
+<div class="info" id="i-evm_dp83867_mcu"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>DP83867 PHY (MDIO 0) <span class="st" style="background:#f6d36b">partial</span></h3><p>Gigabit PHY of the MCU Ethernet port.</p><p class="src">j784s4-evm board part, on mcu_cpsw2g.</p></div>
+<div class="info" id="i-evm_dp83867_main"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>DP83867 PHY (main_cpsw1) <span class="st" style="background:#f6d36b">partial</span></h3><p>Gigabit PHY of main_cpsw1.</p><p class="src">j784s4-evm board part, on cpsw2g_main.</p></div>
+<div class="info" id="i-evm_vsc8514"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>VSC8514 quad QSGMII PHY <span class="st" style="background:#f6d36b">partial</span></h3><p>Quad PHY on the EVM&#x27;s expansion board, CPSW9G ports 5-8.</p><p class="src">j784s4-evm board part, on cpsw9g, serdes2.</p></div>
+<div class="info" id="i-evm_can"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>CAN buses (QEMU can-bus) <span class="st" style="background:#f6d36b">partial</span></h3><p>The EVM&#x27;s CAN buses, as QEMU can-bus objects.</p><p class="src">j784s4-evm board part, on main_mcan, mcu_mcan.</p></div>
+<div class="info" id="i-evm_exp2"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>TCA6424 exp2 (i2c0 0x22) <span class="st" style="background:#f6d36b">partial</span></h3><p>I/O expander: board control lines incl. the CPSW9G MDIO reset.</p><p class="src">j784s4-evm board part, on main_i2c.</p></div>
+<div class="info" id="i-evm_i2c_rest"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>Other EEPROMs, expanders, TPS62873 <span class="st" style="background:#d0d0d0">unsupported</span></h3><p>Other board EEPROMs, expanders, regulator.</p><p class="src">j784s4-evm board part, on main_i2c, wkup_i2c0.</p></div>
+<div class="info" id="i-evm_pmic"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>TPS6594-Q1 PMIC-A (0x48) <span class="st" style="background:#f6d36b">partial</span></h3><p>Power management IC: regulators, RTC, interrupts.</p><p class="src">j784s4-evm board part, on wkup_i2c0.</p></div>
+<div class="info" id="i-evm_eeprom"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>Board ID EEPROM (0x50) <span class="st" style="background:#f6d36b">partial</span></h3><p>Board ID EEPROM read by TI&#x27;s SPL and U-Boot.</p><p class="src">j784s4-evm board part, on wkup_i2c0.</p></div>
+<div class="info" id="i-evm_ospi0_flash"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>S28HS512T 64 MiB flash <span class="st" style="background:#f6d36b">partial</span></h3><p>64 MiB octal NOR boot flash.</p><p class="src">j784s4-evm board part, on ospi0.</p></div>
+<div class="info" id="i-evm_ospi1_flash"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>MT25QU512A flash <span class="st" style="background:#f6d36b">partial</span></h3><p>64 MiB quad NOR flash.</p><p class="src">j784s4-evm board part, on ospi1.</p></div>
+<div class="info" id="i-evm_emmc"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>eMMC card <span class="st" style="background:#f6d36b">partial</span></h3><p>eMMC boot and root storage.</p><p class="src">j784s4-evm board part, on sdhci0.</p></div>
+<div class="info" id="i-evm_sd"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>SD card slot <span class="st" style="background:#f6d36b">partial</span></h3><p>SD card slot.</p><p class="src">j784s4-evm board part, on sdhci1.</p></div>
+<div class="info" id="i-am_console"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>Console UART (serial0) <span class="st" style="background:#f6d36b">partial</span></h3><p>The SK-AM69&#x27;s serial console.</p><p class="src">am69-sk board part, on main_uart8.</p></div>
+<div class="info" id="i-am_dp83867"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>DP83867 PHY (MDIO 0) <span class="st" style="background:#f6d36b">partial</span></h3><p>Gigabit PHY of the MCU Ethernet port.</p><p class="src">am69-sk board part, on mcu_cpsw2g.</p></div>
+<div class="info" id="i-am_eeprom"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>AT24C512C EEPROM (0x51) <span class="st" style="background:#f6d36b">partial</span></h3><p>Board ID EEPROM.</p><p class="src">am69-sk board part, on wkup_i2c0.</p></div>
+<div class="info" id="i-am_pmic"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>TPS6594 PMIC-A (0x48) <span class="st" style="background:#f6d36b">partial</span></h3><p>Power management IC with its interrupt line.</p><p class="src">am69-sk board part, on wkup_i2c0, wkup_gpio.</p></div>
+<div class="info" id="i-am_tca6416"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>TCA6416 exp1 (i2c0 0x21) <span class="st" style="background:#f6d36b">partial</span></h3><p>I/O expander; line 2 powers the SD slot.</p><p class="src">am69-sk board part, on main_i2c.</p></div>
+<div class="info" id="i-am_tca6408"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>TCA6408 exp2 (i2c1 0x21) <span class="st" style="background:#f6d36b">partial</span></h3><p>Second I/O expander.</p><p class="src">am69-sk board part, on main_i2c.</p></div>
+<div class="info" id="i-am_pca9543"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>PCA9543 camera mux (0x70) <span class="st" style="background:#f6d36b">partial</span></h3><p>I2C mux to the camera connectors.</p><p class="src">am69-sk board part, on main_i2c.</p></div>
+<div class="info" id="i-am_flash"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>OSPI0 flash (S28HS512T) <span class="st" style="background:#f6d36b">partial</span></h3><p>OSPI boot flash.</p><p class="src">am69-sk board part, on ospi0.</p></div>
+<div class="info" id="i-am_emmc"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>eMMC <span class="st" style="background:#f6d36b">partial</span></h3><p>eMMC storage.</p><p class="src">am69-sk board part, on sdhci0.</p></div>
+<div class="info" id="i-am_sd"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>SD card slot <span class="st" style="background:#f6d36b">partial</span></h3><p>SD card slot.</p><p class="src">am69-sk board part, on sdhci1.</p></div>
+<div class="info" id="i-am_unmod"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>TPS62873, TCAN1042, PCIe/USB/DP parts <span class="st" style="background:#d0d0d0">unsupported</span></h3><p>Regulator, CAN transceiver, PCIe/USB/DP parts.</p><p class="src">am69-sk board part, on wkup_i2c0, main_mcan.</p></div>
+<div class="info" id="i-aq_console"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>Console UART (serial2) <span class="st" style="background:#f6d36b">partial</span></h3><p>The Aquila&#x27;s Linux console.</p><p class="src">aquila-am69 board part, on main_uart8. Not yet merged into the model.</p></div>
+<div class="info" id="i-aq_straps"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>HW_CFG straps (wkup_gpio0 82-86) <span class="st" style="background:#f6d36b">partial</span></h3><p>SoM RAM-size straps U-Boot reads.</p><p class="src">aquila-am69 board part, on wkup_gpio, mcu_ctrl_mmr. Not yet merged into the model.</p></div>
+<div class="info" id="i-aq_pmic"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>TPS6594 PMIC-A (0x48) <span class="st" style="background:#f6d36b">partial</span></h3><p>SoM PMIC; U-Boot reads BUCK5 for the SoM version.</p><p class="src">aquila-am69 board part, on wkup_i2c0, main_gpio. Not yet merged into the model.</p></div>
+<div class="info" id="i-aq_rtc"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>RX8130 RTC (0x32) <span class="st" style="background:#f6d36b">partial</span></h3><p>SoM real-time clock.</p><p class="src">aquila-am69 board part, on wkup_i2c0. Not yet merged into the model.</p></div>
+<div class="info" id="i-aq_temp"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>TMP1075 sensors (0x4f x2) <span class="st" style="background:#f6d36b">partial</span></h3><p>SoM and carrier temperature sensors.</p><p class="src">aquila-am69 board part, on wkup_i2c0, mcu_i2c. Not yet merged into the model.</p></div>
+<div class="info" id="i-aq_i2c"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>TCA6408, 24C02 EEPROMs, PCA9543 <span class="st" style="background:#f6d36b">partial</span></h3><p>SoM GPIO expander, blank EEPROMs, Dev&#x27;s mux.</p><p class="src">aquila-am69 board part, on wkup_i2c0, mcu_i2c, main_i2c. Not yet merged into the model.</p></div>
+<div class="info" id="i-aq_eth0"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>DP83867 PHY (MDIO 0) <span class="st" style="background:#f6d36b">partial</span></h3><p>Gigabit PHY of eth0.</p><p class="src">aquila-am69 board part, on mcu_cpsw2g. Not yet merged into the model.</p></div>
+<div class="info" id="i-aq_eth1"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>ETH_2 PHY (CPSW9G port 8, MDIO 4) <span class="st" style="background:#f6d36b">partial</span></h3><p>Gigabit PHY of eth1 over SGMII.</p><p class="src">aquila-am69 board part, on cpsw9g, serdes2. Not yet merged into the model.</p></div>
+<div class="info" id="i-aq_storage"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>eMMC, SD, OSPI0 flash <span class="st" style="background:#f6d36b">partial</span></h3><p>Boot and root storage.</p><p class="src">aquila-am69 board part, on sdhci0, sdhci1, ospi0. Not yet merged into the model.</p></div>
+<div class="info" id="i-aq_unmod"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>AMC6821, WM8904, INA226, PTN5110, TPS62873, TPMs <span class="st" style="background:#d0d0d0">unsupported</span></h3><p>Fan, audio, power monitor, USB-C, regulators, TPMs.</p><p class="src">aquila-am69 board part, on mcu_i2c, wkup_i2c0, mcu_spi. Not yet merged into the model.</p></div>
+<div class="info" id="i-j2_variant"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>J742S2 die (soc-variant=1) <span class="st" style="background:#f6d36b">partial</span></h3><p>4 A72, DDRSS0-1, no SERDES2, C71SS0-2.</p><p class="src">j742s2-evm board part, on a72_c1, ddrss, serdes2, c7x. Not yet merged into the model.</p></div>
+<div class="info" id="i-j2_evm"><a class="x" href="#_" aria-label="close">&#x2715;</a><h3>The J784S4 EVM parts <span class="st" style="background:#f6d36b">partial</span></h3><p>Same board parts as j784s4-evm.</p><p class="src">j742s2-evm board part, on main_i2c, wkup_i2c0, mcu_cpsw2g, sdhci0, sdhci1, ospi0. Not yet merged into the model.</p></div>
+</body></html>

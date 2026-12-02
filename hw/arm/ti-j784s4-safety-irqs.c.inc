@@ -1,0 +1,275 @@
+/*
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * Interrupt and ESM event outputs of the PBIST, DCC, MCRC and ECC
+ * aggregator instances, generated from TI's appendix J784S4_Appendix_Public_20250628,
+ * 002-interrupts-outputs.csv ("l." is its line). { QOM name, output,
+ * destination, index (R5 core, ESM, INTA), input }. GIC: INTID - 32.
+ * Generated; do not edit.
+ * Wired by hand, not by this table: the C71SS0-3 aggregators' levels are
+ * TRM Table 9-2 sources of the CLEC's ESM outputs (hw/arm/ti-j784s4.c
+ * ti_j784s4_clec_links()):
+ *   COMPUTE_CLUSTER0_C71SS0_ECC_AGGR_0 ECC_CORRECTED_ERR_LEVEL_OUT_0 -> COMPUTE_CLUSTER0_CLEC_C7X_4_ECC_ECCAGGR_COREPAC_CORRECTED_ERR_LEVEL_IN_0 (l.208)
+ *   COMPUTE_CLUSTER0_C71SS0_ECC_AGGR_0 ECC_UNCORRECTED_ERR_LEVEL_OUT_0 -> COMPUTE_CLUSTER0_CLEC_C7X_4_ECC_ECCAGGR_COREPAC_UNCORRECTED_ERR_LEVEL_IN_0 (l.210)
+ *   COMPUTE_CLUSTER0_C71SS1_ECC_AGGR_0 ECC_CORRECTED_ERR_LEVEL_OUT_0 -> COMPUTE_CLUSTER0_CLEC_C7X_5_ECC_ECCAGGR_COREPAC_CORRECTED_ERR_LEVEL_IN_0 (l.232)
+ *   COMPUTE_CLUSTER0_C71SS1_ECC_AGGR_0 ECC_UNCORRECTED_ERR_LEVEL_OUT_0 -> COMPUTE_CLUSTER0_CLEC_C7X_5_ECC_ECCAGGR_COREPAC_UNCORRECTED_ERR_LEVEL_IN_0 (l.234)
+ *   COMPUTE_CLUSTER0_C71SS2_ECC_AGGR_0 ECC_CORRECTED_ERR_LEVEL_OUT_0 -> COMPUTE_CLUSTER0_CLEC_C7X_6_ECC_ECCAGGR_COREPAC_CORRECTED_ERR_LEVEL_IN_0 (l.256)
+ *   COMPUTE_CLUSTER0_C71SS2_ECC_AGGR_0 ECC_UNCORRECTED_ERR_LEVEL_OUT_0 -> COMPUTE_CLUSTER0_CLEC_C7X_6_ECC_ECCAGGR_COREPAC_UNCORRECTED_ERR_LEVEL_IN_0 (l.258)
+ *   COMPUTE_CLUSTER0_C71SS3_ECC_AGGR_0 ECC_CORRECTED_ERR_LEVEL_OUT_0 -> COMPUTE_CLUSTER0_CLEC_C7X_7_ECC_ECCAGGR_COREPAC_CORRECTED_ERR_LEVEL_IN_0 (l.280)
+ *   COMPUTE_CLUSTER0_C71SS3_ECC_AGGR_0 ECC_UNCORRECTED_ERR_LEVEL_OUT_0 -> COMPUTE_CLUSTER0_CLEC_C7X_7_ECC_ECCAGGR_COREPAC_UNCORRECTED_ERR_LEVEL_IN_0 (l.282)
+ * Destinations the model has no input for (not wired):
+ *   COMPUTE_CLUSTER0_C71SS0_ECC_AGGR_0 ECC_CORRECTED_ERR_PULSE_OUT_0 -> COMPUTE_CLUSTER0_CLEC_C7X_4_ECC_ECCAGGR_COREPAC_CORRECTED_ERR_PULSE_IN_0 (l.209)
+ *   COMPUTE_CLUSTER0_C71SS0_ECC_AGGR_0 ECC_UNCORRECTED_ERR_PULSE_OUT_0 -> COMPUTE_CLUSTER0_CLEC_C7X_4_ECC_ECCAGGR_COREPAC_UNCORRECTED_ERR_PULSE_IN_0 (l.211)
+ *   COMPUTE_CLUSTER0_C71SS1_ECC_AGGR_0 ECC_CORRECTED_ERR_PULSE_OUT_0 -> COMPUTE_CLUSTER0_CLEC_C7X_5_ECC_ECCAGGR_COREPAC_CORRECTED_ERR_PULSE_IN_0 (l.233)
+ *   COMPUTE_CLUSTER0_C71SS1_ECC_AGGR_0 ECC_UNCORRECTED_ERR_PULSE_OUT_0 -> COMPUTE_CLUSTER0_CLEC_C7X_5_ECC_ECCAGGR_COREPAC_UNCORRECTED_ERR_PULSE_IN_0 (l.235)
+ *   COMPUTE_CLUSTER0_C71SS2_ECC_AGGR_0 ECC_CORRECTED_ERR_PULSE_OUT_0 -> COMPUTE_CLUSTER0_CLEC_C7X_6_ECC_ECCAGGR_COREPAC_CORRECTED_ERR_PULSE_IN_0 (l.257)
+ *   COMPUTE_CLUSTER0_C71SS2_ECC_AGGR_0 ECC_UNCORRECTED_ERR_PULSE_OUT_0 -> COMPUTE_CLUSTER0_CLEC_C7X_6_ECC_ECCAGGR_COREPAC_UNCORRECTED_ERR_PULSE_IN_0 (l.259)
+ *   COMPUTE_CLUSTER0_C71SS3_ECC_AGGR_0 ECC_CORRECTED_ERR_PULSE_OUT_0 -> COMPUTE_CLUSTER0_CLEC_C7X_7_ECC_ECCAGGR_COREPAC_CORRECTED_ERR_PULSE_IN_0 (l.281)
+ *   COMPUTE_CLUSTER0_C71SS3_ECC_AGGR_0 ECC_UNCORRECTED_ERR_PULSE_OUT_0 -> COMPUTE_CLUSTER0_CLEC_C7X_7_ECC_ECCAGGR_COREPAC_UNCORRECTED_ERR_PULSE_IN_0 (l.283)
+ *   DCC0 INTR_DONE_LEVEL_OUT_0 -> COMPUTE_CLUSTER0_CLEC_SOC_EVENTS_IN_IN_328 (l.1090)
+ *   DCC1 INTR_DONE_LEVEL_OUT_0 -> COMPUTE_CLUSTER0_CLEC_SOC_EVENTS_IN_IN_329 (l.1100)
+ *   DCC2 INTR_DONE_LEVEL_OUT_0 -> COMPUTE_CLUSTER0_CLEC_SOC_EVENTS_IN_IN_330 (l.1110)
+ *   DCC3 INTR_DONE_LEVEL_OUT_0 -> COMPUTE_CLUSTER0_CLEC_SOC_EVENTS_IN_IN_331 (l.1120)
+ *   DCC4 INTR_DONE_LEVEL_OUT_0 -> COMPUTE_CLUSTER0_CLEC_SOC_EVENTS_IN_IN_332 (l.1130)
+ *   DCC5 INTR_DONE_LEVEL_OUT_0 -> COMPUTE_CLUSTER0_CLEC_SOC_EVENTS_IN_IN_333 (l.1140)
+ *   DCC6 INTR_DONE_LEVEL_OUT_0 -> COMPUTE_CLUSTER0_CLEC_SOC_EVENTS_IN_IN_334 (l.1150)
+ *   DCC7 INTR_DONE_LEVEL_OUT_0 -> COMPUTE_CLUSTER0_CLEC_SOC_EVENTS_IN_IN_335 (l.1160)
+ *   DCC8 INTR_DONE_LEVEL_OUT_0 -> COMPUTE_CLUSTER0_CLEC_SOC_EVENTS_IN_IN_336 (l.1170)
+ *   DCC9 INTR_DONE_LEVEL_OUT_0 -> COMPUTE_CLUSTER0_CLEC_SOC_EVENTS_IN_IN_337 (l.1180)
+ *   MCU_DCC0 INTR_DONE_LEVEL_OUT_0 -> WKUP_TIFS0_NVIC_IN_220 (l.1198)
+ *   MCU_DCC0 INTR_DONE_LEVEL_OUT_0 -> WKUP_HSM0_NVIC_IN_220 (l.1199)
+ *   MCU_DCC1 INTR_DONE_LEVEL_OUT_0 -> WKUP_TIFS0_NVIC_IN_221 (l.1209)
+ *   MCU_DCC1 INTR_DONE_LEVEL_OUT_0 -> WKUP_HSM0_NVIC_IN_221 (l.1210)
+ *   MCU_DCC2 INTR_DONE_LEVEL_OUT_0 -> WKUP_TIFS0_NVIC_IN_222 (l.1220)
+ *   MCU_DCC2 INTR_DONE_LEVEL_OUT_0 -> WKUP_HSM0_NVIC_IN_222 (l.1221)
+ *   MCU_PBIST0 DFT_PBIST_CPU_OUT_0 -> WKUP_TIFS0_NVIC_IN_217 (l.4248)
+ *   MCU_PBIST0 DFT_PBIST_CPU_OUT_0 -> WKUP_HSM0_NVIC_IN_217 (l.4249)
+ *   MCU_PBIST1 DFT_PBIST_CPU_OUT_0 -> WKUP_TIFS0_NVIC_IN_211 (l.4253)
+ *   MCU_PBIST1 DFT_PBIST_CPU_OUT_0 -> WKUP_HSM0_NVIC_IN_211 (l.4254)
+ *   MCU_PBIST2 DFT_PBIST_CPU_OUT_0 -> WKUP_TIFS0_NVIC_IN_212 (l.4258)
+ *   MCU_PBIST2 DFT_PBIST_CPU_OUT_0 -> WKUP_HSM0_NVIC_IN_212 (l.4259)
+ */
+    { "dom0_ecc_aggr16", 0, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 424 }, /* l.2 */
+    { "dom0_ecc_aggr16", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 425 }, /* l.3 */
+    { "dom0_ecc_aggr18", 0, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 428 }, /* l.4 */
+    { "dom0_ecc_aggr18", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 429 }, /* l.5 */
+    { "dom0_ecc_aggr20", 0, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 450 }, /* l.6 */
+    { "dom0_ecc_aggr20", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 451 }, /* l.7 */
+    { "dom1_ecc_aggr17", 0, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 426 }, /* l.8 */
+    { "dom1_ecc_aggr17", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 427 }, /* l.9 */
+    { "dom1_ecc_aggr19", 0, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 430 }, /* l.10 */
+    { "dom1_ecc_aggr19", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 431 }, /* l.11 */
+    { "dom1_ecc_aggr21", 0, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 452 }, /* l.12 */
+    { "dom1_ecc_aggr21", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 453 }, /* l.13 */
+    { "dcc0", 0, J784S4_SAFETY_DST_GIC, 0, 296 }, /* l.1091 */
+    { "dcc0", 0, J784S4_SAFETY_DST_INTR, TI_J784S4_INTR_MAIN2MCU_LVL, 88 }, /* l.1092 */
+    { "dcc0", 0, J784S4_SAFETY_DST_R5, 2, 318 }, /* l.1093 */
+    { "dcc0", 0, J784S4_SAFETY_DST_R5, 3, 318 }, /* l.1094 */
+    { "dcc0", 0, J784S4_SAFETY_DST_R5, 4, 318 }, /* l.1095 */
+    { "dcc0", 0, J784S4_SAFETY_DST_R5, 5, 318 }, /* l.1096 */
+    { "dcc0", 0, J784S4_SAFETY_DST_R5, 6, 318 }, /* l.1097 */
+    { "dcc0", 0, J784S4_SAFETY_DST_R5, 7, 318 }, /* l.1098 */
+    { "dcc0", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 104 }, /* l.1099 */
+    { "dcc1", 0, J784S4_SAFETY_DST_GIC, 0, 297 }, /* l.1101 */
+    { "dcc1", 0, J784S4_SAFETY_DST_INTR, TI_J784S4_INTR_MAIN2MCU_LVL, 89 }, /* l.1102 */
+    { "dcc1", 0, J784S4_SAFETY_DST_R5, 2, 319 }, /* l.1103 */
+    { "dcc1", 0, J784S4_SAFETY_DST_R5, 3, 319 }, /* l.1104 */
+    { "dcc1", 0, J784S4_SAFETY_DST_R5, 4, 319 }, /* l.1105 */
+    { "dcc1", 0, J784S4_SAFETY_DST_R5, 5, 319 }, /* l.1106 */
+    { "dcc1", 0, J784S4_SAFETY_DST_R5, 6, 319 }, /* l.1107 */
+    { "dcc1", 0, J784S4_SAFETY_DST_R5, 7, 319 }, /* l.1108 */
+    { "dcc1", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 105 }, /* l.1109 */
+    { "dcc2", 0, J784S4_SAFETY_DST_GIC, 0, 298 }, /* l.1111 */
+    { "dcc2", 0, J784S4_SAFETY_DST_INTR, TI_J784S4_INTR_MAIN2MCU_LVL, 90 }, /* l.1112 */
+    { "dcc2", 0, J784S4_SAFETY_DST_R5, 2, 320 }, /* l.1113 */
+    { "dcc2", 0, J784S4_SAFETY_DST_R5, 3, 320 }, /* l.1114 */
+    { "dcc2", 0, J784S4_SAFETY_DST_R5, 4, 320 }, /* l.1115 */
+    { "dcc2", 0, J784S4_SAFETY_DST_R5, 5, 320 }, /* l.1116 */
+    { "dcc2", 0, J784S4_SAFETY_DST_R5, 6, 320 }, /* l.1117 */
+    { "dcc2", 0, J784S4_SAFETY_DST_R5, 7, 320 }, /* l.1118 */
+    { "dcc2", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 106 }, /* l.1119 */
+    { "dcc3", 0, J784S4_SAFETY_DST_GIC, 0, 299 }, /* l.1121 */
+    { "dcc3", 0, J784S4_SAFETY_DST_INTR, TI_J784S4_INTR_MAIN2MCU_LVL, 91 }, /* l.1122 */
+    { "dcc3", 0, J784S4_SAFETY_DST_R5, 2, 321 }, /* l.1123 */
+    { "dcc3", 0, J784S4_SAFETY_DST_R5, 3, 321 }, /* l.1124 */
+    { "dcc3", 0, J784S4_SAFETY_DST_R5, 4, 321 }, /* l.1125 */
+    { "dcc3", 0, J784S4_SAFETY_DST_R5, 5, 321 }, /* l.1126 */
+    { "dcc3", 0, J784S4_SAFETY_DST_R5, 6, 321 }, /* l.1127 */
+    { "dcc3", 0, J784S4_SAFETY_DST_R5, 7, 321 }, /* l.1128 */
+    { "dcc3", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 107 }, /* l.1129 */
+    { "dcc4", 0, J784S4_SAFETY_DST_GIC, 0, 300 }, /* l.1131 */
+    { "dcc4", 0, J784S4_SAFETY_DST_INTR, TI_J784S4_INTR_MAIN2MCU_LVL, 92 }, /* l.1132 */
+    { "dcc4", 0, J784S4_SAFETY_DST_R5, 2, 322 }, /* l.1133 */
+    { "dcc4", 0, J784S4_SAFETY_DST_R5, 3, 322 }, /* l.1134 */
+    { "dcc4", 0, J784S4_SAFETY_DST_R5, 4, 322 }, /* l.1135 */
+    { "dcc4", 0, J784S4_SAFETY_DST_R5, 5, 322 }, /* l.1136 */
+    { "dcc4", 0, J784S4_SAFETY_DST_R5, 6, 322 }, /* l.1137 */
+    { "dcc4", 0, J784S4_SAFETY_DST_R5, 7, 322 }, /* l.1138 */
+    { "dcc4", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 108 }, /* l.1139 */
+    { "dcc5", 0, J784S4_SAFETY_DST_GIC, 0, 301 }, /* l.1141 */
+    { "dcc5", 0, J784S4_SAFETY_DST_INTR, TI_J784S4_INTR_MAIN2MCU_LVL, 93 }, /* l.1142 */
+    { "dcc5", 0, J784S4_SAFETY_DST_R5, 2, 323 }, /* l.1143 */
+    { "dcc5", 0, J784S4_SAFETY_DST_R5, 3, 323 }, /* l.1144 */
+    { "dcc5", 0, J784S4_SAFETY_DST_R5, 4, 323 }, /* l.1145 */
+    { "dcc5", 0, J784S4_SAFETY_DST_R5, 5, 323 }, /* l.1146 */
+    { "dcc5", 0, J784S4_SAFETY_DST_R5, 6, 323 }, /* l.1147 */
+    { "dcc5", 0, J784S4_SAFETY_DST_R5, 7, 323 }, /* l.1148 */
+    { "dcc5", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 109 }, /* l.1149 */
+    { "dcc6", 0, J784S4_SAFETY_DST_GIC, 0, 302 }, /* l.1151 */
+    { "dcc6", 0, J784S4_SAFETY_DST_INTR, TI_J784S4_INTR_MAIN2MCU_LVL, 94 }, /* l.1152 */
+    { "dcc6", 0, J784S4_SAFETY_DST_R5, 2, 324 }, /* l.1153 */
+    { "dcc6", 0, J784S4_SAFETY_DST_R5, 3, 324 }, /* l.1154 */
+    { "dcc6", 0, J784S4_SAFETY_DST_R5, 4, 324 }, /* l.1155 */
+    { "dcc6", 0, J784S4_SAFETY_DST_R5, 5, 324 }, /* l.1156 */
+    { "dcc6", 0, J784S4_SAFETY_DST_R5, 6, 324 }, /* l.1157 */
+    { "dcc6", 0, J784S4_SAFETY_DST_R5, 7, 324 }, /* l.1158 */
+    { "dcc6", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 110 }, /* l.1159 */
+    { "dcc7", 0, J784S4_SAFETY_DST_GIC, 0, 303 }, /* l.1161 */
+    { "dcc7", 0, J784S4_SAFETY_DST_INTR, TI_J784S4_INTR_MAIN2MCU_LVL, 95 }, /* l.1162 */
+    { "dcc7", 0, J784S4_SAFETY_DST_R5, 2, 325 }, /* l.1163 */
+    { "dcc7", 0, J784S4_SAFETY_DST_R5, 3, 325 }, /* l.1164 */
+    { "dcc7", 0, J784S4_SAFETY_DST_R5, 4, 325 }, /* l.1165 */
+    { "dcc7", 0, J784S4_SAFETY_DST_R5, 5, 325 }, /* l.1166 */
+    { "dcc7", 0, J784S4_SAFETY_DST_R5, 6, 325 }, /* l.1167 */
+    { "dcc7", 0, J784S4_SAFETY_DST_R5, 7, 325 }, /* l.1168 */
+    { "dcc7", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 111 }, /* l.1169 */
+    { "dcc8", 0, J784S4_SAFETY_DST_GIC, 0, 304 }, /* l.1171 */
+    { "dcc8", 0, J784S4_SAFETY_DST_INTR, TI_J784S4_INTR_MAIN2MCU_LVL, 208 }, /* l.1172 */
+    { "dcc8", 0, J784S4_SAFETY_DST_R5, 2, 339 }, /* l.1173 */
+    { "dcc8", 0, J784S4_SAFETY_DST_R5, 3, 339 }, /* l.1174 */
+    { "dcc8", 0, J784S4_SAFETY_DST_R5, 4, 339 }, /* l.1175 */
+    { "dcc8", 0, J784S4_SAFETY_DST_R5, 5, 339 }, /* l.1176 */
+    { "dcc8", 0, J784S4_SAFETY_DST_R5, 6, 339 }, /* l.1177 */
+    { "dcc8", 0, J784S4_SAFETY_DST_R5, 7, 339 }, /* l.1178 */
+    { "dcc8", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 112 }, /* l.1179 */
+    { "dcc9", 0, J784S4_SAFETY_DST_GIC, 0, 305 }, /* l.1181 */
+    { "dcc9", 0, J784S4_SAFETY_DST_INTR, TI_J784S4_INTR_MAIN2MCU_LVL, 209 }, /* l.1182 */
+    { "dcc9", 0, J784S4_SAFETY_DST_R5, 2, 340 }, /* l.1183 */
+    { "dcc9", 0, J784S4_SAFETY_DST_R5, 3, 340 }, /* l.1184 */
+    { "dcc9", 0, J784S4_SAFETY_DST_R5, 4, 340 }, /* l.1185 */
+    { "dcc9", 0, J784S4_SAFETY_DST_R5, 5, 340 }, /* l.1186 */
+    { "dcc9", 0, J784S4_SAFETY_DST_R5, 6, 340 }, /* l.1187 */
+    { "dcc9", 0, J784S4_SAFETY_DST_R5, 7, 340 }, /* l.1188 */
+    { "dcc9", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 113 }, /* l.1189 */
+    { "mcu_dcc0", 0, J784S4_SAFETY_DST_R5, 2, 449 }, /* l.1190 */
+    { "mcu_dcc0", 0, J784S4_SAFETY_DST_R5, 3, 449 }, /* l.1191 */
+    { "mcu_dcc0", 0, J784S4_SAFETY_DST_R5, 4, 449 }, /* l.1192 */
+    { "mcu_dcc0", 0, J784S4_SAFETY_DST_R5, 5, 449 }, /* l.1193 */
+    { "mcu_dcc0", 0, J784S4_SAFETY_DST_R5, 6, 449 }, /* l.1194 */
+    { "mcu_dcc0", 0, J784S4_SAFETY_DST_R5, 7, 449 }, /* l.1195 */
+    { "mcu_dcc0", 0, J784S4_SAFETY_DST_R5, 0, 50 }, /* l.1196 */
+    { "mcu_dcc0", 0, J784S4_SAFETY_DST_R5, 1, 50 }, /* l.1197 */
+    { "mcu_dcc0", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MCU, 86 }, /* l.1200 */
+    { "mcu_dcc1", 0, J784S4_SAFETY_DST_R5, 2, 450 }, /* l.1201 */
+    { "mcu_dcc1", 0, J784S4_SAFETY_DST_R5, 3, 450 }, /* l.1202 */
+    { "mcu_dcc1", 0, J784S4_SAFETY_DST_R5, 4, 450 }, /* l.1203 */
+    { "mcu_dcc1", 0, J784S4_SAFETY_DST_R5, 5, 450 }, /* l.1204 */
+    { "mcu_dcc1", 0, J784S4_SAFETY_DST_R5, 6, 450 }, /* l.1205 */
+    { "mcu_dcc1", 0, J784S4_SAFETY_DST_R5, 7, 450 }, /* l.1206 */
+    { "mcu_dcc1", 0, J784S4_SAFETY_DST_R5, 0, 51 }, /* l.1207 */
+    { "mcu_dcc1", 0, J784S4_SAFETY_DST_R5, 1, 51 }, /* l.1208 */
+    { "mcu_dcc1", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MCU, 87 }, /* l.1211 */
+    { "mcu_dcc2", 0, J784S4_SAFETY_DST_R5, 2, 451 }, /* l.1212 */
+    { "mcu_dcc2", 0, J784S4_SAFETY_DST_R5, 3, 451 }, /* l.1213 */
+    { "mcu_dcc2", 0, J784S4_SAFETY_DST_R5, 4, 451 }, /* l.1214 */
+    { "mcu_dcc2", 0, J784S4_SAFETY_DST_R5, 5, 451 }, /* l.1215 */
+    { "mcu_dcc2", 0, J784S4_SAFETY_DST_R5, 6, 451 }, /* l.1216 */
+    { "mcu_dcc2", 0, J784S4_SAFETY_DST_R5, 7, 451 }, /* l.1217 */
+    { "mcu_dcc2", 0, J784S4_SAFETY_DST_R5, 0, 52 }, /* l.1218 */
+    { "mcu_dcc2", 0, J784S4_SAFETY_DST_R5, 1, 52 }, /* l.1219 */
+    { "mcu_dcc2", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MCU, 88 }, /* l.1222 */
+    { "dmpac0_ecc_aggr", 0, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 218 }, /* l.1326 */
+    { "dmpac0_ecc_aggr", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 219 }, /* l.1327 */
+    { "pbist_gpu", 0, J784S4_SAFETY_DST_R5, 0, 317 }, /* l.2581 */
+    { "pbist_gpu", 0, J784S4_SAFETY_DST_R5, 1, 317 }, /* l.2582 */
+    { "pbist_gpu", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 471 }, /* l.2583 */
+    { "ecc_aggr6", 0, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 436 }, /* l.2621 */
+    { "ecc_aggr6", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 437 }, /* l.2622 */
+    { "ecc_aggr5", 0, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 434 }, /* l.2623 */
+    { "ecc_aggr5", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 435 }, /* l.2624 */
+    { "ecc_aggr9", 0, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 442 }, /* l.2674 */
+    { "ecc_aggr9", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 443 }, /* l.2675 */
+    { "ecc_aggr0", 0, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 422 }, /* l.3104 */
+    { "ecc_aggr0", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 423 }, /* l.3105 */
+    { "main_ip_ecc_aggr0", 0, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 448 }, /* l.3119 */
+    { "main_ip_ecc_aggr0", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 449 }, /* l.3120 */
+    { "ecc_aggr4", 0, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 432 }, /* l.3261 */
+    { "ecc_aggr4", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 433 }, /* l.3262 */
+    { "mcu_mcu_ecc_aggr0", 0, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MCU, 70 }, /* l.3306 */
+    { "mcu_mcu_ecc_aggr0", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MCU, 71 }, /* l.3307 */
+    { "ecc_aggr11", 0, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 446 }, /* l.3320 */
+    { "ecc_aggr11", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 447 }, /* l.3321 */
+    { "ecc_aggr10", 0, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 444 }, /* l.3322 */
+    { "ecc_aggr10", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 445 }, /* l.3323 */
+    { "wkup_ecc_aggr0", 0, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_WKUP, 14 }, /* l.3445 */
+    { "wkup_ecc_aggr0", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_WKUP, 15 }, /* l.3446 */
+    { "pbist7", 0, J784S4_SAFETY_DST_R5, 0, 304 }, /* l.4207 */
+    { "pbist7", 0, J784S4_SAFETY_DST_R5, 1, 304 }, /* l.4208 */
+    { "pbist7", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 462 }, /* l.4209 */
+    { "pbist5", 0, J784S4_SAFETY_DST_R5, 0, 306 }, /* l.4210 */
+    { "pbist5", 0, J784S4_SAFETY_DST_R5, 1, 306 }, /* l.4211 */
+    { "pbist5", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 463 }, /* l.4212 */
+    { "pbist11", 0, J784S4_SAFETY_DST_R5, 0, 314 }, /* l.4213 */
+    { "pbist11", 0, J784S4_SAFETY_DST_R5, 1, 314 }, /* l.4214 */
+    { "pbist11", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 472 }, /* l.4215 */
+    { "pbist15", 0, J784S4_SAFETY_DST_R5, 0, 320 }, /* l.4216 */
+    { "pbist15", 0, J784S4_SAFETY_DST_R5, 1, 320 }, /* l.4217 */
+    { "pbist15", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 475 }, /* l.4218 */
+    { "pbist8", 0, J784S4_SAFETY_DST_R5, 0, 305 }, /* l.4219 */
+    { "pbist8", 0, J784S4_SAFETY_DST_R5, 1, 305 }, /* l.4220 */
+    { "pbist8", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 465 }, /* l.4221 */
+    { "pbist13", 0, J784S4_SAFETY_DST_R5, 0, 315 }, /* l.4222 */
+    { "pbist13", 0, J784S4_SAFETY_DST_R5, 1, 315 }, /* l.4223 */
+    { "pbist13", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 473 }, /* l.4224 */
+    { "pbist3", 0, J784S4_SAFETY_DST_R5, 0, 307 }, /* l.4225 */
+    { "pbist3", 0, J784S4_SAFETY_DST_R5, 1, 307 }, /* l.4226 */
+    { "pbist3", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 470 }, /* l.4227 */
+    { "pbist0", 0, J784S4_SAFETY_DST_R5, 0, 312 }, /* l.4228 */
+    { "pbist0", 0, J784S4_SAFETY_DST_R5, 1, 312 }, /* l.4229 */
+    { "pbist0", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 459 }, /* l.4230 */
+    { "pbist1", 0, J784S4_SAFETY_DST_R5, 0, 313 }, /* l.4231 */
+    { "pbist1", 0, J784S4_SAFETY_DST_R5, 1, 313 }, /* l.4232 */
+    { "pbist1", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 460 }, /* l.4233 */
+    { "pbist4", 0, J784S4_SAFETY_DST_R5, 0, 308 }, /* l.4234 */
+    { "pbist4", 0, J784S4_SAFETY_DST_R5, 1, 308 }, /* l.4235 */
+    { "pbist4", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 466 }, /* l.4236 */
+    { "pbist2", 0, J784S4_SAFETY_DST_R5, 0, 309 }, /* l.4237 */
+    { "pbist2", 0, J784S4_SAFETY_DST_R5, 1, 309 }, /* l.4238 */
+    { "pbist2", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 467 }, /* l.4239 */
+    { "pbist10", 0, J784S4_SAFETY_DST_R5, 0, 310 }, /* l.4240 */
+    { "pbist10", 0, J784S4_SAFETY_DST_R5, 1, 310 }, /* l.4241 */
+    { "pbist10", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 468 }, /* l.4242 */
+    { "pbist14", 0, J784S4_SAFETY_DST_R5, 0, 311 }, /* l.4243 */
+    { "pbist14", 0, J784S4_SAFETY_DST_R5, 1, 311 }, /* l.4244 */
+    { "pbist14", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 469 }, /* l.4245 */
+    { "mcu_pbist0", 0, J784S4_SAFETY_DST_R5, 0, 47 }, /* l.4246 */
+    { "mcu_pbist0", 0, J784S4_SAFETY_DST_R5, 1, 47 }, /* l.4247 */
+    { "mcu_pbist0", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MCU, 74 }, /* l.4250 */
+    { "mcu_pbist1", 0, J784S4_SAFETY_DST_R5, 0, 36 }, /* l.4251 */
+    { "mcu_pbist1", 0, J784S4_SAFETY_DST_R5, 1, 36 }, /* l.4252 */
+    { "mcu_pbist1", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MCU, 73 }, /* l.4255 */
+    { "mcu_pbist2", 0, J784S4_SAFETY_DST_R5, 0, 37 }, /* l.4256 */
+    { "mcu_pbist2", 0, J784S4_SAFETY_DST_R5, 1, 37 }, /* l.4257 */
+    { "mcu_pbist2", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MCU, 75 }, /* l.4260 */
+    { "navss0_mcrc0", 0, J784S4_SAFETY_DST_INTR, TI_J784S4_INTR_NAVSS, 384 }, /* l.6096 */
+    { "navss0_mcrc0", 0, J784S4_SAFETY_DST_INTA, 0, 0 }, /* l.6097 */
+    { "navss0_mcrc0", 1, J784S4_SAFETY_DST_INTR, TI_J784S4_INTR_NAVSS, 385 }, /* l.6098 */
+    { "navss0_mcrc0", 1, J784S4_SAFETY_DST_INTA, 0, 1 }, /* l.6099 */
+    { "navss0_mcrc0", 2, J784S4_SAFETY_DST_INTR, TI_J784S4_INTR_NAVSS, 386 }, /* l.6100 */
+    { "navss0_mcrc0", 2, J784S4_SAFETY_DST_INTA, 0, 2 }, /* l.6101 */
+    { "navss0_mcrc0", 3, J784S4_SAFETY_DST_INTR, TI_J784S4_INTR_NAVSS, 387 }, /* l.6102 */
+    { "navss0_mcrc0", 3, J784S4_SAFETY_DST_INTA, 0, 3 }, /* l.6103 */
+    { "navss0_mcrc0", 4, J784S4_SAFETY_DST_INTR, TI_J784S4_INTR_NAVSS, 388 }, /* l.6104 */
+    { "navss0_virtss_ecc_aggr_0", 0, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 166 }, /* l.6503 */
+    { "navss0_virtss_ecc_aggr_0", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MAIN, 167 }, /* l.6504 */
+    { "mcu_navss0_mcrc0", 0, J784S4_SAFETY_DST_INTR, TI_J784S4_INTR_MCU_NAVSS, 256 }, /* l.6585 */
+    { "mcu_navss0_mcrc0", 0, J784S4_SAFETY_DST_INTA, 1, 0 }, /* l.6586 */
+    { "mcu_navss0_mcrc0", 1, J784S4_SAFETY_DST_INTR, TI_J784S4_INTR_MCU_NAVSS, 257 }, /* l.6587 */
+    { "mcu_navss0_mcrc0", 1, J784S4_SAFETY_DST_INTA, 1, 1 }, /* l.6588 */
+    { "mcu_navss0_mcrc0", 2, J784S4_SAFETY_DST_INTR, TI_J784S4_INTR_MCU_NAVSS, 258 }, /* l.6589 */
+    { "mcu_navss0_mcrc0", 2, J784S4_SAFETY_DST_INTA, 1, 2 }, /* l.6590 */
+    { "mcu_navss0_mcrc0", 3, J784S4_SAFETY_DST_INTR, TI_J784S4_INTR_MCU_NAVSS, 259 }, /* l.6591 */
+    { "mcu_navss0_mcrc0", 3, J784S4_SAFETY_DST_INTA, 1, 3 }, /* l.6592 */
+    { "mcu_navss0_mcrc0", 4, J784S4_SAFETY_DST_INTR, TI_J784S4_INTR_MCU_NAVSS, 260 }, /* l.6593 */
+    { "mcu_navss0_udmass_ecc_aggr0", 0, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MCU, 42 }, /* l.6597 */
+    { "mcu_navss0_udmass_ecc_aggr0", 1, J784S4_SAFETY_DST_ESM, TI_J784S4_ESM_MCU, 43 }, /* l.6598 */

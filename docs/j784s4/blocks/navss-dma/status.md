@@ -1,0 +1,229 @@
+<!-- SPDX-License-Identifier: GPL-2.0-or-later -->
+<!-- Generated; do not edit. -->
+# navss-dma: status
+
+How far the model covers this block, measured against TI's J784S4 TRM (SPRUJ52), and the readings still to be made on real hardware. The terms used here (captured, documented behaviour, open reading, a reading's id, `-`) are explained under "Reading `status.md`" in [the blocks overview](../README.md).
+
+## Register coverage
+
+TRM sections: 10.1, 10.2, 10.2.3, 10.2.4, 10.2.5, 10.2.6, 10.2.7, 10.2.8, 10.2.9, 10.2.10, 10.2.11, 10.3, 10.3.1.3.1, 10.3.1.3.2, 10.4
+
+| Registers | Not applicable | In scope | Modelled | Partly modelled | Stub | Missing | Captured |
+|---|---|---|---|---|---|---|---|
+| 30323 | 164 | 30159 | 28188 | 1885 | 86 | 0 | 99.7 % |
+
+Captured = modelled fully or partly, of the registers in scope.
+
+## Open real-hardware readings (209)
+
+Places where the model rests on a value the TRM does not state outright; each waits for a reading on a real J784S4 (areas: dma). Read: the addresses and registers to read. Model: the names and values the model uses.
+
+- `dma-3f086245`: read `0x03404020`, `0x03404040`, `0x31170020`, `CPSW_PSILSS0`, `CPSW1`, `NAVSS0_PSILSS_0`; model -
+- `dma-6e977663`: read `NAVSS0`, `PROXY0`, `PROXY_CTL`, `PROXY_STATUS`, `RINGRT_OCC`; model `PROXY_STATUS`
+- `dma-ee751705`: read `0x32000000`, `0x1000`, `MON_CONTROL`, `DATA0`, `DATA1`; model `MON_DATA`, `DATA0`
+- `dma-a835b09a`: read `0x31F80040`, `MSG_STATUS_0`; model -
+- `dma-a5f6c439`: read `0x31F80140`, `STATUS_CLR`; model `IRQ_EOI`
+- `dma-07ca2999`: read `0x4A1F800040`, `0x31F800C0`, `MESSAGE_0`, `MSG_STATUS_0`; model -
+- `dma-f3ded512`: read `0x4B00E0081C`, `0x30E0081C`, `LOCK_REG_7`; model -
+- `dma-b204e03f`: read `0x28440000`, `0x4000`, `0x28560000`, `0x2A700010`, `0x1000`, `RING_EVENT`; model `IMAP_0`, `NAVSS0_UDMASS_INTA_0`
+- `dma-6cd24f61`: read `SW_MAIN_WARMRST`, `MSG_STATUS`; model -
+- `dma-56ab8e14`: read `IRQ_STATUS_CLR_0`; model -
+- `dma-92871bdb`: read `ENABLE_SET`; model -
+- `dma-9bd043e8`: read `MESSAGE_0`; model -
+- `dma-60b13ab1`: read `MSG_STATUS`; model -
+- `dma-0b0dae06`: read -; model `STATUS_CLR`
+- `dma-cc5e1887`: read -; model -
+- `dma-aa58aca3`: read `0x31F80010`; model `SOFT_RESET`
+- `dma-3e36567f`: read `0x31F80118`, `0x31F80108`; model `STATUS_RAW`, `STATUS_CLR`, `ENABLE_SET`, `ENABLE_CLR`
+- `dma-efd37f1b`: read `0x30E00990`, `0x30E00014`, `IN_USE3`; model `IN_USE0`
+- `dma-81871236`: read `0x30E80004`; model `MAX_TIMER`
+- `dma-c060da2f`: read `DEBUG_2`; model `RT_ENABLE`
+- `dma-c8dc1f36`: read -; model `PDMA5`, `PDMA9`, `PDMA10`
+- `dma-6fc4afac`: read `0x4403`, `RM_PSIL_PAIR`; model `PDMA_MCASP_G0`
+- `dma-51a7002c`: read `0x7204`, `MCU_MCSPI2`; model `MCU_PDMA_MISC_G1`, `MCU_MCSPI2`
+- `dma-134a555f`: read `ADC1`; model `ADC1`, `ADC0`
+- `dma-5502ae59`: read `0x6D060000`, `DRU0`; model `CHRT_CTL`
+- `dma-6127ad40`: read `0x6D008028`, `QUEUE_CFG_5`; model -
+- `dma-3a3073dc`: read `0x6D000000`, `DRU_PID`; model `DRU0`, `DRU4`
+- `dma-0e5dee32`: read `0x6D060100`, `CHRT_CTL`; model -
+- `dma-7cf5ac34`: read `MCU_PDMA_MISC_G2`, `MCU_MCAN1`, `FE_OUT_0`; model `MCU_MCAN1`, `MCU_PDMA_MISC_G2`, `MCU_PDMA2`, `MCU_PDMA_MISC_G0`
+- `dma-794de465`: read `0x30000000`; model `NAVSS0`
+- `dma-b88d626f`: read `0x35840064`, `0x4B05840064`, `0x4A58400064`, `0x1000`, `TCHAN_TPRI_CTRL`, `VIRT_ALIAS_0`, `ALIAS64K`; model `ALIAS64K`, `VIRT_ALIAS`, `NAVSS0_BCDMA_0`
+- `dma-35d06e3f`: read `0x6D000000`, `0x6D000008`; model `DRU0`
+- `dma-94793901`: read `0x6D0E0000`, `DRU0`; model `DRU_CAUSE`, `R_ERR`, `R_PEND`, `T_PEND`, `T_ERR`
+- `dma-674c56cc`: read `0x30880000`, `RM_IRQ_SET`, `STATUS_SET`; model -
+- `dma-32cbc0cf`: read `0x4701`, `0x7300`, `0x43018178`, `0x4304`, `SW_MAIN_POR`, `RST_STAT`, `MAIN_RST_DONE`; model -
+- `dma-241d66c1`: read `0x34000000`, `0x1000`; model `RX_ERROR`, `RX_ENABLE`
+- `dma-e1676089`: read `0x30B00000`, `0x30B00014`; model -
+- `dma-e805799b`: read `0x1205`, `0x35000000`, `0x1000`, `0x35000220`, `PEER8`; model `TX_NOTDPKT = 1`
+- `dma-76c034ab`: read `0x35000400`, `0x1000`, `TCHANRT_PCNT`; model -
+- `dma-0ce2132c`: read `ICNT0`, `ICNT1`, `DICNT0`, `DICNT1`; model `ICNT1`, `DICNT1`
+- `dma-982f48b9`: read `0x1205`, `0x30B00000`, `0x30B00014`, `RM_UDMAP_TX_CH_CFG`; model `TPRI_CTRL`, `TFIFO_DEPTH`, `TST_SCHED`, `RFLOW_RNG`
+- `dma-7f0e3475`: read `0x32200100`, `0x32201000`; model `CFG_TIMERS`
+- `dma-ae1dae2f`: read `0x35001000`, `0x4A50010000`, `0x20000000`, `0x4A50011000`; model `ALIAS64K`
+- `dma-4fc7aac7`: read `0x4A1F780000`, `0x4A1F780200`, `0x4A1F781000`; model `ALIAS64K`
+- `dma-b8d1c905`: read `0x4B30A02010`, `0x30A02010`, `WINDOW_0`; model `VIRT_ALIAS`, `NAVSS0_DMA_VIRTID_0`
+- `dma-217c16f7`: read `0x2A700010`, `0x1000`, `MCU1_0`, `STATUS_SET`; model `RING_EVENT`
+- `dma-65f638ca`: read `0x80000`, `0x6D042000`; model `DRU0`
+- `dma-ce8a6a33`: read `0x32201000`, `0x1234`, `0x4A22010000`, `SETUP_1_0`; model `ALIAS64K_TIMERMGR`
+- `dma-65048797`: read `0x33D00010`, `0x1000`, `0x2A700010`, `CPSW2G`, `STATUS_SET`; model `NAVSS0_UDMASS_INTA_0`, `MCU_NAVSS0_UDMASS_INTA_0`
+- `dma-27ba84ea`: read `0x43019008`, `0x68ef3490`, `0x4301900c`, `0xd172bc5a`, `0x45870004`, `0x00010000`, `0x43018170`, `0x00060000`; model `SW_MAIN_POR`, `SW_MAIN_WARMRST`, `RESET_REQ`, `NAVSS0_UDMASS_RINGACC0_ISC`
+- `dma-f0c55329`: read `0x43019008`, `0x68ef3490`, `0x4301900c`, `0xd172bc5a`, `0x458e8000`, `0x43018170`, `0x00060000`, `SW_MAIN_POR`; model `SW_MAIN_POR`, `SW_MAIN_WARMRST`, `NAVSS0_CRED`, `CRED_VIRT`, `NAVSS0`
+- `dma-920496bc`: read `0x43019008`, `0x68ef3490`, `0x4301900c`, `0xd172bc5a`, `0x4600`, `0x4304`, `0x31F78104`, `0x31F78108`; model `PDMA_SPI_G0`, `PDMA9`, `RESET_REQ`, `SW_MAIN_POR`, `SW_MAIN_WARMRST`, `NAVSS0`
+- `dma-b9770f45`: read `0x31F78000`, `0x4403`, `0x4404`, `0x4405`, `PROXY_TOUT`; model `PDMA_MCASP_G0`
+- `dma-35e61adc`: read `0x31F78000`, `0x4300`; model `PDMA_DEBUG_0`, `PDMA_DEBUG_1`, `PDMA_PSILCFG_RX`
+- `dma-42a59e15`: read `0x4600`, `0xA0000000`, `PEER_RT_EN`; model -
+- `dma-76c36f03`: read `0x4B00E0081C`, `0x30E0081C`, `0x4B30E0081C`, `0x30E00014`, `LOCK_REG_7`, `IN_USE0`; model `VIRT_ALIAS`, `NAVSS0_SPINLOCK_0`
+- `dma-382505b6`: read `0x4A30020000`, `0x33002000`, `PROXY_CTL`; model `NAVSS0`, `VIRT_ALIAS`, `ALIAS64K`, `PROXY_CTL`, `PROXY_EVT_REG`
+- `dma-522ef5d3`: read `0x027E1000`, `0x027E2000`; model `PDMA5`, `PDMA6`, `PDMA7`
+- `dma-dabafee4`: read `0x027E0000`, `0x00700000`, `PDMA5`, `SEC_ENABLE_SET_REG0`, `ECC_CTRL`, `ESM0`; model `FORCE_SEC`, `FORCE_DED`, `ECC_CTRL`
+- `dma-be549edd`: read `0x30000000`, `0x12345678`; model `NAVSS0`, `RAM_REG`
+- `dma-f5801d6f`: read `0x6D0A0080`, `0x6D060010`, `DRU0`; model `STATUS_DET`
+- `dma-1741298d`: read `0x6D060010`, `DRU0`, `ICNT0`, `DICNT0`; model `ICNT0`, `DICNT0`, `STATUS_DET`
+- `dma-56216e25`: read `0x6D060010`, `DRU0`, `ICNT0`, `ICNT1`, `SUBMIT_WORD0_1`, `CHRT_STATUS_DET`, `TR_CNT`; model -
+- `dma-5ed01ee2`: read `0x08F30001`, `0x100000`, `0x80000000`, `0x80100000`, `DRU0`, `CBK0`, `CBK1`, `AM1`; model `CBK0`, `CBK1`
+- `dma-84ee0249`: read `DRU0`, `CHOES0`, `RM_IRQ_SET`; model `EVT_NUM`
+- `dma-d9403777`: read `0x6D0A0080`, `0x6D060010`, `DRU0`, `ICNT0`, `ICNT1`, `ICNT2`, `ICNT3`; model `ICNT3 = 0`
+- `dma-e7849155`: read `0x6D060010`, `DRU0`, `SUPR_EVT`; model `STATUS_DET`
+- `dma-396e580c`: read `0x03000001`, `0x6D060010`, `DRU0`, `AM0`; model `STATUS_DET`
+- `dma-60119f44`: read `0x6D060018`, `0x6D060008`, `DRU0`, `TRIGGER0`, `GLOBAL_TRIGGER0`; model `CHRT_STATUS_DET`, `CMD_ID`, `CHRT_STATUS_CNT`, `STATUS_CNT`, `ICNT0`, `ICNT1`
+- `dma-8beb1824`: read `0x80000000`, `0x6D060000`, `DRU0`; model `PAUSE_ON_ERR`, `CHRT_CTL`
+- `dma-922959fd`: read `0xC0000000`, `0x6D060000`, `0x40000000`, `DRU0`; model `CHRT_CTL`, `FORCED_TEARDOWN`
+- `dma-1361b75d`: read `0x6D060010`, `0x6D0E0000`, `0x40000000`, `0x6D060000`, `DRU0`; model `CHRT_STATUS_DET`, `DRU_CAUSE`, `T_ERR`
+- `dma-b428fb65`: read `DRU0`; model `CHOES0`
+- `dma-5829ef1e`: read `0x6D0A0080`, `0x6D060010`, `DRU0`, `TRIGGER0`, `TR_CNT`; model -
+- `dma-de9d493a`: read `0x6D0A0080`, `0x6D060010`, `DRU0`, `CHRT_STATUS_DET`, `TR_CNT`; model `DRU_CAPABILITIES`
+- `dma-7554454f`: read `0x6D060000`, `0x6D060008`, `DRU0`, `TRIGGER0`, `GLOBAL_TRIGGER0`; model -
+- `dma-5984dc45`: read `0x6D060008`, `DRU0`, `TRIGGER0`, `TRIGGER0_TYPE`; model `CHRT_SWTRIG`
+- `dma-1692ffc9`: read `0x6D060010`, `DRU0`, `TRIGGER0`; model `CHRT_STATUS_DET`, `TR_CNT`, `TR_IN_QUEUE_CNT`
+- `dma-d45a2de6`: read `0x6D004040`, `DRU0`, `CHOES0`, `DRU0_COMPLETE_IN_0`; model `COMP_EVT_SET0`, `COMPLETE_EVENT`, `ERR_EVT_SET0`, `ERROR_EVENT`, `LOCAL_EVT_SET0`, `LOCALOUT_EVENT`, `SHARED_EVT_SET`, `PROT_ERR`
+- `dma-949f1e02`: read `0x03A0A000`, `VPAC0`, `UTC0`; model `DMPAC0_DRU_0`
+- `dma-448b7081`: read `0x6D0A00C0`, `DRU0`; model -
+- `dma-879a2219`: read `0x6D0A0088`, `0x6D0A00BC`, `0x6D0A0084`, `0x6D060010`, `0x6D0A0080`, `DRU0`, `TR_CNT`; model `SUBMIT_WORD0_1`, `ICNT0`, `ICNT1`
+- `dma-81ec90e5`: read `0x4700`, `0xA0000000`, `UART0`, `PEER_RT_EN`, `DEBUG_2`; model `RT_ENABLE`
+- `dma-cb87ebd3`: read `0x31F78000`, `0x4700`; model `ORDER_TABLE0`
+- `dma-ecc62824`: read `0xf300`, `MCU_UART0`; model -
+- `dma-3949cd4b`: read `0xc600`, `0x11223344`, `0x55667788`, `0x223344`, `0x667788`; model -
+- `dma-37f9eecb`: read `0x02B08000`, `0xc400`, `0x02B0803C`, `0x02B0801C`, `MCASP0_DMA`, `ACC32`; model -
+- `dma-fc99ef13`: read `0x4700`, `UART0`, `PEER_RT_EN`; model -
+- `dma-b98e85b8`: read `0x7400`, `MCU_ADC0`; model `MCU_PDMA3`, `ADC0`, `FIFO0`
+- `dma-03b54aa3`: read `0xc70a`, `0xffffffff`, `0x02708010`, `0x02708014`, `PDMA_MCAN`, `MCAN0`; model -
+- `dma-c4b2ca99`: read `0xc70a`, `0x470a`, `0x027010d8`, `0x02701098`, `MCAN0`, `PDMA_MCAN`, `NDAT1`; model `MCAN_TXBAR = 1`, `MCAN_NDAT1 = 1`, `TBSA = 0`
+- `dma-cdbe5353`: read `0x7104`, `0x7106`, `0x7105`, `MCU_MCAN0`, `SFID2`, `MCU_PDMA0`; model `DEBUG_2`, `RT_ENABLE`
+- `dma-e5e77e59`: read `0x7104`, `MCU_MCAN0`, `MCU_PDMA0`; model -
+- `dma-b8141719`: read `0xc70a`, `PDMA_MCAN`, `MCAN0`, `DEBUG_2`; model -
+- `dma-6a64c10a`: read `0xf300`, `MCU_UART0`, `PEER_RT_EN`; model `RT_ENABLE`
+- `dma-a04ae8c6`: read `0x31F78000`, `0xc700`; model `RT_ENABLE`
+- `dma-c6ec1807`: read `0x31F78000`, `0x4700`; model `RT_ENABLE`
+- `dma-603af6cb`: read `0x31F78000`, `0x4700`; model `DEBUG_1`
+- `dma-f88a1a11`: read `0x31F78000`, `0xc700`; model `LOCAL_CREDIT_CNT`
+- `dma-7c539e78`: read `0x03410020`, `0x03410040`, `CSI_PSILSS0`, `SET_DEVICE`, `CSI_RX_IF0`, `RX0`; model `NAVSS0`
+- `dma-9cda7819`: read `0x03410010`, `RM_IRQ_SET`, `CSI_PSILSS0`, `CSI_RX_IF0`; model -
+- `dma-a94fd2c6`: read `0x38000000`, `0x1000`, `RING_SIZE`, `RINGRT_OCC`; model -
+- `dma-10fc2aa7`: read -; model `GCFG_OVRFLOW`
+- `dma-add0866f`: read `0x32000000`, `0x1000`, `MON_CONTROL`, `DATA0`, `DATA1`; model `MON_DATA`, `DATA0`
+- `dma-3a8a1dfd`: read `0x33000000`, `0x1000`, `PROXY_CTL`; model `PROXY_STATUS`
+- `dma-21aeac73`: read `RM_RING_CFG`, `RINGRT_OCC`; model `RING_BA_LO`, `RING_BA_HI`, `RM_RING_CFG`
+- `dma-c8b39a74`: read `0x45870000`, `0x45870020`, `EL1`; model -
+- `dma-1c32b052`: read `MON_CONTROL`, `DATA0`, `DATA1`; model `DATA0`, `DATA1`
+- `dma-f37939fd`: read `0x2a280008`, `0x1000`, `RM_RING_MON_CFG`, `MON_DATA0`; model `RM_RING_MON_CFG`, `MON_DATA0`
+- `dma-bf1d0c63`: read `0xe0000000`, `TRACE_CTL`; model -
+- `dma-f3ef7c44`: read `0x3C000010`, `0x1000`, `0x380001FC`, `0x3C00001C`, `RM_RING_CFG`, `RINGRT_DB`, `RINGRT_INDX`; model -
+- `dma-75d3cbd1`: read `0x1110`, `0x3C000010`, `0x1000`, `0x3C000018`, `RM_RING_CFG`, `RINGRT_DB`, `RINGRT_OCC`; model `RINGRT_DB`, `ENTRY_CNT`
+- `dma-a96b5b42`: read `MON_CONTROL`, `RINGRT_DB`, `MON_DATA0`, `MON_DATA1`, `DATA1`; model `MON_DATA0`
+- `dma-581346bf`: read `0x380001FC`, `0x1000`, `0x3C000018`, `RINGRT_OCC`; model `RINGRT_OCC`
+- `dma-3d13e319`: read `0x380001FC`, `0x1000`, `0x3C000018`, `0x3C00001C`, `RINGRT_OCC`, `RINGRT_INDX`; model -
+- `dma-e6fd6faa`: read `0x33000000`, `0x1000`, `PROXY_CTL`, `RINGRT_OCC`, `PROXY_STATUS`; model `PROXY_STATUS`
+- `dma-e602c84c`: read `0x1205`, `RM_UDMAP_TX_CH_CFG`; model `TRANSFER_ERR`, `STATUS_INFO`
+- `dma-a1421193`: read `0xD0000000`, `0x35000000`, `0x1000`; model `RX_FORCED_TEARDOWN`
+- `dma-d073f846`: read `0x34000000`, `0x1000`, `0x35000000`; model `RX_ERROR`, `RX_ENABLE`
+- `dma-661dcc38`: read `0x35000000`, `0x1000`, `0x3C000018`, `RINGRT_OCC`; model `EN = 0`
+- `dma-53bee537`: read `0x34000000`, `0x1000`; model `EN = 0`, `RX_TEARDOWN = 1`
+- `dma-3f83b2f7`: read `0x35000008`, `0x1000`, `TRIGGER0`; model `TCHANRT_SWTRIG`
+- `dma-bc4a30d5`: read `0x35000000`, `0x1000`, `0x35000220`, `RM_UDMAP_TX_CH_CFG`, `PEER8`; model `TX_NOTDPKT = 1`
+- `dma-5703ad3b`: read `0x3C000018`, `0x1000`, `0x35000000`, `RINGRT_OCC`, `TCHANRT_CTL`; model `TCHANRT_CTL`, `TX_ERROR`
+- `dma-2d5907fb`: read `0x30c00a20`, `0x30b00a20`, `0xffff`, `SUPR_EVT`; model `RCHAN_ROES`, `TCHAN_TOES`
+- `dma-b63fd186`: read `ICNT0`, `DICNT0`; model `DICNT0 = 0`
+- `dma-59328970`: read `0x34000000`, `0x1000`; model `RX_ERROR`
+- `dma-e0c17805`: read `0x35000410`, `0x1000`, `0x35000408`; model `TCHANRT_SBCNT`, `TCHANRT_BCNT`
+- `dma-3033106f`: read `0x35000400`, `0x1000`; model -
+- `dma-fccb5be4`: read `0x35000400`, `0x1000`, `TCHANRT_PCNT`; model -
+- `dma-a254475e`: read `RCHANRT_CTL`; model `RX_PAUSE`
+- `dma-e16186ea`: read `0x3fff`, `RFLOW_RNG`; model -
+- `dma-5eebb4bd`: read `0x1231`, `0x3C000018`, `0x1000`, `RM_UDMAP_FLOW_SIZE_THRESH_CFG`, `RINGRT_OCC`, `FDQ0_SZ3`; model `RFLOW_RFC`, `RX_SIZE_THRESH_EN`, `FDQ0_SZ1`, `SZ2`, `SZ3`
+- `dma-211c4d96`: read -; model -
+- `dma-e82b3872`: read `FDQ0`; model `FDQ0`, `DEST_QNUM`
+- `dma-8baf71d8`: read -; model -
+- `dma-d9684e70`: read `0x00000101`, `ICNT0`, `ICNT1`, `TRIGGER0`; model `TRIGGER0`, `ICNT1`
+- `dma-fe6089a8`: read `0x35000000`, `0x1000`, `CPSW9G`, `TCHANRT_CTL`; model `TCHANRT_CTL`, `TX_TEARDOWN`, `TX_FORCED_TEARDOWN`
+- `dma-35886219`: read `TST_SCHED`; model -
+- `dma-94d039c9`: read -; model -
+- `dma-1b07696c`: read `TIMEOUT_CNT`; model `TIMEOUT_CNT`, `MAIN_SYSCLK0`
+- `dma-ee493a4e`: read `0xdf00`, `0x35000220`, `0x1000`, `0x31150010`, `TCHAN_THREAD`, `TCHANRT_PEER8`; model `GCFG_PSIL_TO`
+- `dma-b0218c82`: read `0x31150078`, `0x80000000`, `0x3115007C`; model -
+- `dma-209a9629`: read `0x35000040`, `0x35000044`, `0x1000`, `0x34000040`, `0x34000044`; model -
+- `dma-da6a0b3a`: read `0x35000080`, `0x1000`; model `RCHANRT_STDATA`
+- `dma-8c87f1c8`: read `0x1205`, `0x30B00000`, `0x30B00014`, `RM_UDMAP_TX_CH_CFG`; model `TPRI_CTRL`, `TFIFO_DEPTH`, `TST_SCHED`, `RFLOW_RNG`
+- `dma-64f5923e`: read `0x30B00070`, `TFIFO_DEPTH`, `CAP3`; model `TFIFO_DEPTH`
+- `dma-e3f9ddff`: read `0x31F78000`, `0x9000`, `0x1000`; model -
+- `dma-5eee1b2f`: read `0x1000`, `0x9000`, `0xCA00`, `TCHAN_THREAD`; model `TCHAN_THREAD`, `PEER_THREAD_ID`
+- `dma-047aaddc`: read `0x31F78000`, `0x4700`; model `PROXY_BYTEN`, `BYTE_COUNT`
+- `dma-ac1fee3a`: read `TRIGGER0`; model `CAP2`, `TCHAN_CNT`, `NAVSS0_UDMAP_0`
+- `dma-b2b287c8`: read `0x1000`, `0x33D00018`, `0x33D00010`, `RM_IRQ_SET`, `STATUS_CLEAR`, `STATUS_SET`; model `STATUS_CLEAR`
+- `dma-cf723d52`: read `0x31100000`, `0x33800000`, `0x1000`, `LEVI_MAP`, `NAVSS0_MAILBOX1`, `GEVI_COUNT`; model `LEVI_PEND_IN`, `LEVI_MAP`
+- `dma-ccabf4b0`: read `0x30880000`, `RM_IRQ_SET`, `STATUS_SET`; model -
+- `dma-222b5c0d`: read `0x33D00010`, `RING_EVENT`, `STATUS_SET`; model `RM_IRQ_SET`
+- `dma-4f621c26`: read `0x31100020`, `0x31100000`, `0x3110003F`, `LEVI_MAP_0`, `LEVI_MAP_4`; model `GEVI_MAP`, `LEVI_MAP`, `GEVI_MCMAP`
+- `dma-11803b55`: read `0x35880068`; model `RM_PSIL_PAIR`, `CSI_RX_IF`, `RCHAN_THREAD`, `THREAD_ID`
+- `dma-37e280c5`: read `0x35840068`; model `RM_PSIL_PAIR`, `CSI_TX_IF`, `TCHAN_THREAD`, `THREAD_ID`, `TCHANRT_PEER`
+- `dma-566e5139`: read `0x35880068`, `0x35D00200`, `0x1000`, `0x311A0010`, `RCHAN_THREAD`; model `RCHANRT_PEER`, `RCHAN_THREAD`, `CSI_RX_IF`, `GCFG_PSIL_TO`
+- `dma-2a216b31`: read `0x35840068`, `0x35C00200`, `0x1000`, `0x311A0010`, `TCHAN_THREAD`; model `TCHANRT_PEER`, `TCHAN_THREAD`, `CSI_TX_IF`, `GCFG_PSIL_TO`
+- `dma-dec24432`: read `0x35C00000`, `0x1000`, `0x35C00220`, `0x35C00400`, `CSI_TX_IF0`, `TCHANRT_PEER8`, `TCHANRT_PCNT`, `PEER8`; model `TCHAN_THREAD`, `CSI_TX_IF`, `PEER8`
+- `dma-dab25d6c`: read `0x35E01018`, `0x2000`, `0x35C00008`, `0x1000`, `TRIGGER0`, `TCHANRT_SWTRIG`; model `TCHANRT_CTL`, `TDOWN_COMPLETE`
+- `dma-22579d16`: read `0x35E01018`, `0x2000`, `TCHANRT_CTL`; model `TCHANRT_CTL`, `TX_ERROR`
+- `dma-dafdebe9`: read -; model `UNSUPPORTED_ERR`, `TR_TYPE`
+- `dma-2227a428`: read `0x33D00010`, `0x1000`, `RM_IRQ_SET`, `ICNT0`; model `EVENT_SIZE`, `ICNT1`, `SUPR_EVT`
+- `dma-859a5ba9`: read `0xD0000000`, `TCHANRT_CTL`; model `RCHANRT_CTL`, `FORCED_TEARDOWN`
+- `dma-dd3cced2`: read `0x35C00040`, `0x1000`, `0x35C00044`, `0x35C00008`, `TRIGGER0`, `TCHANRT_SWTRIG`; model `TCHANRT_STATUS0`, `STATUS1`, `CHANNEL_BUSY`
+- `dma-cf7540a5`: read `TCHANRT_CTL`; model `TCHANRT_CTL`, `TX_ERROR`
+- `dma-5445ce0f`: read `0x458E8008`, `0x07FF0000`, `0x458E8000`; model `NAVSS0_CRED`, `CRED_VIRT`
+- `dma-5f1f439d`: read `0x4A58401070`, `0x35840170`, `0x35900248`, `0x4A59002048`, `NAVSS_BCDMA_0_ALIAS64K_BCDMA0_CFG_TCHAN_TCHAN_TFIFO_DEPTH`, `RING_SIZE`; model `ALIAS64K`
+- `dma-1e7d8dc0`: read `0x45818800`, `0x12345000`, `0x45818810`; model `REGION_0`, `START_ADDRESS`, `END_ADDRESS`, `DEF_CONTROL`
+- `dma-e5484dd9`: read `0x30A02010`, `0x4B00A02010`, `0x4BF0A02010`; model `VIRT_ALIAS`
+- `dma-3d8b1a1c`: read -; model -
+- `dma-a780b8af`: read `0x33800000`, `0x1000`, `LEVI_MAP`, `GEVI_COUNT`, `NEWMSG0`, `IRQ_STATUS_CLR`, `NEWMSG1`; model -
+- `dma-d52035f1`: read `0x31F80100`, `IRQ_STATUS_RAW_0`, `IRQ_ENABLE_SET_0`; model `IRQ_STATUS_RAW`, `IRQ_STATUS_CLR`
+- `dma-ea05059b`: read `0x31F80040`, `0x31F80108`, `0x31F800C0`, `MESSAGE_0`, `IRQ_ENABLE_SET_0`, `MSG_STATUS_0`; model -
+- `dma-956edef9`: read `0x30F00000`, `0x33C00010`, `OES_EVENTIDX_0`, `TIMERMGR_0`, `MODSS_INTA_0`, `RM_IRQ_SET`; model `OES_EVENTIDX`, `TIMERMGR_0`, `NAVSS0_MODSS_INTA_0`, `MODSS_INTA_1`
+- `dma-7d25f9a5`: read `0x32200004`, `TIMERMGR_0`, `MODSS_INTA_0`, `CONTROL_0_0`; model `TIMER_EXPIRED`, `TIMEOUT_STATUS0`
+- `dma-d61829d3`: read `0x32200000`, `0x30E80008`, `SETUP_0_0`, `CONTROL_0_0`; model `TIMEOUT_STATUS0`
+- `dma-9d73e0ed`: read `SETUP_0_0`, `CONTROL_0_0`, `MODSS_INTA_0`, `TIMER_EXPIRED`; model `AUTO_RESET`, `TIMER_EXPIRED`
+- `dma-45838612`: read `0x30E800A0`, `TIMERMGR_0`; model `TIMEOUT_STATUS0`, `NUM_EXPIRED_TIMERS`
+- `dma-ed7bac55`: read `0x30E80004`; model `MAX_TIMER`
+- `dma-9d641efa`: read `ICNT0`, `ICNT1`, `ICNT2`, `ICNT3`, `DICNT0`, `DICNT1`; model `ICNT1`, `ICNT2`, `ICNT3`, `DICNT1`
+- `dma-c99bf619`: read `0x1280`, `0x1004`, `0xCA00`, `TISCI_MSG_RM_PSIL_PAIR`, `CPSW9G`; model -
+- `dma-37997149`: read `0x35000000`, `0x34000000`, `0x30B00068`, `0x30D00000`, `TCHANRT_CTL`, `RCHANRT_CTL`, `TCHAN_THREAD`, `RFLOW_RFA`; model -
+- `dma-b1f08541`: read `0x1110`, `0x380003FC`, `0x1000`, `RM_RING_CFG`; model -
+- `dma-65a56616`: read `0x1110`, `0x380003FC`, `0x1000`, `0x31160044`, `RM_RING_CFG`, `ERROR_LOG`; model `ERROR_LOG`, `ERROR_EVT`
+- `dma-6b1e435f`: read -; model -
+- `dma-a5104d08`: read `NAVSS0`, `PROXY0`, `RINGRT_OCC`; model -
+- `dma-a9b24274`: read `0xffff`; model -
+- `dma-6f87fbf3`: read `TRIGGER0`; model `TCHANRT_SWTRIG`
+- `dma-3b99b89e`: read `TRIGGER0`, `TRIGGER0_TYPE`; model -
+- `dma-00f20546`: read `0xffff0000`, `MCMAP_5`, `TRIGGER0`; model -
+- `dma-d0310dad`: read `TRIGGER0`; model -
+- `dma-2e8eb13d`: read `0x35000000`, `0x1000`; model `TCHANRT_CTL`, `TX_ERROR`
+- `dma-2e8468c3`: read `0x31F80040`, `MSG_STATUS_0`; model -
+- `dma-ad3752ea`: read `MSG_STATUS_0`; model -
+- `dma-3bd088df`: read `0x31F80140`, `STATUS_CLR`; model `IRQ_EOI`
+- `dma-6b2dcb48`: read `0x4A1F800040`, `0x31F800C0`, `MESSAGE_0`, `MSG_STATUS_0`; model -
+- `dma-07b5c974`: read `0x4B00E0081C`, `0x30E0081C`, `LOCK_REG_7`; model -
+- `dma-bacdf710`: read `0x28440000`, `0x4000`, `0x28560000`, `0x2A700010`, `0x1000`, `RING_EVENT`; model `NAVSS0_UDMASS_INTA_0`
+- `dma-e95d4f7b`: read `0x31086048`, `0x3c258018`, `RM_RING_CFG`, `RING_SIZE`, `RINGRT_OCC`; model `RINGACC_RST`, `NAVSS0_RINGACC0`
+- `dma-366d659c`: read `0x380003FF`, `0x1000`, `0x380001FF`, `0x3C000018`, `RINGRT_OCC`; model `RINGRT_OCC`
+- `dma-9de8d762`: read `0x3300A000`, `PROXY_CTL`; model `PROXY_RST`, `NAVSS0_PROXY0`, `PROXY_STATUS`, `PROXY_CTL`
+- `dma-ef571549`: read `0x1110`, `0x45876DC4`, `RM_RING_CFG`; model `RM_RING_CFG`, `RING_CONTROL2`
+- `dma-edb7ccc4`: read `0x4404`, `0x4405`; model `PDMA_MCASP_G0`
+- `dma-ee404483`: read `0x4700`; model -
+- `dma-60a36d2a`: read `0x4700`; model `BYTE_COUNT`
+- `dma-8b2389e1`: read `0x1110`, `0x3c000018`, `0x1000`, `RM_RING_CFG`, `RINGRT_OCC`; model `RM_RING_CFG`, `ADDR_LO`, `RING_BA_LO`, `RING_SIZE`

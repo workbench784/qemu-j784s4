@@ -1,0 +1,123 @@
+# See docs/devel/tracing.rst for syntax documentation.
+
+# rc4030.c
+jazzio_read(uint64_t addr, uint32_t ret) "read reg[0x%"PRIx64"] = 0x%x"
+jazzio_write(uint64_t addr, uint32_t val) "write reg[0x%"PRIx64"] = 0x%x"
+rc4030_read(uint64_t addr, uint32_t ret) "read reg[0x%"PRIx64"] = 0x%x"
+rc4030_write(uint64_t addr, uint32_t val) "write reg[0x%"PRIx64"] = 0x%x"
+
+# sparc32_dma.c
+ledma_memory_read(uint64_t addr, int len) "DMA read addr 0x%"PRIx64 " len %d"
+ledma_memory_write(uint64_t addr, int len) "DMA write addr 0x%"PRIx64 " len %d"
+sparc32_dma_set_irq_raise(void) "Raise IRQ"
+sparc32_dma_set_irq_lower(void) "Lower IRQ"
+espdma_memory_read(uint32_t addr, int len) "DMA read addr 0x%08x len %d"
+espdma_memory_write(uint32_t addr, int len) "DMA write addr 0x%08x len %d"
+sparc32_dma_mem_readl(uint64_t addr, uint32_t ret) "read dmareg 0x%"PRIx64": 0x%08x"
+sparc32_dma_mem_writel(uint64_t addr, uint32_t old, uint32_t val) "write dmareg 0x%"PRIx64": 0x%08x -> 0x%08x"
+sparc32_dma_enable_raise(void) "Raise DMA enable"
+sparc32_dma_enable_lower(void) "Lower DMA enable"
+
+# i8257.c
+i8257_unregistered_dma(int nchan, int dma_pos, int dma_len) "unregistered DMA channel used nchan=%d dma_pos=%d dma_len=%d"
+
+# pl330.c
+pl330_fault(void *ptr, uint32_t flags) "ch: %p, flags: 0x%"PRIx32
+pl330_fault_abort(void) "abort interrupt raised"
+pl330_dmaend(void) "DMA ending"
+pl330_dmago(void) "DMA run"
+pl330_dmald(uint8_t chan, uint32_t addr, uint32_t size, uint32_t num, char ch) "channel:%"PRId8" address:0x%08"PRIx32" size:0x%"PRIx32" num:%"PRId32"%c"
+pl330_dmakill(void) "abort interrupt lowered"
+pl330_dmalpend(uint8_t nf, uint8_t bs, uint8_t lc, uint8_t ch, uint8_t flag) "nf=0x%02x bs=0x%02x lc=0x%02x ch=0x%02x flag=0x%02x"
+pl330_dmalpiter(void) "loop reiteration"
+pl330_dmalpfallthrough(void) "loop fallthrough"
+pl330_dmasev_evirq(uint8_t ev_id) "event interrupt raised %"PRId8
+pl330_dmasev_event(uint8_t ev_id) "event raised %"PRId8
+pl330_dmast(uint8_t chan, uint32_t addr, uint32_t sz, uint32_t num, char ch) "channel:%"PRId8" address:0x%08"PRIx32" size:0x%"PRIx32" num:%"PRId32" %c"
+pl330_dmawfe(uint8_t ev_id) "event lowered 0x%"PRIx8
+pl330_chan_exec_undef(void) "undefined instruction"
+pl330_exec_cycle(uint32_t addr, uint32_t size) "PL330 read from memory @0x%08"PRIx32" (size = 0x%08"PRIx32")"
+pl330_hexdump(uint32_t offset, char *str) " 0x%04"PRIx32":%s"
+pl330_exec(void) "pl330_exec"
+pl330_debug_exec(uint8_t ch) "chan id: 0x%"PRIx8
+pl330_debug_exec_stall(void) "stall of debug instruction not implemented"
+pl330_iomem_write(uint32_t offset, uint32_t value) "addr: 0x%08"PRIx32" data: 0x%08"PRIx32
+pl330_iomem_write_clr(int i) "event interrupt lowered %d"
+pl330_iomem_read(uint32_t addr, uint32_t data) "addr: 0x%08"PRIx32" data: 0x%08"PRIx32
+
+# xilinx_axidma.c
+xilinx_axidma_loading_desc_fail(uint32_t res) "error:%u"
+
+# k230_gsdma.c
+k230_gsdma_read(uint64_t addr, unsigned int size, uint64_t data) "K230 GSDMA read: [0x%"PRIx64"] size %u -> 0x%"PRIx64
+k230_gsdma_write(uint64_t addr, unsigned int size, uint64_t data) "K230 GSDMA write: [0x%"PRIx64"] size %u <- 0x%"PRIx64
+k230_gsdma_read_sdma_llt(uint64_t addr, uint32_t cfg, uint32_t src_addr, uint32_t line_size, uint32_t line_cfg, uint32_t dst_addr, uint32_t next_llt_addr) "K230 GSDMA read SDMA LLT: addr=0x%"PRIx64" cfg=0x%"PRIx32" src=0x%"PRIx32" line_size=0x%"PRIx32" line_cfg=0x%"PRIx32" dst=0x%"PRIx32" next=0x%"PRIx32
+k230_gsdma_read_sdma_llt_failed(uint64_t addr) "K230 GSDMA read SDMA LLT failed: addr=0x%"PRIx64
+
+# ti-k3-ringacc.c
+ti_k3_ringacc_cfg(uint16_t dev, uint32_t ring, uint32_t valid, uint64_t base, uint32_t count, uint8_t mode, uint32_t elsize) "ringacc %u ring %u cfg valid 0x%x base 0x%" PRIx64 " count %u mode %u element %u bytes"
+ti_k3_ringacc_set_event(uint16_t dev, uint32_t ring, uint32_t old, uint32_t gevt) "ringacc %u ring %u event %u -> %u"
+ti_k3_ringacc_trace(uint16_t dev, uint32_t ring, uint32_t type, bool flag, uint32_t words) "ringacc %u ring %u trace msgtype %u flag %d, %u words"
+ti_k3_ringacc_event(uint16_t dev, uint32_t ring, uint32_t gevt, int up) "ringacc %u ring %u event %u up %d"
+ti_k3_ringacc_hw(uint16_t dev, uint32_t ring, const char *op, uint64_t elem, int ok, uint32_t occ) "ringacc %u ring %u hw %s 0x%" PRIx64 " ok %d occ %u"
+ti_k3_ringacc_fifo(uint16_t dev, uint32_t ring, const char *op, uint32_t off, uint64_t val, uint32_t occ) "ringacc %u ring %u fifo %s +0x%x 0x%" PRIx64 " occ %u"
+ti_k3_ringacc_rt_read(uint16_t dev, uint32_t ring, uint64_t reg, uint64_t val) "ringacc %u ring %u rt read 0x%" PRIx64 " = 0x%" PRIx64
+ti_k3_ringacc_rt_write(uint16_t dev, uint32_t ring, uint64_t reg, uint64_t val) "ringacc %u ring %u rt write 0x%" PRIx64 " = 0x%" PRIx64
+ti_k3_ringacc_bus_error(uint16_t dev, uint32_t ring, int push) "ringacc %u ring %u bus error logged, push %d"
+ti_k3_ringacc_overflow(uint16_t dev, uint32_t ring, uint32_t ovf, int taken) "ringacc %u ring %u full, overflow ring %u taken %d"
+ti_k3_ringacc_mon_event(uint16_t dev, uint32_t mon, uint32_t evt, int up) "ringacc %u monitor %u event %u up %d"
+ti_k3_ringacc_proxy(uint16_t dev, uint32_t proxy, const char *op, uint32_t queue, uint32_t occ) "ringacc %u proxy %u %s queue %u occ %u"
+ti_k3_ringacc_proxy_error(uint16_t dev, uint32_t proxy, int on) "ringacc %u proxy %u error %d"
+
+# ti-k3-udmap.c, ti-k3-udmap-engine.c
+ti_k3_udmap_gcfg_read(uint64_t off, uint64_t val) "gcfg 0x%02" PRIx64 " -> 0x%08" PRIx64
+ti_k3_udmap_gcfg_write(uint64_t off, uint64_t val) "gcfg 0x%02" PRIx64 " <- 0x%08" PRIx64
+ti_k3_udmap_rt_read(const char *kind, uint32_t ch, uint32_t off, uint32_t val) "%s %u 0x%03x -> 0x%08x"
+ti_k3_udmap_rt_write(const char *kind, uint32_t ch, uint32_t off, uint32_t val) "%s %u 0x%03x <- 0x%08x"
+ti_k3_udmap_ctl(const char *kind, uint32_t ch, uint32_t val) "%s %u CTL 0x%08x"
+ti_k3_udmap_ch_cfg(const char *kind, uint32_t ch, uint32_t valid, uint8_t type, uint16_t cq) "%s %u cfg valid 0x%05x type %u cq %u"
+ti_k3_udmap_flow_cfg(uint32_t flow, uint32_t valid) "rflow %u cfg valid 0x%05x"
+ti_k3_udmap_psil(const char *what, uint32_t src, uint32_t dst) "PSI-L %s 0x%04x -> 0x%04x"
+ti_k3_udmap_set_event(uint32_t dev, uint32_t index, uint32_t old, uint32_t gevt) "udmap %u event index 0x%x: global event %u -> %u"
+ti_k3_udmap_pop(uint32_t ch, uint32_t ring, uint64_t elem) "tchan %u popped ring %u: 0x%" PRIx64
+ti_k3_udmap_push(const char *kind, uint32_t ch, uint32_t ring, uint64_t elem) "%s %u pushed ring %u: 0x%" PRIx64
+ti_k3_udmap_desc(uint32_t ch, uint64_t desc, uint32_t trs, uint32_t tr_size, uint32_t ring) "tchan %u descriptor 0x%" PRIx64 ": %u TRs of %u bytes, return ring %u"
+ti_k3_udmap_tr(uint32_t ch, uint32_t idx, uint64_t src, uint64_t dst, uint64_t len) "tchan %u TR %u: 0x%" PRIx64 " -> 0x%" PRIx64 ", %" PRIu64 " bytes"
+ti_k3_udmap_tr_done(uint32_t ch, uint32_t idx, uint8_t status) "tchan %u TR %u done, status 0x%02x"
+ti_k3_udmap_teardown(const char *kind, uint32_t ch, uint16_t cq, uint8_t suppressed) "%s %u teardown, completion ring %u, message suppressed %u"
+ti_k3_udmap_pkt_tx(uint32_t ch, uint32_t peer, uint32_t len, int teardown) "tchan %u packet to PSI-L thread 0x%04x: %u bytes, teardown %d"
+ti_k3_udmap_pkt_blocked(uint32_t ch, uint32_t peer) "tchan %u packet refused by thread 0x%04x, held"
+ti_k3_udmap_pkt_starved(uint32_t ch, uint32_t flow, uint32_t ring, int wait) "rchan %u flow %u: free queue %u empty, wait %d"
+ti_k3_udmap_pkt_rx(uint32_t ch, uint32_t flow, uint32_t len, uint32_t bufs, uint32_t ring, uint32_t src_tag) "rchan %u flow %u: %u bytes in %u buffers to ring %u, src tag 0x%04x"
+ti_k3_udmap_trigger(bool tx, uint32_t ch, uint32_t g) "inbound trigger event: tx %d channel %u global trigger %u"
+ti_k3_udmap_psil_ep(const char *what, uint32_t thread, uint32_t peer) "PSI-L endpoint %s thread 0x%04x peer 0x%04x"
+
+# ti-k3-udmap-psil-echo.c
+ti_k3_psil_echo(const char *what, uint32_t thread, uint32_t val) "%s thread 0x%04x: %u"
+
+# ti-k3-psilss.c
+ti_k3_psilss_link(const char *dev, int ep, int level, uint32_t link) "%s endpoint %d link %d: LINK 0x%08x"
+ti_k3_psilss_down(const char *dev, uint32_t down) "%s DOWN 0x%08x"
+
+# ti-k3-pdma.c
+ti_k3_pdma_pair(uint32_t thread, bool paired, uint32_t peer) "PDMA thread 0x%04x paired %d peer 0x%04x"
+ti_k3_pdma_teardown(uint32_t thread) "PDMA thread 0x%04x teardown"
+ti_k3_pdma_burst(uint32_t thread, uint32_t es, uint32_t y) "PDMA thread 0x%04x burst of %u x %u bytes"
+ti_k3_pdma_cfg(uint32_t thread, uint32_t addr, bool write, uint32_t val) "PDMA thread 0x%04x register 0x%03x write %d value 0x%08x"
+ti_k3_pdma_chan_reset(uint32_t thread) "PDMA thread 0x%04x channel reset (global enable cleared)"
+ti_k3_pdma_event(uint32_t thread, uint32_t pending) "PDMA thread 0x%04x DMA request edge, %u pending"
+ti_k3_pdma_mcan_ack(uint32_t thread, uint64_t addr, uint32_t val) "PDMA thread 0x%04x MCAN buffer back: write to 0x%" PRIx64 " value 0x%08x"
+ti_k3_pdma_mcan_rx(uint32_t thread, uint32_t buf, uint32_t len, uint32_t z) "PDMA thread 0x%04x MCAN Rx Buffer %u: %u bytes, buffer %u of the packet"
+ti_k3_pdma_mcan_tx(uint32_t thread, uint32_t buf, uint32_t len, uint32_t off) "PDMA thread 0x%04x MCAN Tx Buffer %u: %u bytes from packet offset %u"
+ti_k3_pdma_tx_write(uint32_t thread, uint32_t es, uint64_t addr, uint32_t left) "PDMA thread 0x%04x wrote %u bytes to 0x%" PRIx64 ", %u elements left"
+ti_k3_pdma_tx_take(uint32_t thread, uint32_t len, uint32_t held, bool taken) "PDMA thread 0x%04x %u bytes from the tchan, %u held, taken %d"
+
+# ti-k3-dru.c
+ti_k3_dru_read(const char *dev, uint64_t off, uint64_t val, unsigned size) "%s: read 0x%05" PRIx64 " = 0x%" PRIx64 " (%u)"
+ti_k3_dru_write(const char *dev, uint64_t off, uint64_t val, unsigned size) "%s: write 0x%05" PRIx64 " = 0x%" PRIx64 " (%u)"
+ti_k3_dru_submit(const char *dev, uint32_t ch, uint32_t type, uint32_t len) "%s: channel %u TR type %u submitted, %u in the FIFO"
+ti_k3_dru_tr(const char *dev, uint32_t ch, uint32_t type, uint64_t src, uint64_t dst, uint64_t len) "%s: channel %u TR type %u 0x%" PRIx64 " -> 0x%" PRIx64 ", %" PRIu64 " bytes"
+ti_k3_dru_tr_done(const char *dev, uint32_t ch, bool err) "%s: channel %u TR done, error %d"
+ti_k3_dru_event(const char *dev, uint32_t ch, uint32_t gevt) "%s: channel %u event, global event %u"
+ti_k3_dru_ctl(const char *dev, uint32_t ch, uint32_t old, uint32_t val) "%s: channel %u CHRT_CTL 0x%08x -> 0x%08x"
+ti_k3_dru_teardown(const char *dev, uint32_t ch) "%s: channel %u teardown complete"

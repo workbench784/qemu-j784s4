@@ -1,0 +1,235 @@
+<!-- SPDX-License-Identifier: GPL-2.0-or-later -->
+<!-- Generated; do not edit. -->
+# camera: status
+
+How far the model covers this block, measured against TI's J784S4 TRM (SPRUJ52), and the readings still to be made on real hardware. The terms used here (captured, documented behaviour, open reading, a reading's id, `-`) are explained under "Reading `status.md`" in [the blocks overview](../README.md).
+
+## Register coverage
+
+TRM sections: 12.7, 12.7.1, 12.7.2, 12.7.3
+
+| Registers | Not applicable | In scope | Modelled | Partly modelled | Stub | Missing | Captured |
+|---|---|---|---|---|---|---|---|
+| 251 | 0 | 251 | 71 | 180 | 0 | 0 | 100.0 % |
+
+Captured = modelled fully or partly, of the registers in scope.
+
+## Open real-hardware readings (215)
+
+Places where the model rests on a value the TRM does not state outright; each waits for a reading on a real J784S4 (areas: csi). Read: the addresses and registers to read. Model: the names and values the model uses.
+
+- `csi-847ebfbd`: read `0x039405F0`, `0x2101`, `0x03941000`, `0x03900180`, `VISS_CNTL`, `HIST_CTRL`, `NSF4V_INT_STAT`; model `NSF4VCORE_HIST_CTRL`, `HIST_EN`, `LUT_EN`, `VISS_CNTL`, `NSF4V_EN`
+- `csi-75f590ba`: read `GLBCE_EN`, `GLBCE_CFG_ERR`; model `GLBCE_EN = 0`
+- `csi-f20cea68`: read `LUT1`; model -
+- `csi-2d951947`: read `0xCA00`, `0x0392047C`, `VPAC0`, `AF_MODE`; model `H3A_ADVANCED`
+- `csi-d39b2d0f`: read -; model -
+- `csi-56b490e4`: read `0x03904000`, `VPAC0`; model -
+- `csi-4460a80d`: read -; model -
+- `csi-254f1698`: read -; model `IP_DATAMODE`, `IP_DFMT`, `IP_CIRCEN`
+- `csi-a8a8e85f`: read -; model `CNTU_MODE = 0`
+- `csi-484c1e41`: read -; model `VPAC0_LDC0_CLK`
+- `csi-9fc963aa`: read `IP_CIRCEN`, `NV12`; model `YUV420`
+- `csi-0b979907`: read `ERR_STATUS[4]`; model `MESH_IBLK_MEMOVF`
+- `csi-e0e2d2cd`: read -; model -
+- `csi-211a77ba`: read -; model -
+- `csi-ef5ec7e8`: read -; model -
+- `csi-4fd5fbcd`: read -; model -
+- `csi-47426a1b`: read -; model -
+- `csi-56f24d9d`: read `SKIP_MODE`; model `SKIP_ODD_MODE`
+- `csi-b0ec2eae`: read -; model -
+- `csi-228259eb`: read `NV12`; model `FRAME_DONE`, `NV12`
+- `csi-3bbbcf4c`: read `0x04481f08`, `DPHY_TX1`, `DSI1`, `CSI1_TX`; model `DPHY_TX1`, `DSI_1`, `TX1`
+- `csi-6ce195e0`: read `0x00105008`, `0x68ef3490`, `0x0010500c`, `0xd172bc5a`, `0x00104300`, `0x00000000`, `CTRL_MMR0`; model `CTRL_MMR0`, `DPHY_TX0_CTRL`, `DPHY_TX1_CTRL`
+- `csi-e5d9a664`: read `PIPELINE_CONTROL_6`, `PIPE_DONE_6`; model -
+- `csi-9331b3ef`: read `STATUS_REG_LEVEL`, `STATUS_REG_PULSE`, `VPAC_OUT`; model -
+- `csi-93340f85`: read -; model -
+- `csi-6d9947f5`: read `VISS_LSE_CFG_LSE`; model `IN_CH_SYNC_MODE`
+- `csi-a7ae9c81`: read `VISS0`; model -
+- `csi-92215d18`: read `NV12`; model `YUV420`
+- `csi-58d488a2`: read -; model -
+- `csi-e86f8d2e`: read -; model -
+- `csi-95f9a6be`: read `VP_HBLNK_CNT`, `NSF4V`; model -
+- `csi-af367af2`: read -; model -
+- `csi-0ad4c90a`: read -; model -
+- `csi-bbdf7145`: read `GLBCE_EN`; model `GLBCE_EN = 0`
+- `csi-e229ea49`: read -; model -
+- `csi-e7e059d4`: read `0x03800000`; model -
+- `csi-b9cd69c9`: read -; model -
+- `csi-e655ba61`: read `SP_HS_COEF_SRC`; model -
+- `csi-7693574e`: read `LOOPBACK_EN`, `CFG_LSE`, `LOOPBACK_CORE_EN`; model -
+- `csi-069ae63a`: read `CENTER_WEIGHT`; model -
+- `csi-54d5ae7b`: read -; model -
+- `csi-f295c3be`: read `SKIP_MODE`, `SKIP_ODD`; model `SKIP_MODE`, `SKIP_ODD_MODE`
+- `csi-fd219300`: read `NUM_SUB_TABLES`; model -
+- `csi-f64664dd`: read `STATUS_REG_PULSE_VPAC_OUT_0_0`, `EOI_REG`, `INTR_VECTOR_REG_LEVEL`, `PULSE_VPAC_OUT`, `INTR_VECTOR_REG`; model `EOI_VECTOR`
+- `csi-3a834429`: read `0x03802800`; model -
+- `csi-b67d2500`: read `STATUS_REG_LEVEL_VPAC_OUT`, `STATUS_CLR_REG_LEVEL_VPAC_OUT`; model `STATUS_CLR_REG_LEVEL_VPAC_OUT`
+- `csi-88e601a4`: read `0x45860040`, `0x45860840`, `0x45861080`, `0x45861440`, `0x458C1C00`, `LDC0`; model `SL2`, `VISS0`, `LDC0`, `VPAC1`
+- `csi-3df860b2`: read `0x455EC000`, `0x455F1000`; model `VPAC1`
+- `csi-311db23c`: read `0x0F420800`; model -
+- `csi-4a132a4a`: read `0x0F408688`, `0x0F408680`, `0x0F408668`, `0x1001`, `0x0F408000`, `DMPAC0`; model `COUNT_PRELOAD`, `PROD_EN`, `PA_ENABLE`, `PA_BUF_CNTL`, `PA_PSCOUNT`
+- `csi-156c1d27`: read `0x0F408680`, `0x40000001`, `0x0F408688`; model `PROD_DEC`, `COUNT_DEC`
+- `csi-f8a85e3d`: read -; model `PIPE_EN`
+- `csi-29fb44bb`: read `0x0F40A658`; model `DBG_HALT`, `DBG_HALT_USER`, `DBG_EXE_STAT`
+- `csi-b770bcae`: read `0x0F40A658`; model `DBG_SINGLE_STEP_EN`, `DBG_HALT_STEP`, `DBG_RESTART`
+- `csi-6d16cbbb`: read `0x0F408134`, `PIPELINE_CONTROL`, `HWA1_PROD0_COUNT`; model `PIPE_EN`, `COUNT_POSTLOAD`, `PIPE_DONE`
+- `csi-d1272499`: read `0x0F408104`; model -
+- `csi-35b4a3a9`: read `0x1001`, `0x0F408058`, `0x01000001`, `HWA0_SCHEDULER_CONTROL`, `HWA0_HOP`, `HWA0_WDTIMER`, `PIPELINE_CONTROL_0`, `DOF_EN_CFG`; model `HWA0`, `WDTIMER_ERR_0`
+- `csi-9e29512e`: read `HWA1_BW_LIMITER`; model `BW_LIMITER_EN`, `BW_CYCLE_COUNT`
+- `csi-d2cdec72`: read `0x0F4089AC`, `0x0F4089A8`, `0x1001`, `0x0F40812C`, `0x0F408130`, `0x202000`, `0x0F408104`, `0x202004`; model `HWA12`, `CONS0`, `EHWA_PROD`, `SET_PEND`
+- `csi-fc84fb33`: read `0x04480F04`, `0x00000000`, `0x04480F0C`, `0x80000000`, `0x04480020`, `0x00000229`, `DPHY_TX0`; model `DPHY_TX`, `PLL_CTRL`, `PLL_PD`, `PLL_PSO`, `PSO_CMN`, `RST_CTRL`, `LANE_RSTB_CMN`, `CMN0_CMN_DIG_TBIT2`
+- `csi-f766c682`: read `STATUS_IDLE_MODE`, `SL2`; model `DBG_0`, `DBG_4`, `PSA_SIGNATURE`
+- `csi-18704762`: read `PSA_EN`, `SRC1_CFG1`; model `PSA_SIGNATURE_0`, `DBG_0`
+- `csi-774b7ee9`: read `0x45860040`, `0x45860840`, `0x458C1C00`, `0x458C1C60`, `LDC0`, `SL2`; model `SL2`, `VPAC1`, `VISS0`, `LDC0`
+- `csi-bb8e3a6e`: read `0x0F660100`, `CHRT_CTL`; model -
+- `csi-038596e1`: read `0x0F600040`, `0x0F6A0000`, `0x0F680000`; model `DMPAC0_DRU_0`, `PRI_MASK0`, `CHATOMIC_DEBUG`, `ATOMIC_SUBMIT_CURR_TR`
+- `csi-f48bd9bc`: read `0x80000`, `0x0F641F00`, `0x0F642000`, `DMPAC0`, `CHAN_TYPE_OWNER`; model `DMPAC0_DRU_0`, `DRU0`
+- `csi-c3689ba2`: read `0x049001FC`, `0x04481F00`, `DSS_DSI1`, `ID_REG`, `DPHY_TX1`, `MOD_VER`, `AM69`; model `DSS_DSI1`, `DPHY_TX1`
+- `csi-f6db9199`: read `0x0380411C`, `0x03A04080`, `0x0380451C`, `ENABLE_REG_LEVEL_VPAC_OUT_0_7`, `VPAC0`, `UTC0`, `ERR_EVT_SET0`, `STATUS_REG_LEVEL_VPAC_OUT_0_7`; model `UTC0_ERR`, `UTC1_ERR`, `ERROR_EVENT`, `ERR_EVT_SET0`
+- `csi-dd29fe6d`: read `0x03A040C0`, `VPAC0`, `UTC0`, `LOCAL_EVT_SET0`; model `LOCAL_EVT_SET0`
+- `csi-626f2da7`: read `0x0F408054`, `0x00400B9C`, `0x00400120`, `0x10000000`, `0x00400128`, `0x00400BA0`, `HWA0_HOP`, `MDCTL103`; model `DMPAC0_HTS_0`, `LPSC_DMPAC`, `PSC0`, `PD_DMPAC`, `LPSC_SDE`, `LPSC_DMPAC_P`
+- `csi-ad89f962`: read `0x0F401100`, `ENABLE_REG_LEVEL_DMPAC_OUT_0_0`; model `DMPAC0`, `PSC0`, `DMPAC0_DRU_0`, `DMPAC0_INTD_0`, `DMPAC0_CTSET_0`
+- `csi-2ddb1248`: read `0x04480154`, `0x04800024`, `0x04480F08`, `CLK0`, `GLOBAL_PD_SEL`, `GLOBAL_PD`; model `CLK0_TX_DIG_TBIT14`, `DL0`, `O_CMN_READY`
+- `csi-c0790807`: read `0x04480F04`, `CMN0_CMN_DIG_TBIT2`, `SSM_WAIT_BGCAL_EN`; model -
+- `csi-77f96cb8`: read `0x04480F04`, `0x01000102`; model `DPHY_REF_CLK`
+- `csi-cbcfabd3`: read `0x0448004C`, `0x200400`, `0x04480050`, `0x04480F04`; model `CMN0_CMN_DIG_TBIT14`, `IP_DIV_TM`, `OP_DIV_TM`, `PLL_CTRL`, `CMN0_CMN_DIG_TBIT13`, `FB_DIV_LOW_TM`, `FB_DIV_HIGH_TM`
+- `csi-a3a1e6db`: read `0x04480020`, `0x04480F04`, `0x04480F10`, `0x04480F08`; model `CMN0_CMN_DIG_TBIT2`, `O_CMN_SSM_EN`, `RST_CTRL`, `LANE_RSTB_CMN`, `PSO_CMN`, `PSM_FREQ`, `PCS_TX_DIG_TBIT1`, `SSM_WAIT_BGCAL_EN`
+- `csi-2dd7f89c`: read `0x04480F08`, `0x80000006`, `0x04480020`, `PLL_CTRL`, `TX_MODE_EN`; model `O_CMN_READY`, `CMN0_CMN_DIG_TBIT2`, `O_CMN_TX_MODE_EN`, `O_SUPPLY_CORE_PG`, `O_SUPPLY_IO_PG`
+- `csi-86725c38`: read `0x04480F04`; model `DPHY_PLL_LOCK_NS`
+- `csi-1c93788e`: read -; model `DPHY_REF_CLK`, `HFOSC0`
+- `csi-b0894d4d`: read `0x04800024`, `0x0480002C`, `0x04480F04`, `PLL_PD`; model `MCTL_MAIN_STS`, `PLL_LCK`, `MCTL_LANE_STS`, `DPHY_PLL_LOCK`, `DPHY_TX0`, `PLL_CTRL`, `PLL_LOCK`, `MCTL_DPHY_CFG0`
+- `csi-343af0d6`: read `0x04800024`, `0x0480002C`, `0x0480000C`, `CLK_LANE_EN`; model `CLKLANE_READY`, `PLL_LCK`, `MCTL_DPHY_CFG0`, `DPHY_C_RSTB`, `MCTL_MAIN_EN`, `CLK_LANE_EN`, `DPHY_D_RSTB`, `DATA_LANE_START`
+- `csi-67fae0f8`: read `0x04800088`, `0x04800084`, `0x00010500`, `0x04800090`, `0x04800080`, `0x00000002`, `0x00010601`, `0x048000A8`; model `DIRECT_CMD_MAIN_SETTINGS`, `CMD_NAT`, `DIRECT_CMD_SEND`, `MCTL_MAIN_STS`, `DAT1_READY`, `DIRECT_CMD_STS`, `CMD_TRANSMISSION`, `WRITE_COMPLETED`
+- `csi-1cbfd366`: read `0x04800130`, `0x04800170`; model `MCTL_MAIN_STS_CTL`
+- `csi-93a217a2`: read `0x04800088`, `0x04800158`, `0x04800178`; model `DIRECT_CMD_STS_CLR`, `DIRECT_CMD_STS`, `CMD_TRANSMISSION`
+- `csi-8f2ca8a3`: read `0x3103`, `0x3008`, `OV5640`; model `OV5640`, `SYSTEM_CTRL0`, `CHIP_ID`
+- `csi-6b60bbf7`: read `VPAC0`; model `CONFIGURE_ISC_IDS`
+- `csi-6dfc4b78`: read `0x35E00010`, `0x2000`, `0x35E00018`, `RING_SIZE`; model `ENTRY_CNT`, `RING_SIZE`
+- `csi-0e6094a8`: read `0x35D00200`, `0x1000`; model `CSI_RX_IF`, `RCHANRT_PEER`
+- `csi-f3e95024`: read `0x35D00220`, `0x1000`, `0x35D00000`, `0x35E01018`, `0x2000`, `RCHANRT_CTL`; model `EN = 0`, `RX_TEARDOWN = 1`
+- `csi-6fc40819`: read `0x35C00200`, `0x1000`, `CSI_TX_IF`; model `CSI_TX_IF`, `TCHANRT_PEER`, `PEER8`
+- `csi-8fd96652`: read `0x04508100`, `0x04508500`, `0x04508014`, `0x04508700`, `CSI_RX_IF0`, `VP0_ERROVERFLOW`; model `CSI_RX_IF`, `INTD_CFG_INTR_VECTOR_REG`
+- `csi-d892b5e2`: read `0x04504040`, `0x1F01F`, `0x04504048`, `0x00333307`, `CSI_RX_IF0`; model `CSI2RX`, `DPHY_LANE_CONTROL`, `DPHY_STATUS`, `DPHY_RX`
+- `csi-59e1c8b7`: read `0x0452404C`, `0x04524050`, `OV5640`, `CSI_RX_IF2`, `DPHY_ERR_STATUS_IRQ`, `GICD_ISPENDR`, `CSI_ERR_IRQ`; model `DPHY_ERR_STATUS_IRQ`, `DPHY_ERR_IRQ_MASK_CFG`, `ERROR_IRQS_MASK_CFG`, `CSI_RX_IF`, `ERROR_IRQS`
+- `csi-a0f163f4`: read `0x04508100`, `0x04508500`, `0x01800214`, `0x04508700`, `CSI_RX_IF0`, `GICD_ISPENDR5`, `CSI_IRQ`, `CSI_LEVEL`; model `CSI_RX_IF`, `SPI_IN`, `MONITOR_IRQS`
+- `csi-ef5f4ae1`: read `0x0452411C`, `0x1000000`, `0x800000`, `0x04524110`, `0x8200`, `0x04524018`, `OV5640`, `CSI_RX_IF2`; model `CSI2RX`, `CSI_RX_MAIN_CLK`
+- `csi-2519ccd2`: read `0x04524008`, `0x04524040`, `0x04524020`, `OV5640`, `CSI_RX_IF2`, `STATIC_CFG`, `LANE_NB`, `INFO_IRQS`; model `STATIC_CFG`, `LANE_NB`, `DPHY_LANE_CONTROL`
+- `csi-3bf09a9f`: read `0x04524108`, `0x000100AA`, `0x04524114`, `OV5640`, `YUV422`, `CSI_RX_IF2`, `STREAM0_DATA_CFG`, `DT0`; model -
+- `csi-6e44fbcb`: read `0x04524108`, `OV5640`, `CSI_RX_IF2`, `STREAM0_DATA_CFG`, `DT0`, `RAW8`; model `ENABLE_DT0`, `ENABLE_DT1`
+- `csi-cb2e407c`: read `0x04524120`, `0x000F0001`, `0x04524124`, `0x00010001`, `OV5640`, `CSI_RX_IF2`, `CSI_RX_IF`, `STREAM0_FCC_CFG`; model `FCC_CFG`
+- `csi-23bde76f`: read `0x04504018`, `STREAM1`, `MONITOR_CTRL`, `TIMER_EN`, `STREAM1_TIMER`, `LB_EN`, `FCC_CFG`, `MONITOR_IRQS`; model `CSI_RX_IF`, `FCC_START`, `FCC_STOP`, `FRAME_CNT_ERROR`, `FRAME_MISMATCH`, `LINE_CNT_ERROR`, `MONITOR_IRQS`
+- `csi-9020b85d`: read `0x04524010`, `0x04524028`, `0x04524104`, `OV5640`, `CSI_RX_IF2`, `ERROR_BYPASS_CFG`, `HEADER_ECC_IRQ`, `STREAM0_STATUS`; model `ERROR_BYPASS_CFG`
+- `csi-9b3a93b7`: read `0x04524008`, `0x0452404C`, `OV5640`, `DL0_MAP`, `DL1_MAP`, `CSI_RX_IF2`, `STATIC_CFG`; model `DPHY_ERR_STATUS_IRQ`, `DL0`, `DPHY_RX`, `STATIC_CFG`, `DL0_MAP`
+- `csi-f94f3c22`: read `0x04528100`, `0x04528500`, `OV5640`, `CSI_RX_IF2`; model `RX_STARVATION`, `STATUS_LEVEL`
+- `csi-4fcca5c9`: read `0x04524100`, `0x04524104`, `OV5640`, `CSI_RX_IF2`, `STREAM0_CTRL`, `STREAM0_STATUS`; model `SOFT_RST`
+- `csi-a9fd2174`: read `0x04580020`, `0x04581000`, `0x04580C10`, `DPHY_RX0`; model `DPHY_RX`, `CMN0_CMN_DIG_TBIT2`, `O_CMN_SSM_EN`, `O_CMN_RX_MODE_EN`, `LANE_RSTB_CMN`, `PSO_CMN`, `CMN_READY`
+- `csi-f74e9950`: read `0x0458021C`, `DPHY_RX0`, `DL0_RX_DIG_TBIT0`; model `DPHY_RX`, `DPHY_TX`, `CLK0_RX_DIG_TBIT`, `DPHY_RX0`
+- `csi-ccf21051`: read `0x00D00000`, `0x00A00000`, `0x04580088`, `0x0458012C`, `0x00001100`, `0x00002200`, `0x04580124`, `DPHY_RX0`; model `CMN0_CMN_DIG_TBIT21`, `CMN0_CMN_DIG_TBIT28`, `CLK0`, `DL0`, `RX_DIG_TBIT2`, `TBIT28`, `CLK0_RX_DIG_TBIT4`
+- `csi-6c0fee63`: read `0x04580070`, `0x045800E0`, `0x045802D8`, `0x045802DC`, `0x0000000F`, `DPHY_RX0`, `TBIT22`, `TBIT50`; model `CMN0_CMN_DIG_TBIT22`, `CMN0_CMN_DIG_TBIT21`, `CMN0_CMN_DIG_TBIT50`, `BIST_COMPLETE`, `BIST_INF_MODE`, `TBIT24`
+- `csi-061e3c71`: read `0x045800F8`, `DPHY_RX0`; model `CMN0_CMN_DIG_TBIT56`, `I_CMN_RX_SSM_STATE`, `CMN_READY`
+- `csi-4a3b7601`: read `0x04580C00`, `0x04580020`, `0x04581000`, `0x04580C04`, `0x04580C0C`, `DPHY_RX0`; model `ISO_PHY_ISO_CMN_CTRL`, `O_CMN_READY`, `LANE_READY_CMN`, `CMN_READY`
+- `csi-bc11614d`: read `0x04404038`, `0x04404028`, `0x1F1F`, `CSI_TX_IF0`, `DPHY_CFG`; model `DPHY_RESET_N = 0`
+- `csi-44e6dda3`: read `0x04408100`, `0x04408500`, `0x04408014`, `0x04408700`, `CSI_TX_IF0`; model `CSI_TX_IF`, `INTD_CFG_INTR_VECTOR_REG`, `CSI_RX_IF`
+- `csi-2082f6ca`: read `0x04408100`, `0x04408500`, `0x01800214`, `0x04408700`, `CSI_TX_IF0`, `GICD_ISPENDR5`, `CSI_LEVEL`, `CSI_INTERRUPT`; model `CSI_INTERRUPT`, `IRQ_MASK`, `DPHY_IRQ`, `DPHY_IRQ_MASK`, `TX_CONF`, `IRQ_ENABLE`, `CSI_LEVEL`
+- `csi-406d9685`: read `0x04404D00`, `0x0440402C`, `0xFFFF`, `0x04404030`, `0x04404028`, `0x141F`, `0x161F`, `0x04404038`; model `DPHY_STATUS`, `ULPS_ACTIVE_N_CLK`, `STOPSTATE_CLK`, `DPHY_CLK_WAKEUP`, `DPHY_ULPS_WAKEUP`, `ULP_MODE_ACTIVE`, `DEBUG_DATA_LN_FSM`, `ULPS_WAKEUP_COUNT_DONE_DL`
+- `csi-bae58f49`: read `0x00010003`, `0x00080002`, `0x04404008`, `0x00640001`, `COLOR_PARAM`, `DT0_FORMAT`, `DT0_CFG`, `LINE_COUNT_EN`; model `CSI2TX`, `LINE_NUMBER_ERROR`, `LINE_COUNT_EN`, `MAX_LINE_NUMBER`, `BYTE_COUNT_MISMATCH`, `BYTES_LINE_NUMBER`
+- `csi-483467a5`: read `0x04404020`, `0x04404004`, `0x04404084`, `TX_CONF`, `DT0_FORMAT`; model `TX_CONF`, `SOFT_RESET_REQUEST`, `SOFT_RESET_ACTIVE`
+- `csi-83def08f`: read `0x02A38000`, `0x04404E04`, `0x04404E20`, `0x01000005`, `CSI_TX_IF0`, `ECC_ERR_CTRL1`, `ECC_CTRL`; model `CSI_TX_IF`, `ASF_INT_RAW_STATUS`, `ASF_SRAM_CORR_ERR`, `ASF_SRAM_CORR_FAULT_STATUS`, `ASF_SRAM_FAULT_STATS`, `ASF_SRAM_UNCORR_ERR`, `ASF_SRAM_UNCORR_FAULT_STATUS`, `FAULT_INST`
+- `csi-2e424a7e`: read `0x04404D00`, `0x04404028`, `0x141F`, `0x04404D0C`, `0x1B012`, `DEBUG_CFG`, `DPHY_CFG`; model `DEBUG_DATA_LN_FSM`, `ULPS_DATA_LANE_FSM`, `ULPS_REQ`, `ULPS_ACTIVE`, `ULPS_EXIT`, `TX_REQUEST_ESC`, `TX_ULPS_ESC`, `TX_ULPS_EXIT_ESC`
+- `csi-b6219973`: read `SL2`; model `SHIFT_EN`, `SHIFT_M1`
+- `csi-abb22e2a`: read -; model `SRC_BUF_BA`, `DST_BUF`, `CBUF_SIZE`
+- `csi-d1705d42`: read `0x0F424204`, `SRC_BUF_BA_0`, `STATUS_ERROR`; model `SL2`, `STATUS_ERROR`, `VM_RD_ERR`, `VM_WR_ERR`, `SL2_RD_ERR`, `SL2_WR_ERR`
+- `csi-6c36e08b`: read -; model `FR_DONE_EVT`
+- `csi-c04424a5`: read `0x0F408688`, `0x0F408680`, `0x0F408668`, `0x1001`, `0x0F408000`, `DMPAC0`, `HWA12_PROD0_COUNT`, `HWA12_PROD0_CONTROL`; model `COUNT_PRELOAD`, `PROD_EN`, `PA_ENABLE`, `PA_BUF_CNTL`, `PA_PSCOUNT`
+- `csi-c45d0965`: read `0x0F408680`, `0x40000001`, `0x0F408688`, `SCH_EN`; model `PROD_DEC`, `COUNT_DEC`
+- `csi-52e0251b`: read -; model `PIPE_EN`
+- `csi-8974c812`: read `0x0F40A658`; model `DBG_SINGLE_STEP_EN`, `DBG_HALT`, `DBG_HALT_STEP`, `DBG_EXE_STAT`, `DBG_RESTART`
+- `csi-a05469e4`: read `0x0F40A658`; model `DBG_HALT`, `DBG_HALT_USER`, `DBG_EXE_STAT`
+- `csi-e6323855`: read `0x0F4089AC`, `0x0F4089A8`, `0x1001`, `0x0F40812C`, `0x0F408130`, `0x202000`, `0x0F408104`, `0x202004`; model `BUF_CONTROL`, `HWA12`, `HWA13`, `CONS0`, `EHWA_PROD`, `SET_PEND`, `PIPE_DONE`
+- `csi-6351935b`: read `PIPE_DONE`, `HWA1_BW_LIMITER`; model `BW_LIMITER_EN`, `BW_CYCLE_COUNT`, `HOP_THREAD_COUNT`
+- `csi-19f2e3aa`: read `0x0F408050`, `0x1001`, `0x0F408054`, `0x0F408058`, `0x01000001`, `0x0F401508`, `HWA0_SCHEDULER_CONTROL`, `HWA0_HOP`; model `WDTIMER_EN`, `WDTIMER_STATUS`, `HWA0`, `WDTIMER_COUNT`, `WDTIMER_MODE`, `WDTIMER_ERR_0`, `DMPAC0_INTD_0`
+- `csi-2329194e`: read `0x0F408134`, `PIPELINE_CONTROL`, `HWA1_PROD0_COUNT`; model `PROD_EN`, `COUNT_POSTLOAD`, `PIPE_EN`, `PIPE_DONE`
+- `csi-8c34e239`: read `0x0F408104`, `HWA1_SCHEDULER_CONTROL`; model `SCHEDULER_CONTROL`
+- `csi-ba4f7d64`: read `DMPAC0`; model `PIPE_EN`
+- `csi-d9112c81`: read `0x10000000`, `0x03820450`, `0x03820460`, `DST_BUF_CFG_0`, `DST_BUF_CFG_1`; model `YUV422`, `CH_DISABLED`
+- `csi-ae7d8d83`: read `0x03820408`, `0x3002`; model `STATUS_IDLE_MODE`, `DST_BUF_BA`, `PIPE_EN`, `LDC_EN`, `LDC0`
+- `csi-b7a6033e`: read `0x0382045C`, `0x03820404`, `0x03804504`, `DST_BUF_BA_0`, `SL2`, `STATUS_REG_LEVEL_VPAC_OUT_0_1`; model `SL2`
+- `csi-a261fd63`: read `0x03820208`; model `DEBUG_STATUS`, `PROC_STATUS`, `CTRL_STATE`, `STATE_WAIT_PROCESS_DONE`
+- `csi-d591836c`: read `0x03820048`, `0x00001000`, `0x03820200`, `RD_BASE_L`, `ERR_STATUS`; model `ERR_STATUS`, `VBUSMR_ERR`, `VBUSM_RD_ERR`
+- `csi-82ef5a8e`: read `PWARP_GH`, `ERR_STATUS`; model `INT_SZOVF`
+- `csi-87fb1a6b`: read `0x7FFF`, `0x1FFF`, `AFF_CD`, `AFF_AB`, `ERR_STATUS`; model `INT_SZOVF`
+- `csi-209e1a06`: read `0x0200`, `ERR_STATUS`, `IFRAME_OUTB`; model -
+- `csi-a6fa22a6`: read `0x03820210`, `MESHTABLE_CFG`, `ERR_STATUS`, `FR_MDFTCH`; model `PRIVATE_MEMSIZE`, `M_IBLK_MEMOVF`, `FR_MDFTCH`
+- `csi-46847803`: read `MESH_FRSZ`, `ERR_STATUS`; model `MESH_FRSZ`, `IFR_OUTOFBOUND`
+- `csi-1edd779b`: read `0x0382020C`, `YUV420`, `FR_PDFTCH`; model `INPUT_FRSZ`, `IBUF_PIX_START`, `RD_BASE`, `YUV422`, `YUV420`, `Y1_Y2`, `Y1_Y2Y3`, `RD_420C_BASE`
+- `csi-6644b6d4`: read `AFF_CD`, `ERR_STATUS`; model `INPUT_FRSZ`, `IFR_OUTOFBOUND`
+- `csi-92254222`: read `0xF000`, `AFF_AB`, `ERR_STATUS`; model -
+- `csi-c4c5728f`: read `ERR_STATUS`; model `PRIVATE_MEMSIZE`
+- `csi-295c90b4`: read `0x0382021C`, `ERR_STATUS`, `OUTOFBOUND_BLK`; model `P_IBLK_OUTB`, `OUTOFBOUND_BLK`, `M_IBLK_OUTB`
+- `csi-04ef06d9`: read `PIXMEMOVF_BLK`; model -
+- `csi-675599ad`: read `ERR_STATUS`, `YINT_TYP`; model `YINT_TYP`
+- `csi-f5462d3b`: read `REGION_OUT_BLKSZ_1`, `PIXMEMOVF_BLK`; model -
+- `csi-2defccc0`: read `0x038C0940`, `0x038C080C`, `CFG_LSE`, `PSA_EN`; model `PSA_SIGNATURE_0`, `DBG_0`, `DBG_4`
+- `csi-1d162425`: read `0x10000000`, `0x038C0850`, `0x038C0860`; model `DST_BUF_CFG`, `CH_DISABLED`, `YUV422_OUT_EN`, `YUV422`
+- `csi-8fdf3a01`: read `0x038C085C`, `0x03810000`, `MSC0`, `DST_BUF_BA`, `HWA4`, `PIPELINE_CONTROL`, `PIPE_EN`; model `SRC_BUF_BA`, `DST_BUF_BA`, `DST_BUF_CFG`, `THREAD_MAP`, `FR_DONE_EVT`
+- `csi-359eb12b`: read `0x038C0808`, `0x1013`, `MSC0`; model `STATUS_IDLE_MODE`, `LSE_IN_CHAN`, `LSE_OUT_CHAN`, `VM_RD_PORT`, `VM_WR_PORT`
+- `csi-780448d9`: read `0x038C085C`, `0x038C0804`, `0x03804508`, `DST_BUF_BA_0`, `SL2`, `STATUS_REG_LEVEL_VPAC_OUT_0_2`, `PIPELINE_CONTROL`; model `SL2`
+- `csi-c431e500`: read `0x038C31E0`, `0x038C31F0`, `0x038C3230`, `0x038C3240`; model `DBG_0`, `DBG_4`, `VPAC1`, `PSA_SIGNATURE`
+- `csi-af63f4a9`: read `0x038C3008`, `0x1013`; model `STATUS_IDLE_MODE`, `SRC_BUF_BA`, `DST_BUF_BA`, `PIPE_EN`
+- `csi-544fee27`: read `0x038C3020`, `0x038C3004`, `0x03804548`, `SRC_BUF_BA`, `SL2`, `STATUS_REG_LEVEL_VPAC_OUT_2_2`, `PIPELINE_CONTROL`; model `SL2`
+- `csi-97c9be74`: read `0x038041DC`, `0x03802C0C`, `0x03802C04`, `0x038045DC`, `0x038047DC`, `CTIRQENABLE_SET`, `CTIRQSTAT_RAW`, `STATUS_REG_PULSE_VPAC_OUT_0_7`; model `CTM_PULSE_INTR`
+- `csi-16308010`: read `0x0380410C`, `0x03804104`, `0x0380450C`, `0x03804504`, `0x03804A80`; model `INTR_VECTOR_REG_LEVEL`, `PULSE_VPAC_OUT`
+- `csi-b25d1fe4`: read `0x03810054`, `0x03810004`, `HTS_EVENT_GEN0`, `PIPELINE_CONTROL_1`, `PIPE_DONE_1`; model `HW_EN`, `HW_EN_EVTSELECT`, `HTS_EVENT_GEN`, `PIPE_EN`
+- `csi-58891965`: read `0x03810054`, `HTS_EVENT_GEN0`, `PIPELINE_CONTROL_1`; model -
+- `csi-7475a5d4`: read `0x03810050`, `PIPELINE_CONTROL_0`; model `DBG_HALT`, `PIPE_DBG_DIS`, `DBG_HALT_USER`, `DBG_EXE_STAT`
+- `csi-c2705e52`: read `0x03810050`, `VPAC0`, `DBG_EMU0_CNTL`, `DBG_HALT`, `EMU0`; model `DBG_HALT`, `DBG_EXE_STAT`, `DBG_HALT_USER`, `DBG_HALT_EMU0`, `EMU0`, `DBG_HALT_STEP`, `DBG_EMU0_CNTL`
+- `csi-8362999f`: read `0x03810050`; model `DBG_HALT`, `DBG_EXE_STAT`, `DBG_RESTART`, `DBG_SINGLE_STEP_EN`, `DBG_HALT_STEP`
+- `csi-2724e296`: read `0x03810050`, `0x10A1`, `DBG_EMU0_EN`, `VPAC0`, `EMU0`; model `EMU0`, `DBG_EMU0_EN`
+- `csi-64ca73a8`: read `0x03921800`, `0x03920198`, `LUT1`, `RAWFE_INT_STAT`; model `HWA0`, `PIPE_EN`
+- `csi-93cd827b`: read `0x039038C0`, `0x0390382C`, `0x03900108`, `GLBCE_STRENGTH_IR`, `GLBCE_LUT_FI_00`, `GLBCE_INT_STAT`; model `LUT_FI`, `REV_PERCEPT`, `FWD_PERCEPT`, `WDR_GAMMA`
+- `csi-aba1cb64`: read `0x03968000`, `0x03804500`, `FCP2_CNTL`, `PIXCLK_EN`, `FCP2`, `STATUS_REG_LEVEL_VPAC_OUT_0_0`; model `FCP2`, `FCFA_CFG_ERR`, `FCC_CFG_ERR`, `EE_CFG_ERR`, `NSF4V`, `VISS0_CR_CFG_ERR`
+- `csi-d8d11625`: read `0x03912800`, `0x03910068`, `FLEXCC_C8G8`, `FLEXCC_INT_STATUS`; model `LUT_12TO80`, `FLEXCC_CFG_2`, `RGB8LUTEN`, `CONTRAST0`
+- `csi-edebf98a`: read `0x0390010C`, `0x03900110`, `GLBCE_DBG_CTL`, `GLBCE_EN`, `GLBCE_DBG_STAT`; model `PIPE_ADV`, `DBG_EN`, `GLBCE_EN`, `NSF4V_EN`, `CAC_EN`, `FCP2`, `PIXCLK_EN`, `X_Y`
+- `csi-418aa251`: read `0x03900010`, `0x03903800`, `0x03900108`, `0x03804500`, `VISS_CNTL`, `GLBCE_CFG`, `GLBCE_INT_STAT`, `STATUS_REG_LEVEL_VPAC_OUT_0_0`; model `GLBCE_EN`, `VISS0_GLBCE_CFG_ERR`, `GLBCE_INT_STAT`
+- `csi-eb83b8ed`: read `0x10000000`, `0x03900450`, `0x03900460`, `DST_BUF_CFG_0`, `DST_BUF_CFG_1`; model `YUV422`, `UV12`, `UV8`, `CH_DISABLED`
+- `csi-2f6e62d7`: read `0x00000011`, `0x0392047C`, `0xCA000000`, `0xDC000011`; model `H3A_ADVANCED`, `AF_MODE`, `AEW_MODE`
+- `csi-2a0f9ad8`: read `0x03900080`, `0x03900040`, `0x03900084`, `VISS_DBG_CTL`, `FCP2_CNTL`, `VISS_DBG_STAT`; model `PRTL_WR`
+- `csi-1befbe78`: read `0x03900408`; model `STATUS_IDLE_MODE`, `SRC_BUF_BA`, `SRC_VPIN_CFG`, `VPORT_EN`, `DST_BUF_BA`, `H3A_BUF_BA`
+- `csi-d3ae87cc`: read `0x03804500`, `AEW_EN`, `STATUS_REG_LEVEL_VPAC_OUT_0_0`; model `RAWFE_H3A_AEW`, `AEW_EN`, `AF_EN`, `RAWFE_H3A`
+- `csi-40776dbe`: read `0x03900108`, `GLBCE_EN`, `GLBCE_INT_STAT`; model `GLBCE_INT_STAT`, `FILT_START`, `FILT_DONE`
+- `csi-cca3170a`: read `0x03900010`, `0x039405F0`, `0x2101`, `0x03941000`, `0x03900180`, `VISS_CNTL`, `HIST_CTRL`, `NSF4V_INT_STAT`; model `NSF4VCORE_HIST_CTRL`, `HIST_EN`, `LUT_EN`, `VISS_CNTL`, `NSF4V_EN`
+- `csi-ee3f68b5`: read `0x03940800`, `0x03900180`, `HIST_0`, `NSF4V_EN`, `NSF4V_INT_STAT`; model `HIST_0`, `HIST_127`
+- `csi-999f7fcb`: read `0x03804500`, `0x038045CC`, `0x0380470C`, `STATUS_REG_LEVEL_VPAC_OUT`, `STATUS_REG_PULSE_VPAC_OUT`, `PIPE_DONE`; model `STATUS_CLR`
+- `csi-24138405`: read `0x03800004`, `0x03810000`, `LDC0_ENABLE`, `PIPELINE_CONTROL`, `PIPE_EN`; model `HWA0`, `VPAC_REGS`, `VISS0`, `LDC0`, `LDC_EN`, `MSC_ENABLE`, `PIPE_EN`
+- `csi-8ba7b80c`: read `0x03810F40`, `HWA6`, `SCHEDULER_CONTROL`; model `SCHEDULER_CONTROL`
+- `csi-6475c8e4`: read `0x03810A84`, `HWA4_HOP`, `TDONE_COUNT`; model `TDONE_COUNT`, `HOP_THREAD_COUNT`
+- `csi-49e550ed`: read `0x038105C8`, `HWA2_WDTIMER`, `LDC0_ENABLE`, `STATUS_REG_LEVEL_VPAC_OUT`; model `WDTIMER_MODE`, `MAIN_CLK`, `WDTIMER_STATUS`, `WATCHDOGTIMER_ERR`
+- `csi-6883671d`: read `0x03800400`, `0x00b00050`, `0x03800100`, `VPAC0`, `MAIN_CBASS0_ERR`, `ERR_INTR_RAW_STAT`; model `VPAC0`, `VPAC_REGS`
+- `csi-f27e9976`: read `0x03900014`, `0x00100001`; model `FREEPCLK_CFG`, `PCLKFREE_STATE`, `PCLKFREE_EN`
+- `csi-0e3e3f78`: read `0x03900100`, `0x03900108`, `GLBCE_EN`; model `GLBCE_PCLKFREE`, `VISS_CNTL`, `GLBCE_EN`, `GLBCE_INT_STAT`, `FILT_START`, `FILT_DONE`
+- `csi-9f03e483`: read `0x0F420800`, `DMPAC0`; model `CTCR0`, `CTCNTR0`, `CTINTVLR0`
+- `csi-0c688b21`: read `0x40000000`, `0x80000000`, `0x0F420A80`, `0xA0000000`, `0x0F420A84`, `0x20000000`; model -
+- `csi-8cf03ee7`: read `0x40000000`, `0x0F420A80`, `0x70000000`, `0x60000000`, `DBG_OVERIDE`; model `CURRENT_OWNER`, `DBG_OVERIDE`
+- `csi-90ccefae`: read `0xC001`, `0x0F420A00`; model -
+- `csi-d9f0d8bb`: read `0x0F420B80`, `CTCR0`; model `DMPAC0`
+- `csi-e7439391`: read `CTCR0`, `CTGNBL0`; model `CTGNBL0`, `CTGRST0`, `CTGNBL1`, `CTGRST1`
+- `csi-633648b9`: read -; model -
+- `csi-0a98b88b`: read `CTCR0`, `CTCNTR0`; model -
+- `csi-07a157b5`: read `0x0F420C04`, `0x0F420B80`, `CTINTVLR0`; model `CTIRQSTAT_RAW`
+- `csi-5d895556`: read -; model -
+- `csi-d1012a3a`: read `0x0F420B80`, `0x0F420B84`; model -
+- `csi-3192755a`: read -; model -
+- `csi-5df7486e`: read `0x0F420C04`, `0x0F420C08`, `0x0F420C0C`, `0x0F420C10`; model `CTIRQSTAT_RAW`, `CTIRQENABLE_SET`, `IRQSTATUS_RAW`, `IRQENABLE_SET`
+- `csi-37bbb8f5`: read `0x20000090`, `0x0F420024`; model -
+- `csi-f4330163`: read `0x0F480008`, `0x0F480004`; model `DOF_EN_CFG = 0`
+- `csi-1b4cc260`: read `0x0F480008`, `0x0009FECE`, `DOF_ROW_DONE`, `DMPAC0_INTD_0`, `STATUS_REG_LEVEL_DMPAC_OUT_0_0`; model `DOF_ROW_DONE`, `HEIGHT_CFG`, `WIDTH_CFG`, `DOF_FRAME_DONE`, `DOFACT_STS`
+- `csi-a28bf6da`: read `0x0F480300`, `0x0F48033C`, `0x0F480380`; model `DOFCSHIST_0`
+- `csi-5a881f08`: read `0x0F401504`, `0x0F40153C`, `0x0F401704`, `STATUS_REG_LEVEL_DMPAC_OUT_0_1`, `STATUS_REG_PULSE_DMPAC_OUT_0_1`, `PIPE_DONE`; model `STATUS_CLR`
+- `csi-00a882cf`: read `0x0F401104`, `0x0F401504`, `0x0F401A80`, `0x0F401014`; model `INTR_VECTOR_REG`
+- `csi-1aa6261d`: read `0x0F401010`, `EOI_VECTOR`; model `EOI_REG`, `EOI_VECTOR`
+- `csi-d2ddbc3b`: read `SDE_BLK_DONE`, `DMPAC0_INTD_0`, `STATUS_REG_LEVEL_DMPAC_OUT_0_0`; model `SDE_BLK_DONE`, `SDE_FRAME_DONE`
+- `csi-f7d2f3cd`: read `0x0F500004`, `0x0F500008`; model `SDE_FRAME_DONE`
+- `csi-d8df4996`: read `0x0F500008`, `SDE_BLK_DONE`; model -
+- `csi-3a87f283`: read `0x007f003f`, `0x0F50000C`; model -
+- `csi-4064a35d`: read `0x04504500`, `0x04504028`, `CSI_RX_IF0`, `ERROR_IRQS`, `INVALID_ACCESS_IRQ`; model `CSI2RX`, `CSI_RX_IF0`, `ERROR_IRQS`, `INVALID_ACCESS_IRQ`
+- `csi-d87c0ae5`: read `0x04580020`, `0x04581000`, `DPHY_RX0`; model `DPHY_RX`, `CMN_READY`, `LANE_RSTB_CMN`, `PSO_CMN`, `O_CMN_SSM_EN`, `O_CMN_RX_MODE_EN`

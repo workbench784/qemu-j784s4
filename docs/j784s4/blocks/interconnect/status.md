@@ -1,0 +1,298 @@
+<!-- SPDX-License-Identifier: GPL-2.0-or-later -->
+<!-- Generated; do not edit. -->
+# interconnect: status
+
+How far the model covers this block, measured against TI's J784S4 TRM (SPRUJ52), and the readings still to be made on real hardware. The terms used here (captured, documented behaviour, open reading, a reading's id, `-`) are explained under "Reading `status.md`" in [the blocks overview](../README.md).
+
+## Register coverage
+
+TRM sections: 3.1, 3.2, 3.2.7
+
+| Registers | Not applicable | In scope | Modelled | Partly modelled | Stub | Missing | Captured |
+|---|---|---|---|---|---|---|---|
+| 12227 | 838 | 11389 | 9229 | 1840 | 320 | 0 | 97.2 % |
+
+Captured = modelled fully or partly, of the registers in scope.
+
+## Open real-hardware readings (278)
+
+Places where the model rests on a value the TRM does not state outright; each waits for a reading on a real J784S4 (areas: bus). Read: the addresses and registers to read. Model: the names and values the model uses.
+
+- `bus-f3f61651`: read -; model -
+- `bus-9468f644`: read `0x45106840`, `0x451068FF`; model -
+- `bus-8f151ee2`: read -; model -
+- `bus-96ae0933`: read `DATA2`; model `DATA2`, `PRIV_ID`
+- `bus-06feeef6`: read `CACHE_MODE`; model `CACHE_MODE = 1`
+- `bus-140d685f`: read `0x00900000`, `0x00B0402C`, `0x00B0002C`, `EL2`; model `MAIN_CBASS0`
+- `bus-25ba4a52`: read -; model -
+- `bus-a1a7f196`: read `0x0D000000`, `PCIE0`; model `DBN_CFG`
+- `bus-132d7df8`: read `MTS_SCHEDULE`; model -
+- `bus-895cb0b2`: read `NAVSS0`, `PVU0`; model -
+- `bus-a27812b7`: read -; model -
+- `bus-31c4777f`: read -; model `MCASP_XMIT_DMA_EVT`, `MCASP_REC_DMA_EVT`
+- `bus-2877a8cb`: read `0x02B0008C`; model `MCASP_PIDTCTL`
+- `bus-bcd162fc`: read `0x02B30000`, `0x02B40000`, `MCASP3`, `SRCTL15`; model `MCASP3`, `MCASP4`, `MCASP0`
+- `bus-7323eb5d`: read `0xc403`, `0xc404`, `MCASP3`, `MCASP4`; model `MCASP0`
+- `bus-1252a46b`: read -; model -
+- `bus-f5e2e4c1`: read `0x45600808`, `PERMISSION_1`, `MCU_NAVSS0`, `PROXY0`, `CH_0`; model -
+- `bus-26260531`: read `MCU_NAVSS0`, `RINGACC0`, `FWL_SET`; model -
+- `bus-f3a2318f`: read `0x9000`, `0x9001`, `0x45610000`, `FWL_SET`, `PRIV_ID`, `FWL_GET`; model -
+- `bus-f7bb2396`: read `0x2AA30000`, `0x45B04000`, `MCU_NAVSS0_MODSS_DMSC_GLB`; model -
+- `bus-509b64a8`: read `PERMISSION_2`, `RINGACC0`; model -
+- `bus-c62a314c`: read `0x45B04024`, `RINGACC0`, `HEADER0`, `SRC_ID`; model `MCU_NAVSS0_MODSS_DMSC_GLB`
+- `bus-e08f458c`: read `0x45D20100`, `0x45D20500`; model `MCU_NAVSS0`, `PROXY0`, `SEC_PROXY0`, `DST_MAP0`
+- `bus-048e1565`: read `CH_0_PERMISSION_1`; model -
+- `bus-22b60fbe`: read `0x4548C004`, `0x4548E004`; model -
+- `bus-287d14ae`: read `0x4548D018`; model `END_L`
+- `bus-bff8c46a`: read `0x45480810`; model -
+- `bus-487f4782`: read `0x45494008`, `PERMISSION_1`; model -
+- `bus-479590d3`: read `0x45496E20`, `CH_369_CONTROL`; model -
+- `bus-2feadf78`: read `0x33000FFC`, `0x45B0A028`, `PROXY_TARGET0_DATA`, `NAVSS0_MODSS_DMSC_GLB`, `HEADER1`; model -
+- `bus-67df1c9d`: read `0x454A0000`; model `NAVSS0`, `PERMISSION_0`
+- `bus-fdab6873`: read `TISCI_MSG_SET_FWL_REGION`, `HEADER1`; model -
+- `bus-c274cb9b`: read `SEC_SUPV_READ`, `CACHE_MODE`, `HEADER1`; model `CACHE_MODE`
+- `bus-e2db1da4`: read `0x452C0410`, `0x02610000`, `0x452C0418`, `0x02610FFF`, `0x42900000`, `0x42900FFF`, `0x033B0000`, `0x033B0FFF`; model -
+- `bus-2d77d9f2`: read `PDMA_MCAN0`, `MCAN0_MSGMEM_RAM`; model `PDMA_MCAN0`
+- `bus-e7f40524`: read `R5FSS0_CORE0_ATCM`, `MAIN_CBASS_ERR`; model -
+- `bus-8a45c62e`: read `GPU0`, `WAVE521CL`; model `SPRUJ52E`
+- `bus-5bf04b7a`: read -; model -
+- `bus-7fb22ed1`: read `ERR_TM_INFO`; model -
+- `bus-cdf16eba`: read `ERR_RAW`; model -
+- `bus-32557fd0`: read `ERR_VAL`; model `ERR_VAL`
+- `bus-ac1a1253`: read -; model -
+- `bus-4602f9f4`: read `0x02610000`; model -
+- `bus-34ba5ce8`: read `0x3FFFFFFF`; model -
+- `bus-2d798b1e`: read `0x4C30102FA0`, `0x4C30102FA4`, `CTI0`; model -
+- `bus-6895300f`: read `0x42060004`, `0x42060014`, `0x42060024`, `FORCE_ACTIVE`; model `REQ_SET`, `REQ_STAT`
+- `bus-3d87d69e`: read `MCU_PDMA_MISC_G0`, `DEV_TO_MEM`, `MCU_PDMA0`, `MAIN_CBASS0_ERR`, `MCU_CBASS0_ERR`; model -
+- `bus-36f67ac6`: read `MCU_PDMA0`, `MCU_MCAN0_CFG`, `MCU_CBASS0_ERR`; model `MCU_MCAN0_CFG`, `MCU_PDMA_MISC_G00`
+- `bus-55b023db`: read `0x45408010`; model -
+- `bus-621bbfee`: read `0x38000000`, `PERMISSION_0`, `PERMISSION_1`; model -
+- `bus-f20a1298`: read `0x38000000`, `NAVSS0`, `HEADER1`; model -
+- `bus-95ed279a`: read `0x45408000`, `SET_FWL_REGION`; model -
+- `bus-3ab693e6`: read `0x38000000`, `0x1000`, `NAVSS_UDMASS_DMSC_GLB`, `HEADER1`; model -
+- `bus-b13e3a01`: read `0x45410000`, `ALLOW_FWL_CTRL_READ`; model `CACHE_MODE`
+- `bus-ac9ee9df`: read `0x45408000`; model -
+- `bus-b27633fa`: read `0x00C3FFFF`, `0x45408000`, `PERMISSION_1`; model `PERMISSION_0`
+- `bus-c39ba5d2`: read -; model `CACHE_MODE`
+- `bus-80d206fa`: read `0x4540FFE0`; model -
+- `bus-26517d03`: read `0x45430000`, `0x4544A800`, `0x45438000`; model `CACHE_MODE`
+- `bus-3af3e447`: read `0x45438004`; model -
+- `bus-72eec69c`: read `0x9000`, `0x9001`, `FWL_SET`, `PRIV_ID`, `FWL_GET`; model -
+- `bus-719f2966`: read `0x33D00000`, `0x1000`, `INTA0`, `NAVSS0`, `DMSC_GLB`; model -
+- `bus-e62ae537`: read `0x45444004`, `0x45446AA4`, `0x45449004`, `0x45449204`; model -
+- `bus-9c3bc3e7`: read `0x45444008`, `CH_0`, `PERMISSION_1`; model -
+- `bus-ee61822b`: read `0x45446AA0`, `0x34000000`, `0x45B0B024`, `HEADER0`, `SRC_ID`; model -
+- `bus-0ca2e092`: read -; model -
+- `bus-516315f7`: read `0x45B23C04`, `0x45B23C44`; model -
+- `bus-0073b35b`: read `0x45608010`, `0x45608030`, `0x45608050`, `0x45608070`; model -
+- `bus-c1835fd1`: read `0x45818014`, `0x4581881C`; model `END_ADDRESS_H`
+- `bus-9109f0e0`: read `0x45494000`, `0x00C32222`, `PERMISSION_2`; model `SEC_PROXY0_CFG`, `PERMISSION_0`
+- `bus-dcf5d51e`: read `0x00C3FFFF`, `0x4549EE28`, `CH_369`, `PERMISSION_1`; model `SEC_PROXY0_SRC_FWCH`, `CH_0`, `CH_369`, `PERMISSION_1`
+- `bus-571375ac`: read -; model `NAVSS0`, `PROXY0_DST`
+- `bus-9ffccd55`: read `CACHE_MODE`, `HEADER1`; model `CACHE_MODE`
+- `bus-f312f18e`: read `0x2AA30000`, `0x45B04000`, `MCU_NAVSS0_MODSS_DMSC_GLB`; model -
+- `bus-98d0fdb5`: read `0x02B000C0`, `0x02B00080`; model -
+- `bus-d4ac717e`: read `AXR0`, `SRCTL0`; model -
+- `bus-753bbed9`: read `0x02B0001C`; model -
+- `bus-283cc679`: read `0xFFFF`; model -
+- `bus-6e84a7eb`: read `0x12345678`, `0x02B00280`, `XBUF0`, `RBUF0`; model -
+- `bus-30f0cd9b`: read `0x00b00034`, `0x00001001`, `0x00001201`, `DATA2`, `PRIV_ID`; model `PRIV_ID`, `DATA2`
+- `bus-8c722ba2`: read -; model -
+- `bus-7b751e3f`: read -; model -
+- `bus-9ca2c1cf`: read `PRIV_ID`, `PERMISSION_1`, `FWL_SET`; model `PERMISSION_0`
+- `bus-d9d74271`: read `0x452C0400`, `0x2610000`, `0x2610FFF`, `0x4527DC10`; model -
+- `bus-c86d7147`: read `0x45B23C04`, `0x45B23C44`; model -
+- `bus-ecf9c052`: read `0x80000000`, `0x12345678`, `0x800000000`; model -
+- `bus-06f65503`: read `CACHE_MODE`, `HEADER1`, `DATA2`; model -
+- `bus-54d9880d`: read `0x41C00100`, `TISCI_MSG_SET_FWL_REGION`, `HEADER1`; model -
+- `bus-f27cf4ec`: read `SEC_USER_CACHEABLE`, `CACHE_MODE`, `HEADER1`; model `CACHE_MODE`
+- `bus-18d948f8`: read `CACHE_MODE`, `HEADER1`; model `CACHE_MODE`
+- `bus-3b9e5619`: read `0x9000`, `0x9001`, `TISCI_MSG_SET_FWL_REGION`; model -
+- `bus-2f24f801`: read `0x38000000`, `0x1000`, `NAVSS_UDMASS_DMSC_GLB`, `HEADER1`; model -
+- `bus-6cc5e640`: read `HEADER1`; model -
+- `bus-594dd56a`: read `0x2AA30000`, `0x45B04000`, `MCU_NAVSS0_MODSS_DMSC_GLB`; model -
+- `bus-1e449f44`: read `HEADER1`; model -
+- `bus-7fbd4500`: read `0x05380010`, `ELM_SYSCONFIG`; model -
+- `bus-d2e13e3f`: read `0x42060248`, `0x42060014`, `0x42060024`, `INT_EN_SET`, `INHIBITSLEEP_REQ_SET`; model `WKUP_DDPA0`, `REQ_CLR`, `DDPA_INT_EN`
+- `bus-de65e5b9`: read `0x00b00034`, `0x00001001`, `0x00001201`, `DATA2`, `PRIV_ID`; model `PRIV_ID`, `DATA2`
+- `bus-f81c0828`: read `0x47100054`, `0x40108000`, `0x47100034`, `MCU_CBASS0_ERR`, `DATA2`; model -
+- `bus-26a94758`: read `0x02a83034`, `MMCSD0`, `CBASS_HC2_0_ERR`, `DATA2`, `CBASS_HC2_0`, `PRIV_ID`; model `PRIV = 1`
+- `bus-3dbf4648`: read `0x40108000`, `0x00b00050`, `0x47100050`, `0x42400050`, `0x4710002c`, `0x47100054`, `0x42020000`, `ERR_INTR_RAW_STAT`; model `WKUP_CBASS0_ERR`, `MCU_CBASS0_ERR`, `MAIN_CBASS0_ERR`
+- `bus-bee092b9`: read `0x02a94054`, `0x00b00054`, `0x030a8000`, `0x02a94050`, `0x00b00050`, `0x02a9402c`, `EL2`, `DATA0`; model `CBASS_INFRA_NON_SAFE0`, `PULSAR0_MEM`, `SLV_CBASS0`, `MAIN_CBASS0_ERR`, `EPWM5`, `ECAP0`, `CBASS_IPPHY_SAFE0_ERR`, `GTC0`
+- `bus-ba1ee77b`: read `0x00b00054`, `0x00b00050`, `0x00b00034`, `RAW_STAT`, `DATA2`; model -
+- `bus-d6f9f821`: read `0x4800F000`, `0x66602100`, `TDA4VP88`; model `CODEC1`, `TDA4VP88`
+- `bus-1a64adc9`: read `0x48000000`, `0x66602100`, `0x48000120`, `0x04000000`, `0x48000300`; model -
+- `bus-60919dcb`: read `0x029f0000`, `0x04220000`, `0x67800000`, `TDA4VP88`; model `TDA4VP88`, `DDRSS3`, `DENALI_CTL_0`, `CODEC1`
+- `bus-3d481b94`: read `0x43000070`, `TDA4VP88`, `CODEC1`; model `TDA4VP88`, `CODEC1`, `DEVICE_FEATURE4`, `VID_CODEC1`, `CODEC0`
+- `bus-6f685c6f`: read `0x00b00058`, `0x01800260`, `0x00b00054`, `0x00b0005c`, `ERR_INTR_ENABLE_SET`, `GICD_ISPENDR24`; model `GIC500SS_SPI_IN`, `CBASS0`, `DEFAULT_ERR_INTR`
+- `bus-2a6bb0af`: read `0x00001000`, `0x4589B410`, `0x43019008`, `0x68ef3490`, `0x4301900c`, `0xd172bc5a`, `0x43018174`, `0x00060000`; model `SW_MAIN_POR`, `SW_MAIN_WARMRST`, `CBASS_RC0`, `AM_PULSAR0_MEM`, `AM_PULSAR1_MEM`, `AM_PULSAR1_PERIPH_SWITCH`, `MCU_CBASS0_ISC`
+- `bus-204fa8d2`: read `0x6d000000`, `0x6e005008`, `0x6e00a000`, `DRU_PID`, `NULL_SLV_STAT0`; model `DRU0`, `NULL_SLV_STAT0`
+- `bus-cfaaca41`: read `0x4F000000`, `NAVSS_TO_AC`; model `VPAC0`
+- `bus-6773a8bf`: read `0x02612014`, `0x02612010`, `0x0261200C`, `0x0F400000`, `0x00700000`, `0x00700580`, `ESM0`; model `DMPAC0`, `ESM0`, `CODEC0`
+- `bus-dd8d211a`: read `0x02400000`, `TIMEOUT_64B2`; model `MCU_TIMEOUT_64B2`, `TIMER0_CFG`
+- `bus-8505ef80`: read `0x40731014`, `0x4073100C`, `0x00A90000`, `0x40731020`, `0x40800440`, `0x42900000`, `0x00410000`, `0x42080400`; model `GTC0`, `PLLCTRL0`
+- `bus-973a8c41`: read `0x00104638`, `0x8000`, `0x00958000`, `0x00700580`, `ESM0`; model `MAIN_MTOG14`, `ESM0`, `NAVSS0_VIRTSS_FFI_PVU0_DST_TIMED_OUT`
+- `bus-e26cae55`: read `0x43000208`, `0x43000210`, `0x00b00054`; model `NONFW_CBA_ERR_STAT`, `MAIN_CBA_ERR`, `MCU_CBA_ERR`, `WKUP_CBA_ERR`, `CBASS0`, `ERR_INTR_RAW_STAT`, `MAIN_INFRA`, `MAIN_INFRA_NS`
+- `bus-cdcb73fa`: read `0x02B10010`, `0x02B10014`, `0x02B10018`, `0x00104588`, `0x00830000`, `0x02B201BC`, `0x02B202BC`, `MCASP1`; model `AXR14`, `AXR15`
+- `bus-02ca9a67`: read `0x8018`, `AUDIO_EXT_REFCLK0`, `ATCLK0`, `AUDIO_REFCLK0_CTRL`, `ATL_AWS0_SEL`; model `AUDIO_EXT_REFCLK`, `AUDIO_REFCLK`, `CLKOUT_EN`
+- `bus-d4f49543`: read `0x06010080`, `0x06010084`, `USB0`; model -
+- `bus-86dfaecb`: read `0x06010080`, `0x06010084`, `USB0`; model -
+- `bus-4cc9d78c`: read `0x06010480`, `0x0000c200`, `USB0`; model -
+- `bus-344fde14`: read `0x06010084`; model -
+- `bus-bddf7073`: read `0x04104008`, `0x04104004`, `0x00010201`, `0x00400A50`, `0x00400120`, `0x00400128`, `0x00010000`, `0x00000080`; model `PSC0`, `LPSC_USB_0`, `USBSS_CMN`, `STATIC_CONFIG`, `PHY_TEST`, `DEVICE_CTRL`, `USB3P0SS_W1`, `PWRUP_RST_N`
+- `bus-2e2ff2ab`: read `0x05070404`, `0x0507040C`, `0x0D000000`, `0x010017CD`, `SERDES1`, `PHY_RESET_N`; model `PLL0`, `PLL1`, `CTRL_MMR0`
+- `bus-fbd2b36f`: read `0x02B00010`, `0x0000FFFF`, `MCASP0`; model -
+- `bus-5445f1b9`: read `0x02B000C0`, `0x02B00080`, `0x02B000C4`, `MCASP0`; model -
+- `bus-1fb4da38`: read `0x02B0001C`, `MCASP0`, `AXR0`, `SRCTL0`; model -
+- `bus-e571b34d`: read -; model -
+- `bus-cae28b8a`: read `MCASP0`; model -
+- `bus-50ca38dd`: read `MCASP0`, `AXR1`, `AXR0`, `RBUF1`; model -
+- `bus-c5ff1638`: read `0x02B08004`, `MCASP0`; model -
+- `bus-8d060888`: read `MCASP0`; model -
+- `bus-13fcb479`: read `0x02B000A0`, `0x02B00044`, `MCASP0`; model -
+- `bus-8f82fb46`: read `0x02B00018`, `0x02B00020`, `MCASP0`; model -
+- `bus-8efe9214`: read `0x02B00200`, `0x12345678`, `0x02B00280`, `MCASP0`, `SRCTL0`, `XBUF0`, `RBUF0`; model -
+- `bus-62753b74`: read `0x02B00284`, `0x02B00184`, `MCASP0`, `RBUF1`, `SRCTL1`; model -
+- `bus-c3fd1d41`: read `0x02B00018`, `0x02B0001C`, `MCASP0`; model -
+- `bus-8447d8f7`: read `GET_FREQ`; model -
+- `bus-cfddb5da`: read `0x9001`, `0x010B00`, `TISCI_MSG_GET_FWL_REGION`, `PERMISSION_0`; model -
+- `bus-4ff2898a`: read `0xCA2222`, `TISCI_MSG_GET_FWL_REGION`, `PERMISSION_0`; model -
+- `bus-aabf381f`: read `TISCI_MSG_GET_FWL_REGION`; model -
+- `bus-7f52d664`: read `0x902C`, `0x45438010`, `0x12345000`; model `END_ADDRESS`
+- `bus-cec499b0`: read -; model `CACHEACC_PRIVID`
+- `bus-8c453ff4`: read `0x45830400`; model `CC_COREPAC4`
+- `bus-88dfb26d`: read `0x45830408`, `0x4583040C`, `COREPAC4`; model -
+- `bus-47f39b1d`: read `0x45830000`, `0x4583001C`, `0x45830100`, `0x4583011C`; model `CC_COREPAC0`, `CACHEACC_PRIVID`
+- `bus-a9ef1621`: read `0x6e005010`, `0x70800000`, `0x6e00a008`, `0x0010000001000004`, `EL2`; model `NULL_SLV_STAT1`, `CPU_PRIVID`
+- `bus-8364dd80`: read -; model `ENABLE = 0`
+- `bus-15ce9a21`: read `PPM_SET`; model `INT_DIV`, `PPM_SET`
+- `bus-c24d0974`: read -; model `SMP_CNT`
+- `bus-67a00b5e`: read `DEV_ATL0_ATL_CLK`, `HSDIV2_16FFT_MAIN_4_HSDIVOUT1`; model -
+- `bus-37b2da66`: read `ATL1`, `ATCLK_OUT_1`; model -
+- `bus-2c26c7f5`: read `INT_DIV`; model `MAIN_SYSCLK0`
+- `bus-a4eece45`: read `ATL_AWS1_SEL`; model -
+- `bus-11925f0c`: read -; model -
+- `bus-29551a38`: read `0x4e20000600`, `0x4e20004178`, `PBE_PERF_SELECT0`; model `USC_DM_SLOT0`, `PDS_CTRL`, `PERF_SELECT0`, `TPU_MCU_L0`, `PERF_SELECT`
+- `bus-cd4a5efd`: read `0x4e2000f390`, `0x4e2000f3e8`, `0x00700400`, `0x4e2000f3a0`, `ESM0`; model `GPU_SAFETY_IRQ_OUT_0`, `ESM0`, `SAFETY_EVENT_STATUS`, `SAFETY_EVENT_ENABLE`
+- `bus-688c86f0`: read `0x4e20000be0`, `0x01800204`, `0x4e20010be8`, `0x4e20000128`, `0x2000`, `0x4e20000148`, `0x0010450c`, `0x8000`; model `OS_IRQ_OUT`, `IRQ_OS`, `OS_IRQ_OUT_0`, `EVENT_STATUS`, `EVENT_ENABLE`
+- `bus-81fb943e`: read `0x00104500`, `0x80a5`, `0x4e20000130`, `0x4e20000138`, `0x1000`, `0x4e20000038`, `0xff00f02`, `0x001045c0`; model `EVENT_STATUS`, `GPIO_ACK`, `GPIO_REQ`, `POWER_COMPLETE`, `EVENT_CLEAR`, `POWER_EVENT`, `GPU0_PWR_REQ`
+- `bus-f13ef26d`: read `0x4e20000038`, `0x001045c0`, `POWER_EVENT`; model `GPU0_GP_OUT_REQ`, `GPU0_GP_IN_ACK`, `GPU0_PWR_REQ`, `GPU0_GP_OUT_ACK`, `GPU0_PWR_ACK`
+- `bus-27e96f8f`: read `0x4e20000008`, `0x4e20000000`, `CLK_CTRL`; model `CLK_STATUS`, `CLK_CTRL`
+- `bus-b875269c`: read `0x4e20000160`; model `GPU_PLL_CLK`
+- `bus-a568b461`: read `0x4e200000e0`, `0x00a90008`; model `SOC_TIMER_GRAY`
+- `bus-5ffda137`: read `0x4e20000be0`, `0x4e20000be8`, `0x4e20000bd8`; model `IRQ_OS`, `HOST_IRQ`
+- `bus-0e75a81e`: read `0x4e20000be0`, `0x4e20030bd8`, `0x4e20030be8`; model `IRQ_OS`
+- `bus-275fc521`: read `0x4e2000f348`, `0x4e2000f350`; model `ECC_RAM_INIT_DONE`
+- `bus-6bcee5b9`: read `0x4e20003148`, `0x1234`, `0x4e20003158`; model `RISCV_MTIME_STAT`, `MTIME_SET`
+- `bus-fcfabe42`: read `0x4e200038c8`, `0x4e200038d0`; model `AXI_ACE_LITE_CACHE_MAINTENANCE_CONFIGURATION`, `ENABLE_MAINTENANCE`
+- `bus-dae40ebc`: read `0x4e2000f390`, `0x4e2000f3a8`, `0x4e2000f398`; model `TRP_FAIL`, `SAFE_COMPUTE_FAIL`, `GPU_LOCKUP`, `SAFETY_EVENT_STATUS`, `SAFETY_EVENT_ENABLE`
+- `bus-00cde788`: read `0x30A02010`, `0x30A02011`, `0x30A02000`, `0x30A02002`, `0x2100`, `0x6638`; model -
+- `bus-cbf93156`: read `0x04000001`, `WR_BW_STATS`, `WR_BW_WINDOWS_CNT`; model -
+- `bus-94fe299b`: read `WR_BW_WINDOWS_CNT`; model -
+- `bus-ea085791`: read `0x04000001`, `WR_TXN_STATS_THRSHLD`, `WR_TXN_STATS`, `WR_TXN_THRESHOLD_CNT`, `WR_TXN_WINDOWS_CNT`; model -
+- `bus-4183f4dc`: read `WR_TXN`; model `WR_TXN_STATS_THRSHLD`
+- `bus-15c942c9`: read -; model -
+- `bus-e1f88421`: read `0x00b00050`, `0x00b0002c`, `0x00b00038`, `0x00b00054`, `DATA3`; model `ERR_INTR_RAW_STAT`, `ERR_INTR_ENABLED_STAT`, `EXCEPTION_LOGGING_DATA3`
+- `bus-abb7edf7`: read `0x00b00054`, `0x00b0002c`, `0x00b00050`, `0x00b00060`, `0x1234`; model `EXCEPTION_LOGGING_HEADER0`, `DATA0`, `ERR_INTR_RAW_STAT`, `ERR_EOI`
+- `bus-d1233908`: read `0x458CA480`, `0x00005A00`, `0x02000000`, `0x02000024`, `0x458D8480`, `PBDG_WMST0`, `DEF_CONTROL`, `CPU0_WMST`; model `PBDG_RMST`, `CBASS_IPPHY_SAFE0`, `CP15`
+- `bus-8df9fc6c`: read `0x4589B400`, `MMCSD0`, `EMMCSS_WR`, `PRIV_ID`; model `CH_MODE`, `START_ADDRESS_L`
+- `bus-0790b8d9`: read `0x02A83034`, `MMCSD0`, `EMMCSS_WR`, `DEF_CONTROL`, `CBASS_HC2_0_ERR`, `DATA2`; model -
+- `bus-9a8ed127`: read `0x02A83050`, `0x00B00050`, `0x02A83034`, `MMCSD0`, `ERR_INTR_RAW_STAT`, `DATA2`; model `MMCSD0`, `CBASS_HC2_0_ERR`, `MMCSD1`, `CBASS_RC0_ERR`, `MAIN_CBASS0_ERR`
+- `bus-8e196895`: read `0x02A85050`, `0x00B00050`, `0x02A85034`, `VPAC0`; model `CBASS_AC_NONSAFE0`, `VPAC0`, `DMPAC0`, `CODEC0`, `DSS0`, `CBASS_AC_NONSAFE0_ERR`, `MAIN_CBASS0_ERR`, `DATA_MST_0`
+- `bus-b943c6c4`: read `0x0000B31A`, `0x4589B400`, `0x0000B200`, `0x1000`, `0x4589B410`, `MMCSD0`, `EMMCSS_WR`; model `START_ADDRESS_L`, `END_ADDRESS_L`, `DEF_CONTROL`
+- `bus-4558ef87`: read `0x45D40101`, `0x45D40100`, `0x7000`, `0x3000`, `PROXY0_DST_MAP0`; model -
+- `bus-3ffa52d2`: read `HEADER1`; model `LPAE_PAGE_PERM_UR`, `LPAE_PAGE_PERM_SX`
+- `bus-86f3dbd1`: read `0x36001000`, `0x4A60010000`, `CHAIN_1`; model `ALIAS64K`
+- `bus-1239ed25`: read `0x30F91010`, `0x30F80000`; model `PVU0_CFG_TOG`, `PVU0`, `PVU0_SRC_TOG`
+- `bus-81d7abf7`: read `0x30F80144`, `0x30F80124`, `HEADER1`, `PEND_CLEAR`, `HEADER0`; model `PEND_CLEAR`, `HEADER0`, `DATA0`
+- `bus-8f22e28b`: read `0x30F80138`; model `DATA3`
+- `bus-c824fb6d`: read `CHAIN_8`, `HEADER1`; model -
+- `bus-560eec35`: read `SEC_DEM`; model `SEC_DEM = 1`
+- `bus-524634ea`: read `0x30F91020`, `0x00700580`, `0x30F91024`, `ERR_RAW`, `ESM0`; model `ESM0`, `NAVSS0_VIRTSS_VIRTSS_FFI_PVU0_CFG_TRANS_ERR_LVL`, `PVU0_CFG_TOG_CFG`, `ERR_RAW`, `ERR_MSK`, `PVU0_SRC_TOG_CFG`
+- `bus-101beed1`: read `0x30F80128`, `HEADER1`; model `PPREFETCH = 0`
+- `bus-b2f3561b`: read `0x30F80128`; model `EXCEPTION_LOGGING_HEADER1`
+- `bus-33ed2786`: read `0x30F90020`, `0x30F90024`, `ERR_RAW`, `ERR_MSK_CLR`; model `ERR_MSK_SET`, `ERR_RAW`
+- `bus-d5421199`: read `0x30F91014`, `0x30F9100C`, `0x30F80000`, `0x30F91020`, `0x30F90020`, `ESM0`, `ERR_RAW`; model `IO_PVU0_CFG_MMRS`, `PVU0`, `PVU0_SRC_TOG_CFG`, `PVU0_CFG_TOG_CFG`
+- `bus-861d3ba7`: read `0x0261000C`; model -
+- `bus-48031989`: read `0x02610014`, `0x0261000C`; model -
+- `bus-b6076501`: read `0x02200000`, `RTI0`, `ESM0`; model -
+- `bus-c026cda8`: read `0x02610018`; model -
+- `bus-86abee51`: read `0x02200000`, `0x0260A030`; model `ERR_TM_INFO`, `ERR_UN_INFO`
+- `bus-c263658d`: read `0x02610014`; model -
+- `bus-cd9fd00c`: read `0x02200000`, `0x0260A038`, `ADDR_L`; model `ERR_VAL`, `ERR_TAG`, `ERR_BYT`
+- `bus-77d0f891`: read `0x0260A010`, `0x02200000`, `0x0260A020`, `ESM0`, `ERR_RAW`; model -
+- `bus-864b403e`: read `0x06000010`, `0x00080000`, `0x06000014`, `0x00100000`, `USB0`, `SS_HOST_DISABLED_SET`; model `SS_HOST_DISABLED`, `SS_PERIPH_DISABLED`, `DEV_VBUS_DEB_SHORT`, `DEV_SESS_VLD_USE`, `H_WRST_FOR_SWAP`, `DEV_DEVEN_FORCE`, `D_WRST_FOR_SWAP`, `A_SET_B_HNP_EN`
+- `bus-56ee928d`: read `0x06000014`, `0x06000044`, `0x00000001`, `USB0`; model `ID_VALUE`, `VBUS_VALID`, `SESSION_VALID`, `USB3P0SS_W1`, `OVERCURRENT_SEL`
+- `bus-6cb3460f`: read `0x06000020`, `0x2000`, `0x06000044`, `0x3000`, `0x06000024`, `0x1000`, `USB0`, `OVERCURRENT_INT_EN`; model `SESS_VLD`, `SESS_VLD_SFR`, `OVERCURRENT_SEL`, `OVERCURRENT_SFR`, `USB3P0SS_W1`
+- `bus-6e56441b`: read `0x04104004`, `0x06000010`, `0x00001200`, `0x06000015`, `0x06000014`, `0x04104000`, `0x68226900`, `USB0`; model `HOST_BUS_REQ`
+- `bus-ee290c4b`: read `0x0410400c`, `0x00020020`, `0x00020060`, `0x00020028`, `0x00020068`, `USB0`, `BIST_MODE`, `BIST_MODE_EN`; model `PHY_TEST`, `BIST_ON`, `BIST_MODE_EN`, `USB2`, `BIST_COMPLETE`, `BIST_ERROR_COUNT`, `BIST_ERROR`, `BIST_MODE_SEL`
+- `bus-9f227e12`: read `0x04104004`, `0x00010200`, `0x00010201`, `0x06000010`, `0x0000000a`, `0x06000014`, `USB0`, `MODESTRAP_SEL`; model `PWRUP_RST_N`, `XHC_READY`, `HOST_ACTIVE`, `H_IDLE`
+- `bus-1b23c197`: read `0x04104004`, `0x00030200`, `0x00030201`, `0x06000014`, `0x00010000`, `0x00010001`, `USB0`, `MODESTRAP_SEL`; model `MODESTRAP_SEL`, `PWRUP_RST_N`
+- `bus-74f87e7e`: read `0x0410401c`, `0x01800210`, `USB0`, `GICD_ISPENDR4`; model `DEV_WAKEUP`, `USB0_IRQ_OUT_7`
+- `bus-78432bb8`: read `0x06000010`, `0x00000014`, `0x06000014`, `0x00000024`, `USB0`, `OTG_EN`, `A_DEV_EN`; model `A_DEV_EN`, `OTG_MODE`, `A_DEV_DIS`
+- `bus-db8bc1f3`: read `0x04104004`, `0x06000010`, `0x00001200`, `0x06000014`, `0x0000000a`, `0x06000018`, `0x002d0020`, `0x06010084`; model `HOST_BUS_REQ`, `XHC_READY`, `HOST_ACTIVE`, `HOST_OTG_STATE`, `H_HOST_MODE`, `DEV_BUS_REQ`, `DEV_READY`, `DEV_ACTIVE`
+- `bus-1970becb`: read `0x06000010`, `0x060100b0`, `0x80200000`, `0x1200`, `USB0`; model `HOST_POWER_OFF`, `HOST_BUS_REQ`
+- `bus-b1ab4a0a`: read `0x06000024`, `0xffffffff`, `0x0600002c`, `0x000d0064`, `0x00080000`, `0x00040000`, `USB0`; model `TIMER_START`, `TIMEOUT_VALUE`, `TIMEOUT_UNITS`, `TIMER_WRITE`, `TIMER_TMOUT_INT`, `ITC_EN`, `TIMER_STOP`, `CLK_FREQ`
+- `bus-b29481fc`: read `0x06000010`, `0x00001200`, `0x06000014`, `0x04104004`, `0x00010200`, `0x0000000a`, `0x00010201`, `USB0`; model `PWRUP_RST_N`, `XHC_READY`
+- `bus-737f5b7c`: read `0x06000048`, `0x00080310`, `0x00080311`, `0x04104004`, `0x00010000`, `0x00010001`, `USB0`; model `SUSP_CTRL`, `USB3P0SS_W1`, `PWRUP_RST_N`
+- `bus-2939eb99`: read `0x02a1001c`, `0x06000128`, `USB0`, `RAMS_INJ_CFG`; model `ASF_SRAM_FAULT_STATS`
+- `bus-06232803`: read `0x02a10018`, `0x02a1001c`, `0x06000120`, `0x06000128`, `0x06000104`, `0x00700460`, `0x06000108`, `USB0`; model `RAMS_INJ_CFG`, `DB_ASF_MEM_MASK`, `ASF_SRAM_CORR_FAULT_STATUS`, `ASF_SRAM_FAULT_STATS`, `ASF_SRAM_CORR_ERR`, `PWRUP_RST_N`
+- `bus-46f498f5`: read `0x02a10018`; model -
+- `bus-3fe9761e`: read `0x02a10018`, `0x02a1001c`, `0x00000505`, `0x02a10020`, `0x00000601`, `USB0`; model -
+- `bus-a715c259`: read `0x06000010`, `0x06018374`, `0x06018370`, `0x01000000`, `0x20000000`, `USB0`; model -
+- `bus-c2d21ad3`: read `0x04210004`, `VPU_RESET_REQ`; model -
+- `bus-0cc7c1a2`: read `0x04210020`, `0x88f4`, `0x04210024`, `0x00ff1f3f`, `VPU_FIO_CTRL_ADDR`, `VPU_FIO_DATA`; model -
+- `bus-e841faac`: read `0x04210048`, `0x0421004c`, `0x04210044`, `VPU_VINT_ENABLE`, `GET_VPU_INFO`, `VPU_VINT_REASON`, `VPU_VPU_INT_STS`; model `VPU_VINT_REASON`, `CMD0`, `CMD9`
+- `bus-983acffc`: read `0x04210118`, `0x04210140`, `GET_VPU_INFO`; model `GET_VPU_INFO`, `STD_DEF0`, `CONF_FEATURE`, `STD_DEF1`
+- `bus-4da4e613`: read -; model `RET_SUCCESS`, `RET_FAIL_REASON`, `SYSERR_UNKNOWN_CMD`
+- `bus-87a4beb0`: read `0x04211044`, `0x04221044`, `0x0000521c`, `CODEC0`, `CODEC1`; model -
+- `bus-1bc3fd55`: read `0x04210024`, `0x04210020`, `0x1fe0c`, `0xfe0c`; model -
+- `bus-4b933b0f`: read `0x04210050`, `0x3fffffff`, `0x04210054`, `0x04210004`; model `VPU_RESET_REQ`, `VPU_RESET_STATUS`
+- `bus-c7cbbd67`: read `0x04210098`, `0x0421009c`, `0x042100c0`; model `RET_PRODUCT_NAME`, `RET_VCPU_CONFIG0`, `RET_CONF`, `RET_VCORE`, `VPU_RET_VCORE_PRESET`, `RET_VPU_CONFIG0`
+- `bus-70e18944`: read `PREF_MEMORY_BASE`; model -
+- `bus-529a4382`: read `0x02907014`, `LTSSM_STATE`; model `LINK_STATUS`
+- `bus-e0c887ea`: read `0x02900108`, `0x02900508`, `ENABLE_REG_SYS_2`, `STATUS_REG_SYS_2`; model `CP_INTD`
+- `bus-5a124709`: read `0x02900108`, `0x02900308`; model `ENABLE_REG_SYS`, `ENABLE_CLR_REG_SYS`
+- `bus-25c746cb`: read `0x02900108`, `0x02900508`, `0x02900708`, `ENABLE_REG_SYS_2`; model `STATUS_CLR_REG_SYS_2`, `STATUS_REG_SYS_2`, `ENABLE_REG_SYS_2`
+- `bus-90a636d8`: read `0x02900508`, `0x02900A80`; model `INTR_VECTOR_REG_SYS`
+- `bus-7336a304`: read `0x0D100300`, `0x00000094`, `0x0D000010`, `0xffffffff`, `SERDES1`, `BAR0`; model `RC_BAR_CONFIG_REG`, `BAR0`, `BAR1`
+- `bus-2b7592d0`: read `0x0D200000`, `0x0D000000`, `0x1234`; model `VENDOR_ID_DEVICE_ID`, `VENDOR_ID_REG`
+- `bus-d8718141`: read `0x0D8000CC`, `0x0D8000EC`, `0x00104074`, `LINK_CAP`, `LINK_CAP_2`, `PCIE1_CTRL`; model `LINK_CAP`, `LINK_CAP_2`, `CTRL_MMR0`, `GENERATION_SEL`, `LANE_COUNT`
+- `bus-602798c0`: read `0x02906004`, `0x0290600C`, `0x02906030`, `0x02906020`, `CPTS_EN`, `TS_PUSH`, `EVENT_POP`, `INTSTAT_RAW`; model -
+- `bus-241ba162`: read `0x02906028`, `INT_ENABLE`; model -
+- `bus-4d1db7d0`: read `0x30E80004`, `0x07FE`, `0x30E80005`; model -
+- `bus-32cf13bf`: read `0x42500000`, `0x00B0002C`, `0x4710002C`, `0x4240002C`, `EL2`, `DATA0`; model `MAIN_CBASS_ERR`, `CBASS_ERR`
+- `bus-6a1526fc`: read `0x00900000`, `0x00B0402C`, `0x00B0002C`, `EL2`; model `DCC9`, `GPIOMUX_INTRTR0`, `CBASS_INFRA_NON_SAFE0`, `MAIN_CBASS0`, `CBASS_INFRA_NON_SAFE0_ERR`, `MAIN_CBASS0_ERR`
+- `bus-f6eacfee`: read `0x00B00004`, `0xffffffff`, `0x000000ff`; model -
+- `bus-1bedcc02`: read `0x00B00058`, `0x00B0005C`; model -
+- `bus-5663a2dc`: read `0x00B00050`, `0x00B00058`, `0x00B00054`; model `ENABLED_STAT`, `RAW_STAT`
+- `bus-00763565`: read `0x00B00060`, `0xffffffff`, `0x0000ffff`; model -
+- `bus-f404e672`: read `0x4D30000000`; model -
+- `bus-e95ff3c3`: read `0x00B00004`, `0x4D30000000`, `0x00B00024`, `0x0700005a`, `0x30000000`, `EL2`, `DATA2`, `PRIV_ID`; model `EL3`, `DATA2`, `PRIV_ID`, `DATA3`
+- `bus-3044b9bc`: read `0x4D30000000`, `0x00B00034`; model -
+- `bus-88dcf64a`: read `EL2`; model -
+- `bus-d85dd8fe`: read `0x00B00058`, `0x00B00054`, `0x4E80000000`, `0x00B0002C`, `0x80000000`; model `ENABLED_STAT`
+- `bus-6bea7140`: read `HEADER0`; model -
+- `bus-4b0675f2`: read -; model -
+- `bus-c5c88ce7`: read `0x45106840`, `0x451068FF`; model -
+- `bus-8b1d21c3`: read -; model -
+- `bus-74f6b1f8`: read `DATA2`; model `DATA2`, `PRIV_ID`
+- `bus-3c706385`: read `DISABLE_PEND`, `PEND_SET`, `HEADER0`; model `DISABLE_PEND`, `PEND_SET`
+- `bus-e54aa2f7`: read `CACHE_MODE`, `HEADER1`; model `CACHE_MODE = 1`, `CACHE_MODE = 0`
+- `bus-4dc571ce`: read `SEC_USER_CACHEABLE`; model `CACHE_MODE = 0`
+- `bus-29ff08e6`: read `CACHE_MODE`, `DATA2`; model -
+- `bus-49b4b766`: read -; model -
+- `bus-63164487`: read -; model -
+- `bus-b8c2f01b`: read `STM0_CTI_CSCTI`; model `PERIPHID1`, `PERIPHID2`, `COMPONID3`
+- `bus-d1bcda9b`: read -; model -
+- `bus-d521eb3d`: read -; model -
+- `bus-ad5a1297`: read `0x0310002A`; model `ECAP_ECCTL`
+- `bus-acb5a72b`: read `0x4527DC14`, `0x4527DC30`, `0x02970000`, `0x02A83050`, `0x00B00050`, `FWL_GET`, `CBASS_HC2_0_ERR`, `RAW_STAT`; model `IVUSR_DUAL_MAIN_0_V1_S`, `VUSR_DUAL0`
+- `bus-b276226e`: read `0x06010098`, `0x06013000`, `0x02A83050`, `0x00B00050`, `0x02A83034`, `0x01301000`, `USB0`; model `USB0`, `MSTR0`, `MSTW0`, `CBASS_HC2_0`
+- `bus-7557be2f`: read `0x200000`, `0x1000`; model `CTRL_MMR0`, `PSRAM2KECC0`, `PSRAMECC0`
+- `bus-ec22590c`: read `0x45106820`, `0x45106824`, `0x0060FFFF`, `0x45106828`, `0x41C00100`, `0x45B06024`, `0x45B06028`, `0x01041A00`; model `EL3`
+- `bus-db9afa60`: read `0x45B23C00`, `0x45B23C44`; model -
+- `bus-1f1e52ba`: read `0x00B00050`, `0x47100050`, `0x42400050`, `ERR_INTR_RAW_STAT`; model -
+- `bus-e2065c0e`: read `DATA2`; model `UDMA0`, `MEM0`, `MEM1`
+- `bus-48e26edf`: read `0x02A83050`, `0x00B00050`, `0x02A83034`, `0x012C1000`; model `SA2_UL0`, `CTXCACH_EXT_DMA`, `CBASS_HC2_0`

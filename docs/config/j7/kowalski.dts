@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Kowalski: device-tree overlay for TI's SDK Linux on QEMU's j784s4-evm
+ * machine with docs/config/j7/kowalski.cfg, a made-up example board (not
+ * a real one). It describes what kowalski.cfg adds to TI's J784S4 EVM, so
+ * that TI's own kernel and TI's k3-j784s4-evm.dtb find the board's parts.
+ *
+ * Build (dtc 1.6 or later; -@ keeps the labels):
+ *
+ *   dtc -@ -I dts -O dtb -o kowalski.dtbo kowalski.dts
+ *
+ * Apply it after TI's quad-port overlay, which turns on CPSW9G and its
+ * MDIO and describes ports 5-8 with their VSC8514 PHYs:
+ *
+ *   -machine dtbo=k3-j784s4-evm-quad-port-eth-exp1.dtbo:kowalski.dtbo
+ *
+ * The machine's dtbo= property applies the overlays to the -dtb as U-Boot
+ * would. Numbers stand where a dts would use the C preprocessor's macros
+ * (dtc alone has none): in a GPIO specifier, 0 is GPIO_ACTIVE_HIGH and
+ * 1 is GPIO_ACTIVE_LOW.
+ *
+ * What it adds, and what kowalski.cfg must say for each:
+ *
+ *   CPSW9G port 1  a 1000BASE-T1 PHY at MDIO 1, SGMII
+ *                  (cpsw9g-port1-phy=base-t1, -phy-addr=1, -mode=sgmii)
+ *   CPSW9G port 2  a 2.5G clause 45 PHY at MDIO 2, USXGMII
+ *                  (cpsw9g-port2-phy=c45-multigig, -phy-addr=2,
+ *                  -mode=usxgmii)
+ *   mcu_mcan0/1    each on a TJA1043 transceiver (mcan-mcu0-trcv and
+ *                  mcan-mcu1-trcv=tja1043; the pins by gpio-wire)
+ *   wkup_i2c0      TMP1075 at 0x4f, 24C02 EEPROM at 0x51
+ *
+ * Left as TI's EVM device tree has them: MCU_CPSW0 and main CPSW1 with
+ * their DP83867 PHYs, the TPS6594 PMIC at wkup_i2c0 0x48, the board ID
+ * EEPROM at 0x50, and OSPI1's flash node: it is "jedec,spi-nor", so Linux
+ * reads the flash's JEDEC ID and finds the MT25QU512A by itself.
+ *
+ * Not in this overlay: the TPS389006 voltage supervisor at wkup_i2c0 0x30
+ * (kowalski.cfg has it). TI's SDK kernel has no driver for it, so a node
+ * would bind nothing; tests/qtest/j784s4-kowalski-test.c reaches it over
+ * I2C instead.
+ *
+ * Also not here: SerDes link nodes and lane mux settings. A real board
+ * needs them for SGMII and USXGMII; QEMU's SerDes models don't check
+ * them. The PHY nodes have no "ethernet-phy-ieee802.3-c45" compatible:
+ * TI's davinci_mdio driver does clause 45 only in its bit-bang mode, so
+ * Linux probes the 2.5G PHY by clause 22 and reaches its MMDs through
+ * registers 13 and 14.
+ */
+/dts-v1/;
+/plugin/;
+
+/*
+ * CPSW9G MDIO: the two board PHYs. TI's quad-port overlay already has
+ * the VSC8514 at 0x10-0x13 on this bus.
+ */
+&main_cpsw0_mdio {
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	/* 1000BASE-T1, master (kowalski.cfg: cpsw9g-port1-master=on) */
+	kowalski_phy_t1: ethernet-phy@1 {
+		reg = <1>;
+	};
+
+	/* 2.5GBASE-T; Linux's Generic PHY links it at 1000 Mb/s */
+	kowalski_phy_2g5: ethernet-phy@2 {
+		reg = <2>;
+	};
+};
+
+/* CPSW9G port 1: SGMII to the 1000BASE-T1 PHY */
+&main_cpsw0_port1 {
+	phy-handle = <&kowalski_phy_t1>;
+	phy-mode = "sgmii";
+	phys = <&cpsw0_phy_gmii_sel 1>;
+	phy-names = "mac";
+	status = "okay";
+};
+
+/* CPSW9G port 2: USXGMII to the 2.5G PHY */
+&main_cpsw0_port2 {
+	phy-handle = <&kowalski_phy_2g5>;
+	phy-mode = "usxgmii";
+	phys = <&cpsw0_phy_gmii_sel 2>;
+	phy-names = "mac";
+	status = "okay";
+};
+
+/*
+ * CAN transceivers. TI's EVM device tree gives mcu_mcan0 and mcu_mcan1
+ * a TCAN1042 each (transceiver0 and transceiver1) with an active-high
+ * standby line. A TJA1043 has an active-low STB_N and an EN pin, the
+ * same pins as TI's TCAN1043, so Linux's phy-can-transceiver driver
+ * drives it as "ti,tcan1043": it sets STB_N high and EN high (Normal
+ * mode) when the CAN link comes up, and both low when it goes down.
+ * The pins are kowalski.cfg's: wkup_gpio0 69 and 70 for mcu_mcan0,
+ * 2 and 3 for mcu_mcan1. ERR_N (wkup_gpio0 66 and 4) is not read by
+ * the Linux driver.
+ */
+&transceiver0 {
+	compatible = "ti,tcan1043";
+	standby-gpios = <&wkup_gpio0 69 1>;
+	enable-gpios = <&wkup_gpio0 70 0>;
+};
+
+&transceiver1 {
+	compatible = "ti,tcan1043";
+	standby-gpios = <&wkup_gpio0 2 1>;
+	enable-gpios = <&wkup_gpio0 3 0>;
+};
+
+/* mcu_mcan0 and mcu_mcan1 are on in TI's EVM device tree already. */
+&mcu_mcan0 {
+	status = "okay";
+};
+
+&mcu_mcan1 {
+	status = "okay";
+};
+
+/*
+ * wkup_i2c0: the board's I2C parts next to the EVM's PMIC (0x48) and
+ * board ID EEPROM (0x50).
+ */
+&wkup_i2c0 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	/* TMP1075: Linux's lm75 driver, a hwmon device */
+	temperature-sensor@4f {
+		compatible = "ti,tmp1075";
+		reg = <0x4f>;
+	};
+
+	/* 24C02: Linux's at24 driver, 256 bytes, 8-byte pages */
+	eeprom@51 {
+		compatible = "atmel,24c02";
+		reg = <0x51>;
+		pagesize = <8>;
+	};
+};

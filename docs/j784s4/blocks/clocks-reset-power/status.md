@@ -1,0 +1,284 @@
+<!-- SPDX-License-Identifier: GPL-2.0-or-later -->
+<!-- Generated; do not edit. -->
+# clocks-reset-power: status
+
+How far the model covers this block, measured against TI's J784S4 TRM (SPRUJ52), and the readings still to be made on real hardware. The terms used here (captured, documented behaviour, open reading, a reading's id, `-`) are explained under "Reading `status.md`" in [the blocks overview](../README.md).
+
+## Register coverage
+
+TRM sections: 5.1, 5.2, 5.3, 5.4, 5.4.8, 5.5
+
+| Registers | Not applicable | In scope | Modelled | Partly modelled | Stub | Missing | Captured |
+|---|---|---|---|---|---|---|---|
+| 2329 | 0 | 2329 | 1236 | 901 | 192 | 0 | 91.8 % |
+
+Captured = modelled fully or partly, of the registers in scope.
+
+## Open real-hardware readings (264)
+
+Places where the model rests on a value the TRM does not state outright; each waits for a reading on a real J784S4 (areas: clk, ctrl, sleep, vtm). Read: the addresses and registers to read. Model: the names and values the model uses.
+
+- `ctrl-8b4548b8`: read `0x43019008`, `0x68ef3490`, `0x4301900c`, `0xd172bc5a`, `0x43018174`, `0x000f0001`, `0x00060001`, `0x43000050`; model `POR_RST_ISO_DONE_Z = 1`, `SOC_WARMRST_ISO_DONE_Z = 1`
+- `ctrl-05d8b861`: read `0x43001008`, `0x68ef3490`, `0x4300100c`, `0xd172bc5a`, `0x4300101c`, `0x43001018`, `INTR_ENABLE`; model `INTR_ENABLED_STATUS_CLEAR`, `INTR_ENABLE`, `INTR_ENABLE_CLEAR`, `FAULT_CLEAR`
+- `ctrl-f5e03180`: read `0x43001008`, `0x68ef3490`, `0x4300100c`, `0xd172bc5a`, `0x43001014`, `0x43001030`, `0x43000014`, `0x43001010`; model `CTRL_MMR`, `LOCK_ERR`, `INTR_RAW_STATUS`, `KICK_ERR`
+- `ctrl-1f2f9813`: read `CP15`; model -
+- `ctrl-af156235`: read `0x02900000`, `0x10000`, `PCIE0`, `TDA4VH`; model -
+- `ctrl-22443d64`: read -; model -
+- `ctrl-7a5f4842`: read `0x43019008`, `0x68ef3490`, `0x4301900c`, `0xd172bc5a`, `0x43018110`, `0x43018210`, `0x0002807f`, `0x42080440`; model `WKUP_ESM0`, `PRG_PP_MCU`, `WKUP_PRG_MCU_3POKS0`, `PRG_POR`, `WKUP_PRG_MCU0`, `PRG_PP_MAIN`, `WKUP_PRG0`, `VDD_CORE`
+- `ctrl-25ca3aa7`: read `CLAIMREG_P7_R0`; model `CLAIMREG_P`
+- `ctrl-22bd88eb`: read `0x43018178`, `ISO_DONE_Z`, `SW_MAIN_POR`, `RST_STAT`, `MAIN_RST_DONE`; model `SW_MAIN_POR`, `SW_MAIN_WARMRST`, `POR_RST_CTRL`, `POR_RST_ISO_DONE_Z`, `RESET_REQ`
+- `ctrl-c0929b79`: read `ISO_DONE_Z`, `MCU_POR`; model `ISO_DONE_Z`
+- `ctrl-9327e42d`: read `0x43001008`, `0x68ef3490`, `0x4300100c`, `0xd172bc5a`, `0x43000050`, `0x01190b0b`, `0x00010000`; model `SYSTEM_RESET`, `WKUP_DMSC0`, `RESET_SRC_STAT`, `WARM_OUT_RST`
+- `ctrl-46d75cd0`: read `0x8400000a`, `0x84000012`, `0xffffffff`, `PSCI_FEATURES`, `SYSTEM_RESET2`, `NOT_SUPPORTED`; model `SYSTEM_RESET2`, `PSCI_FEATURES`, `NOT_SUPPORTED`, `SYSTEM_RESET`
+- `ctrl-e71edea5`: read `0x43019008`, `0x68ef3490`, `0x4301900c`, `0xd172bc5a`, `0x43018380`, `0x43018384`, `0x43018110`, `0x80000046`; model `ACTION_STAT`, `VDD_CORE`, `WKUP_ESM0`
+- `ctrl-f4901d31`: read `0x43000030`, `0x4300c2c0`, `0x00000000`, `0x00000103`, `0x00000001`, `WKUP_DEVSTAT`; model `POST_STAT`, `MCU_BOOTMODE[9:8]`, `POST_OPT`
+- `ctrl-e117dcfb`: read `0x43018004`, `0x00000100`; model `POR_STAT`, `SOC_POR`
+- `ctrl-1a4b6d2a`: read `0x43018170`, `0x000f0000`, `0x43018210`, `0x0002007f`, `0x43018200`, `0x00020007`, `POR_RST_CTRL`, `PRG_PP_MAIN_CTRL`; model `MMR_CFG1`, `POR_RST_CTRL`, `MAIN_WARM_RST_CTRL`, `MCU_WARM_RST_CTRL`, `PRG_PP_MCU`, `MAIN_CTRL`, `PMCTRL_SYS`, `MAIN_PLL`
+- `ctrl-578b20b9`: read `0x00105008`, `0x68ef3490`, `0x0010500c`, `0xd172bc5a`, `0x43019008`, `0x4301900c`, `0x00104200`, `0x00a10004`; model `SW_MAIN_POR`, `SW_MAIN_WARMRST`, `RESET_REQ`, `CTRL_MMR0`, `WKUP_CTRL_MMR0`, `MCU_CTRL_MMR0`, `MAIN2MCU_LVL_INTRTR0`, `MAIN2MCU_PLS_INTRTR0`
+- `ctrl-fe207d4c`: read `0x90000000`, `0x70000000`, `0x43018170`, `0x00060000`, `SW_MAIN_POR`; model `SW_MAIN_POR`
+- `ctrl-fd7ad2fd`: read `0x43019008`, `0x68ef3490`, `0x4301900c`, `0xd172bc5a`, `0x00a90008`, `0x00a9000c`, `0x00a90000`, `0x43018174`; model `RESET_REQ`, `SW_MAIN_WARMRST`, `CNTFID0`, `SW_MAIN_POR`
+- `ctrl-3aeac8fb`: read `0x43018170`, `0x000f0001`, `0x43018104`, `0x01000000`, `0x40f80464`, `0x00020000`, `0x42080404`, `0x40f80460`; model `MAIN_PORZ_LATCHED`, `MCU_R5FSS0`, `PORZ_TIMEOUT`, `WKUP_ESM0`, `MAIN_POR_TO_CTRL`
+- `ctrl-beecce0c`: read `0x43001008`, `0x68ef3490`, `0x4300100c`, `0xd172bc5a`, `0x43019008`, `0x4301900c`, `0x43000050`, `0x00000002`; model `POR_RST_ISO_DONE_Z = 1`, `SOC_WARMRST_ISO_DONE_Z = 1`
+- `ctrl-9fcd5a30`: read `0x43018104`, `0x43018170`, `0x000f0001`, `POR_RST_ISO_DONE_Z`, `H_SOC_POR`; model `MAIN_POR_TO_CTRL`, `TIMEOUT_PER`
+- `ctrl-5838a0a4`: read `0x43019008`, `0x68ef3490`, `0x4301900c`, `0xd172bc5a`, `0x43018174`, `0x000f0001`, `0x40f80460`, `0x000f0000`; model `MAIN_RESETZ_LATCHED`, `MCU_R5FSS0`, `RESET_REQ`, `SW_MAIN_WARMRST`, `MAIN_PORZ_LATCHED`
+- `ctrl-16017854`: read `0x43001008`, `0x68ef3490`, `0x4300100c`, `0xd172bc5a`, `0x43000050`, `0x01190b0b`, `0x00010000`, `0x00080000`; model `SYS_RESET`, `RESET_SRC_STAT`, `WARM_OUT_RST`, `WKUP_DMSC0`, `COLD_OUT_RST`
+- `ctrl-e750b90a`: read `0x43000050`, `0x43019008`, `0x68ef3490`, `0x4301900c`, `0xd172bc5a`, `0x4301817c`, `0x00060000`, `0x00010001`; model `SW_MCU_WARMRST`, `SYS_RESET`, `MCU_RESET`, `RESET_SRC_STAT`, `MCU_POR`
+- `ctrl-5159631e`: read `0x43018110`, `0x4301817C`, `POK_VDD_CORE_UV_CTRL`, `POK_TRIM`, `SW_WARMRST`, `MCU_WARM_RST_CTRL`; model `MCU_RESET`, `WKUP_CTRL_MMR0`, `MAIN_VDOM_CTRL`, `TEMP_DIODE_TRIM`, `POK_ISO`
+- `ctrl-858aacc0`: read `0x43018184`, `0x430181A4`, `0x42080400`, `WKUP_ESM0`, `VDD_CPU1_GLDTC_CTRL`, `THRESH_LO_SEL`; model `VDD_CPU1_GLDTC_STAT`, `WKUP_ESM0`
+- `ctrl-2fdeb3b9`: read `0x43018190`, `0x430181B0`, `THRESH_HI_SEL`, `VDD_CORE_GLDTC_CTRL`, `VDD_CORE_GLDTC_STAT`; model -
+- `ctrl-e9c231c0`: read `0x00105008`, `0x68ef3490`, `0x0010500c`, `0xd172bc5a`, `0x00104600`, `0x80000000`, `0x00104610`, `0x00958000`; model `IDLE_STAT`, `FORCE_TIMEOUT`, `TIMEOUT_EN`
+- `ctrl-a1d4f591`: read `0x43001008`, `0x68ef3490`, `0x4300100c`, `0xd172bc5a`, `0x43001014`, `0x43001100`, `0xffffffff`, `0x43001010`; model `CLAIMREG_P`, `CTRL_MMR`, `CTRL_MMR0`, `MCU_CTRL_MMR0`
+- `ctrl-0c8fbb51`: read `0x43014400`; model `SMS_WFI_STATUS`
+- `ctrl-04219d55`: read `0x43014300`; model `PM_PERMISSION`
+- `ctrl-2a07508f`: read `0x430180b0`; model `IO_VOLTAGE_STAT`, `MCU_FLASH`, `MCU_RGMII`, `MAIN_MMC0`, `MCU_GEN`, `MAIN_GEN`, `MAIN_MMC1`
+- `ctrl-d9fd6df2`: read `0x43000044`, `SW_MCU_WARMRST`; model `BOOT_PROGRESS`, `MCU_POR`
+- `ctrl-e0540e35`: read -; model `I2C0_CTRL`, `MCU_I2C0_CTRL`, `MCU_I2C1_CTRL`, `WKUP_I2C0_CTRL`, `HS_MCS_EN`, `SDIO1_CTRL`, `DRV_STR`, `USB0_PHY_CTRL`
+- `ctrl-c7d9a3ad`: read `0x40f04070`; model `MCU_I3C0_CTRL0`
+- `ctrl-d589062b`: read `0x001043f0`; model `CSI_RX_LOOPBACK`
+- `ctrl-830d3e38`: read `0x001046D0`, `0x001046d0`, `CC_FLUSH_CTRL4`; model `CC_FLUSH_CTRL`
+- `ctrl-e90f4f64`: read `0x00118090`; model `ACSPCIE0_CTRL`, `ACSPCIE1_CTRL`, `BANDGAP_OK`, `PWRDN0`
+- `ctrl-eebda96a`: read `0x43001018`, `0x4300101c`, `0x00000004`, `WKUP_CTRL_MMR0`, `INTR_ENABLE`, `KICK_ERR`, `INTR_ENABLE_CLEAR`; model `INTR_ENABLE`, `INTR_ENABLE_CLEAR`, `INTR_ENABLED_STATUS_CLEAR`
+- `ctrl-222be1d4`: read `0x40F09008`, `0x40F01010`, `0x40F01024`, `0x40F08100`, `BOARD_INIT_MODULE_CLOCK`, `KICK_ERR`, `LOCK_ERR`; model `CTRL_MMR`, `MCU_CTRL_MMR0`, `MCU_TIMER0_CLKSEL`, `BOARD_INIT_MODULE_CLOCK`, `SBL_S`
+- `ctrl-a09073f5`: read `0x43018178`, `0x00010001`, `0x43018174`, `0x00060000`, `SW_MAIN_WARMRST`; model `RST_STAT`, `MCU_RST_DONE`, `MAIN_RST_DONE`
+- `ctrl-b93b70d1`: read `0x43019008`, `0x68ef3490`, `0x4301900c`, `0xd172bc5a`, `0x43018174`, `0x000f0001`, `0x00060001`, `0x000f0000`; model `ISO_DONE_Z`, `MAIN_POR_TO_CTRL`, `RST_STAT`, `MAIN_RST_DONE`, `MCU_RESETSTAT`
+- `ctrl-de82cb2a`: read `0x00100120`, `0x001001A0`, `GICR_ISENABLER0`, `IPC_SET8`, `ICC_IAR1_EL1`, `IPC_CLR8`; model `IPC_CLR`
+- `ctrl-7d3efea9`: read `0x45830008`, `0x43018170`, `0x00060000`, `CC_COREPAC0_CORE1_CPU_PRIVID`, `SW_MAIN_POR`; model `COMPUTE_CLUSTERHP0_DMSC_PRIVID`, `DMSC_BOOT`
+- `ctrl-c4fe1706`: read `0x43001008`, `0x68ef3490`, `0x4300100c`, `0xd172bc5a`, `0x43019008`, `0x4301900c`, `0x43000050`, `0x01190b0b`; model `MCU_POR`, `MCU_RESET`, `SW_MCU_WARMRST`, `POR_RST_ISO_DONE_Z`, `SOC_WARMRST_ISO_DONE_Z`, `MAIN_POR_TO_CTRL`, `SW_MAIN_POR`, `SW_MAIN_WARMRST`
+- `ctrl-111e9bfb`: read `0x40F04040`, `0x40F06040`, `0x40F01024`, `MCU_CTRL_MMR0`, `FAULT_CLEAR`; model `FAULT_ADDRESS`
+- `ctrl-af6c4700`: read `0x00101028`, `0x0010102C`, `EL1`; model `FAULT_TYPE_STATUS`, `FAULT_NS`, `FAULT_TYPE`, `FAULT_ATTR_STATUS`
+- `ctrl-4772f61b`: read `0x43001008`, `0x68ef3490`, `0x4300100c`, `0xd172bc5a`, `0x43000030`, `0x43003100`, `0x00001000`, `0x43002030`; model `CLAIMREG_P`
+- `ctrl-1c2143ef`: read `0x43001008`, `0x68ef3490`, `0x4300100c`, `0xd172bc5a`, `0x68ef3491`, `0x00000001`, `0x00000000`; model -
+- `ctrl-467f8030`: read `0x43001008`, `0x4300100c`, `0xd172bc5a`, `0x68ef3490`; model `KICK1`, `KICK0`
+- `ctrl-e2529bf1`: read `0x43001008`, `0x43000014`, `0x43001010`, `WKUP_CTRL_MMR0`; model `LOCK_ERR`
+- `ctrl-f6d79606`: read `0x40F06040`, `0x40F04040`, `0x40F01010`, `0x40F01024`, `MCU_CTRL_MMR0`, `MCU_ENET_CTRL`; model `LOCK_ERR`, `FAULT_ADDRESS`
+- `ctrl-36da4e55`: read `0x00101008`, `0x00101018`, `0x00101010`, `0x00103100`, `0x00101100`, `CTRL_MMR0`, `INTR_ENABLE`, `CLAIMREG_P0_R0`; model -
+- `ctrl-dd6b7bfa`: read `0x43000030`, `0x43001008`, `0x68ef3490`, `0x4300100c`, `0xd172bc5a`, `WKUP_DEVSTAT`; model `CTRL_MMR0`, `MCU_CTRL_MMR0`, `WKUP_CTRL_MMR0`
+- `ctrl-46ca14d3`: read `0x43019008`, `0x68ef3490`, `0xd172bc5a`, `LOCK6_KICK0`; model `CTRL_MMR`
+- `ctrl-c6a6e42b`: read `0x43001008`, `0x43000030`, `0x43001010`, `0x43001024`, `0x00000030`, `0x68ef3490`, `0x4300100c`, `0xd172bc5a`; model `FAULT_ADDRESS`, `FAULT_TYPE_STATUS`
+- `ctrl-d02ba48d`: read `0x43019008`, `0x68ef3490`, `0x4301900c`, `0xd172bc5a`, `0x43018174`, `0x000f0001`, `0x00060001`, `0x43000050`; model `SOC_WARMRST_ISO_DONE_Z = 1`
+- `ctrl-7b210e1f`: read `0x00105008`, `0x68ef3490`, `0x0010500c`, `0xd172bc5a`, `0x43019008`, `0x4301900c`, `0x00104200`, `0x00a10004`; model `SW_MAIN_POR`, `SW_MAIN_WARMRST`, `RESET_REQ`, `CTRL_MMR0`, `WKUP_CTRL_MMR0`, `MCU_CTRL_MMR0`, `MAIN2MCU_LVL_INTRTR0`, `MAIN2MCU_PLS_INTRTR0`
+- `ctrl-8b7cd5ec`: read `0x43015008`, `0x68ef3490`, `0x4301500c`, `0xd172bc5a`, `0x43014080`, `0x00000000`, `0x00000020`, `0x00000030`; model `PMCTRL_SYS`, `J784S4_PMCTRL_SYS_PMIC_EN_WE`
+- `clk-89003f67`: read `0x00680098`, `0x8004`, `0x00688000`, `0x00689000`, `0x0068C000`, `0x0069A000`, `0x0069B000`, `0x0069C000`; model `MAIN_PLL0`, `HSDIV6`
+- `clk-06ad042d`: read `0x43009008`, `0x68ef3490`, `0x4300900c`, `0xd172bc5a`, `0x43008094`, `0x00000000`, `0x80000000`, `0x4301817c`; model `BYPASS_SW_OVRD = 1`, `OVRD = 1`, `BYP_WARM_RST = 1`
+- `clk-6bc2de42`: read `0x00400B44`, `MDCTL_81`, `RTI1`, `AUTO_OFF`, `CPU_OFF`, `CPU_ON`; model -
+- `clk-c8e0a6f6`: read `0x0068E000`, `PLL14`, `FREQ_CTRL0`; model `REF_DIV`, `PLL_EN`, `FREQ_CTRL0`, `DIV_CTRL`, `HFOSC0`
+- `clk-c82b3a1a`: read `0x1001F`, `0x10000`, `PLL14`, `MAIN_DCC4`, `CLKSRC1`, `SS_SPREAD`, `SS_CTRL`, `DSM_EN`; model `DSM_EN`, `MOD_DIV`, `WAVE_SEL`
+- `clk-31ea2b32`: read `0x00400200`, `0x00400A00`, `0x00400120`, `0x00400800`; model -
+- `clk-08b4298e`: read `0x00400200`, `0x00420200`, `0x0042020C`, `PSC0`, `BOLTON_PSC0`, `PDSTAT_0`; model `PSC0`, `BOLTON_PSC0`
+- `clk-f8d46307`: read `0x00400944`, `PSC0`, `MDSTAT_81`; model `SET_DEVICE`, `LPSC_A72`, `PSC0`, `AUTO_OFF`
+- `clk-f2bc339a`: read `PSC0`; model `SET_DEVICE`, `LPSC_A72`
+- `clk-3ab48ac8`: read `0x02820050`, `UART2`; model -
+- `clk-d228bf23`: read `0x00108004`, `0x00108000`, `OBSCLK1`, `SET_CLOCK_PARENT`; model `OBSCLK1_CTRL`, `CLK_SEL`, `CLKOUT_CTRL`, `PCIE_REFCLK`, `OUT_CLK_EN`, `DPI0_CLK_CTRL`, `EXT_CLKSEL`, `EDP0_CLK_CTRL`
+- `clk-cfb3cd0d`: read `0x43008064`, `0x010e`, `WKUP_USART_CLKSEL`, `GET_FREQ`; model `WKUP_USART_CLKSEL`, `WKUP_UART0`, `WKUP_PER_CLKSEL`, `PLL1`, `HSDIV3`, `HSDIV5`, `WKUP_GPIO_CLKSEL`, `MCU_SYSCLK0`
+- `clk-ce748d0d`: read `0x43018280`, `0x43018294`; model `MAIN_SYSCLK_CTRL`, `SYSCLK0_GATE`, `SYSCLK1_GATE`, `HFOSC1_CTRL`, `PD_C`, `BP_C`, `MAIN_SYSCLK0`, `HFOSC1`
+- `clk-e494a810`: read `0x43008050`, `0x40800400`, `0x40d00024`, `HFOSC0`, `WKUP_OSC0_XI`, `MCU_PLL_CLKSEL`, `MCU_ESM0`, `PLL0`; model `HFOSC0`, `CLKLOSS_SWTCH_EN`, `CLK_12M_RC`, `MCU_ESM0`
+- `clk-ed79bf84`: read `0x43009008`, `0x68ef3490`, `0x4300900c`, `0xd172bc5a`, `0x43008050`, `0x00000000`, `0x43019008`, `0x4301900c`; model `SW_MAIN_WARMRST`, `RESET_REQ`, `BYP_WARM_RST`, `MCU_PLL_CLKSEL[23]`, `MCU_RESET`, `SW_MCU_WARMRST`, `WKUP_DMSC0`, `MCU_PLL_CLKSEL`
+- `clk-8b2a6fcc`: read `0x43009008`, `0x68ef3490`, `0x4300900c`, `0xd172bc5a`, `0x43008094`, `0x00000000`, `0x80000000`, `0x43019008`; model `MCU_PLL_CLKSEL`, `MAIN_PLL`, `BYPASS_SW_OVRD`, `CLK_SEL`, `XREF_SEL`, `CLKLOSS_SWTCH_EN`, `BYP_WARM_RST`, `PLL1`
+- `clk-736e114c`: read `0x43005008`, `0x68ef3490`, `0x4300500c`, `0xd172bc5a`, `0x43004004`, `PMIC_POWER_EN1`, `PMCTRL_SYS`; model `PMIC_POWER_EN1`, `PMCTRL_SYS`, `PMIC_EN`, `MAIN_PWR_CTRL`, `PWR_EN`
+- `clk-4d41b353`: read `0x00680000`, `0x1000`, `0x40D00000`, `0x00680098`, `0x8004`, `0x00688030`, `0x00689030`, `0x0068C030`; model `HFOSC0`, `MAIN_PLL0`, `HSDIV6`, `HSDIV0`, `PLL8`
+- `clk-cd547254`: read `0x00680020`, `0x00681020`, `0x40D00020`, `0x40D01020`, `0x00018013`, `0x00018010`, `PLL0`, `PLL1`; model `BYPASS_EN`, `BYP_ON_LOCKLOSS`, `PLL_EN`, `CLK_POSTDIV_EN`, `DSM_EN`, `DAC_EN`
+- `clk-e758dd30`: read `0x00400800`, `0x00420800`, `0x42000800`, `PSC0`, `BOLTON_PSC0`, `WKUP_PSC0`; model `PSC0`, `BOLTON_PSC0`, `WKUP_PSC0`
+- `clk-97929231`: read `0x00400204`, `0x00400304`, `PSC0`, `PDSTAT_1`, `PDCTL_1`; model `NEXT = 1`
+- `clk-cd4e265d`: read `0x00400200`, `PSC0`; model `PSC0`
+- `clk-4206674a`: read `0x00420200`, `0x0042020C`, `0x00420300`, `0x0042030C`, `PDSTAT_0`, `PDCTL_0`; model `BOLTON_PSC0`, `PDSTAT_0`, `PDSTAT_3`, `PDCTL_0`
+- `clk-9a6a7fad`: read `0x0102`, `0x00108104`, `SET_CLOCK_PARENT`, `TIMER1_CLKSEL`; model `CTRL_MMR0`
+- `clk-d03cd6bd`: read `0x00108140`, `0x010e`, `TIMER16_CLKSEL`, `CTRL_MMR0`, `GET_FREQ`, `TIMER0`; model `TIMER16`, `TIMER18`, `TIMER_TCLK_CLK`, `MAIN_TIMER_CLKSEL_OUT16`, `TIMER0`
+- `clk-66fd97a0`: read `0x40F08050`, `0x010e`, `MCU_ENET_CLKSEL`, `GET_FREQ`; model `MCU_ENET_CLKSEL`, `CPTS_CLKSEL`, `MCU_CPSW0`, `CPTS_RFT_CLK`, `K3_PLL_CTRL_WRAP_WKUP_0_CHIP_DIV1_CLK_CLK2`, `MCU_SYSCLK0`, `MCU_R5FSS0_CORE0`, `CPU_CLK`
+- `clk-cb3d48cd`: read `0x0102`, `0x010e`, `0x40F08100`, `SET_CLOCK_PARENT`, `GET_FREQ`, `MCU_TIMER0_CLKSEL`, `MCU_TIMER0`, `HFOSC0`; model `MCU_TIMER`, `TIMER_TCLK_CLK`, `K3_PLL_CTRL_WRAP_WKUP_0_CHIP_DIV1_CLK_CLK4`, `MCU_SYSCLK0`
+- `clk-f2e6cb63`: read `0x00682084`, `GET_FREQ`, `PLL2`, `HSDIV1`, `HSDIV_CTRL1`; model -
+- `clk-4b8cbeb6`: read `0x0102`, `0x00108480`, `0x00109008`, `0x68ef3490`, `0x0010900c`, `0xd172bc5a`, `0x0103`, `MCAN0`; model `CTRL_MMR0`, `MCANSS_CCLK_CLK`, `MCU_MCAN0`, `PLL0`, `HSDIV4`, `PLL2`, `HSDIV3`, `HFOSC0`
+- `clk-5e95dac3`: read `0x0102`, `0x001080D0`, `0x40F08030`, `0x40F08034`, `0x40F081C0`, `0x40F08010`, `0x40F08080`, `0x00108400`; model `CTRL_MMR`, `GPMC_CLKSEL[1:0]`, `MCU_OSPI`, `LOOPCLK_SEL`, `MCU_USART_CLKSEL`, `MCU_CLKOUT0_CTRL`, `MCU_R5_CORE0_CLKSEL`
+- `clk-95a17043`: read `0x0102`, `0x00108000`, `0x43008000`, `0x001082E4`, `0x00108240`, `0x001080C0`, `0x001080F0`, `0x00108324`; model `CTRL_MMR`, `OBSCLK0_CTRL[4:0]`, `MCU_OBSCLK_CTRL[24]`, `AUDIO_REFCLK0`, `UFS0_CLKSEL[1:0]`, `VPAC_CLKSEL[0]`, `DSS_DISPC0_CLKSEL1[1:0]`, `CLKSEL2`
+- `clk-9aa3c598`: read `0x010e`, `GET_FREQ`, `OBSCLK0_CTRL`, `CLK_DIV`, `CLK_DIV_LD`, `OBSCLK0`; model `OBSCLK0_IN`, `MCU_OBSCLK0_IN`, `OBSCLK0_CTRL`, `MCU_OBSCLK_CTRL`, `CLK_DIV`, `MCU_OBSCLK_DIV_OUT0`, `CLK_SEL`
+- `clk-540c59bf`: read `0x0103`, `SET_CLOCK_PARENT`, `GET_CLOCK_PARENT`; model `VPAC_CLKSEL`, `VPAC0`, `VPAC1`, `MAIN_CLK`, `SET_CLOCK_PARENT`
+- `clk-50de9fea`: read `0x0010832C`, `CLKSEL3`, `GET_CLOCK_PARENT`; model `DPI0_EXT_CLKSEL_OUT0`, `DSS_DISPC0_CLKSEL3`, `CLKSEL3`, `MAIN_PLL19`, `SET_CLOCK_PARENT`, `CLKSEL2`
+- `clk-de6d1199`: read `0x00108030`, `0x00680098`, `0x8004`, `GTC_CLKSEL`, `PLL0`, `HSDIV_CTRL6`, `GET_FREQ`; model `GTC_CLKSEL`, `MAIN_PLL0_HSDIV6_CLKOUT`, `PLL0`, `HSDIV6`
+- `clk-6d481a66`: read `KICK0`, `KICK1`, `OBSCLK0`; model `BYPASS_EN`, `BYP_ON_LOCKLOSS`, `HSDIV_CTRL`, `CLKOUT_EN`
+- `clk-e59563b2`: read `0x0068E000`, `0x68EF3490`, `0xD172BC5A`, `0x8003`, `0x00810000`, `0x0068E020`, `PLL14`, `HSDIV_CTRL0`; model `INTL_BYP_EN`, `HSDIV0`, `HSDIV5`, `POST_DIV1`, `POST_DIV2`, `PLL_EN`
+- `clk-165ebc76`: read `0x00680098`, `GTC0`, `SET_FREQ`, `MAIN_PLL0`, `HSDIV_CTRL6`; model `SET_FREQ`, `ALLOW_FREQ_CHANGE`
+- `clk-487330f7`: read `0x00690030`, `SET_FREQ`, `FREQ_CTRL0`, `PLL16`, `HSDIV_CTRL0`; model `SET_FREQ`
+- `clk-a48ae8d7`: read `0x00680090`, `0x8031`, `SET_FREQ`, `MCAN0`, `MAIN_PLL0`, `HSDIV_CTRL4`, `GET_FREQ`; model `SET_FREQ`
+- `clk-6a9d39a7`: read `SET_DEVICE`, `SET_FREQ`, `GET_FREQ`; model `SET_FREQ`, `ALLOW_FREQ_CHANGE`
+- `clk-7e7de758`: read -; model `GET_FREQ`
+- `clk-d4d83e47`: read `0x0103`, `GET_CLOCK_PARENT`; model `MMCSD1`, `XIN_CLK`, `MCU_CPSW0`, `CPTS_RFT_CLK`
+- `clk-ccb95972`: read `0x2210000`, `0x00400944`, `0x00400B44`, `RTI1`, `PSC0`, `MDSTAT_81`, `MDCTL_81`; model `PSC0`, `CPU_OFF`
+- `clk-431002f6`: read `0x004008B4`, `UART8`, `PSC0`, `UART4`, `AUTO_OFF`, `MDSTAT_45`; model `AUTO_OFF`, `GET_DEVICE`
+- `clk-48056219`: read `SET_FREQ`, `GET_FREQ`, `TIMER8`, `EXT_REFCLK1`; model `SET_FREQ`, `BOARD0`, `EXT_REFCLK1_OUT`, `GET_FREQ`
+- `clk-60aeaac3`: read `0x0068E000`, `0x0068E010`, `0x68EF3490`, `0x0068E014`, `0xD172BC5A`, `0x0068E060`, `0x000285A3`, `0x00020000`; model `PLL_CFG`, `CAL_CTRL`
+- `clk-c014c64c`: read `0x0068E000`, `0x0068E010`, `0x68EF3490`, `0x0068E014`, `0xD172BC5A`, `0x0068E020`, `0x0068E024`, `0x0068E030`; model `REF_DIV`, `PLL_EN`, `FREQ_CTRL0`, `FREQ_CTRL1`, `DIV_CTRL`, `HFOSC0`, `MAIN_PLL`, `MCU_PLL_CLKSEL`
+- `clk-e0494de1`: read `0x0068e010`, `0x68ef3490`, `0x0068e014`, `0xd172bc5a`, `0x00700404`, `0x4000`, `0x00700400`, `0x0068e020`; model `ESM0`, `MCU_ESM0`, `PLL_EN`
+- `clk-ba7924a2`: read `0x0068e024`, `HFOSC0`, `WKUP_OSC0_XI`, `PLL14`; model `HFOSC0`, `CLK_12M_RC`, `PLL_EN`
+- `clk-6be68793`: read `0x0068E000`, `0x1001F`, `PLL14`, `MAIN_DCC4`, `CLKSRC1`, `SS_SPREAD`, `SS_CTRL`, `DSM_EN`; model `DSM_EN`
+- `clk-d9d789df`: read `0x10000`, `0x0001F`, `0x1001F`, `PLL14`, `SS_CTRL`, `SS_SPREAD`; model `SS_SPREAD`, `MOD_DIV`, `WAVE_SEL`
+- `clk-2c4eaf2c`: read `0x0068E000`, `0x0068E010`, `0x68EF3490`, `0x0068E014`, `0xD172BC5A`, `0x0068E020`, `0x0068E024`, `PLL14`; model `PLL_CFG`, `PLL_EN`, `HFOSC0`
+- `clk-7f74ba7b`: read `0x00680064`, `0x00680060`, `PLL0`, `CAL_STAT`, `CAL_CTRL`, `CAL_OUT`; model `PLL_CFG`, `CAL_STAT`, `CAL_LOCK`, `PLL_EN`, `CAL_CTRL`, `CAL_EN`, `LOCK_CNT`, `CAL_OUT`
+- `clk-80a30459`: read `0x00693008`, `0x00693088`, `0x00693010`, `0x68EF3490`, `0x00693014`, `0xD172BC5A`, `0x8003`, `PLL19`; model `HSDIV_CTRL`, `HSDIV_PRSNT`
+- `clk-af554f42`: read `0x40d00010`, `0x68ef3490`, `0xd172bc5a`, `PLL0`, `LOCKKEY0`; model `PLL_CFG`, `LOCKKEY0`
+- `clk-470fa38b`: read `0x0068e010`, `0x68ef3490`, `0x0068e014`, `0xd172bc5a`, `0x0068e080`, `0x8005`, `0x43019008`, `0x4301900c`; model `PLL_CFG`, `LOCKKEY0`
+- `clk-5e80f3ec`: read `0x00410100`, `0x42010100`, `0x00410118`, `0x8000`, `PLLDIV1`; model `PLLCTRL0`, `WKUP_PLLCTRL0`, `PLLDIV1`, `PLLDIV2`
+- `clk-5c3cbd3b`: read `0x00410100`; model `PLLDIV3`, `PLLDIV4`, `PLLCTRL0`, `WKUP_PLLCTRL0`
+- `clk-74997060`: read `0x00410100`, `SYSCLK0`, `MAIN_SYSCLK0`, `OBSCLK0`, `HFOSC0`; model `PLLEN = 1`
+- `clk-899c10ef`: read `0x00410000`, `0x42010000`; model `PLLCTRL0`, `WKUP_PLLCTRL0`
+- `clk-5d581871`: read `0x4201011C`, `0x8001`, `0x42010144`, `0x42010138`, `0x4201013C`, `PLLDIV1`, `MAIN_SYSCLK0`, `MCU_SYSCLK0`; model `PLLCTRL0`, `WKUP_PLLCTRL0`
+- `clk-2998a4d5`: read `0x42010100`, `0x42010118`, `0x4201011C`, `0x42010138`, `0x4201013C`, `0x42010140`; model `PLLDIV2 = 0`
+- `clk-e97ce3ff`: read `0x00420304`, `0x00420A24`, `0x00420120`, `0x00420824`, `BOLTON_PSC0`, `PDCTL_1`, `MDCTL_9`, `MDSTAT_9`; model -
+- `clk-880a1c30`: read `0x00400800`, `PSC0`, `MDSTAT_0`; model -
+- `clk-ecc30868`: read `0x00400A2C`, `0x00400120`, `0x0040082C`, `TIMER8`, `MDCTL_11`, `MDSTAT_11`; model -
+- `clk-988701e5`: read `0x00400B40`, `0x00400940`, `MDCTL_80`, `MDSTAT_80`; model `PSC0`, `A72SS0_CORE0`
+- `clk-87fe8543`: read `0x02100110`, `0x00400AA4`, `0x00400120`, `0x00400128`, `0x004008A4`, `MCSPI0`, `MDCTL_41`, `MDSTAT_41`; model -
+- `clk-575f3e93`: read `0x00420300`, `0x00420120`, `0x00420200`, `DDR3`, `PDCTL_0`, `PDSTAT_0`; model `BOLTON_PSC0`, `GP_C`, `PD_DDR3`
+- `clk-3a5168cb`: read -; model -
+- `clk-7708a598`: read `0x00400A2C`, `0x0040082C`, `0x00400120`, `0x00400128`, `TIMER8`; model -
+- `clk-830b8375`: read `0x00420010`, `0x00400010`, `0xff00`, `BOLTON_PSC0`, `PSC0`; model `IO_ANA_CTL`, `EF_SMRFLEX`
+- `clk-d7e2f0fe`: read `0x00400014`, `0x42000014`, `0x00420014`; model `EF_SMRFLEX`, `PSC0`, `WKUP_PSC0`, `BOLTON_PSC0`
+- `clk-ae2f5c4f`: read `0x00400400`, `0x42000400`, `0x00420400`; model `PDCFG_0`, `PSC0`, `WKUP_PSC0`, `GP_C`, `PD_WKUP`, `BOLTON_PSC0`
+- `clk-78e2991c`: read `0x00420400`; model `BOLTON_PSC0`, `PDCFG_0`, `PDCFG_3`
+- `clk-41682d72`: read `0x004007B8`, `0x00400600`, `0x004007FC`, `MDCFG_110`, `MDCFG_127`; model `PSC0`
+- `clk-fcf5cfb6`: read `0x00400200`, `0x00400800`, `0x00400A00`, `0x42000200`, `0x42000800`, `0x42000A00`, `PSC0`, `PDSTAT_0`; model `MDCTL_0 = 3`
+- `clk-c889a776`: read `0x42000204`, `0x4200084C`, `0x42000A4C`, `PDSTAT_1`, `MDSTAT_19`, `MDCTL_19`; model `MDCTL_19 = 3`
+- `clk-030b8fea`: read `0x00680098`, `0x8004`, `0x00688030`, `0x00688080`, `0x00689030`, `0x00689080`, `0x0068C030`, `0x0068C080`; model `MAIN_PLL0`, `HSDIV6`
+- `clk-8e7d2393`: read `0x00109108`, `0x00108120`, `0x0010A120`, `CTRL_MMR0`, `KICK0`, `KICK1`, `CLAIMREG_P2_R2`, `TIMER8_CLKSEL`; model `TIMER8_CLKSEL`, `CTRL_MMR0`, `CLAIMREG_P2_R2`
+- `clk-1284f135`: read `SET_FREQ`, `GET_FREQ`; model `GET_FREQ`, `BOARD0`, `DEV_GTC0_GTC_CLK_PARENT_BOARD_0_EXT_REFCLK1_OUT`, `SET_FREQ`
+- `vtm-01915890`: read `STEP_ID_EN`; model -
+- `vtm-97e60da9`: read -; model -
+- `vtm-fbddfedf`: read -; model -
+- `vtm-7d1b25d7`: read `0x40200044`; model `MEM_INIT_DONE`, `SMPL_CLK`
+- `vtm-74e9f25b`: read `MCU_ADC0_AIN0`; model -
+- `vtm-c3aa5ea1`: read `VDDA_ADC`; model `VDDA_ADC`
+- `vtm-5e2ff423`: read -; model -
+- `vtm-2bc5e0c9`: read `0x40F040B0`, `0x00104160`, `0x402000E4`, `ADC0`, `CTRL_MMR0`, `EPWM0`, `FIFO0WC`; model `MCU_ADC`, `TRIG_SEL`, `CTRL_MMR0`, `SOCA_SEL`, `SOCB_SEL`
+- `vtm-48fcefeb`: read `0x42050010`, `0x42050300`, `0x42040308`, `ANY_MAXT_OUTRG_ALERT_EN`, `THR0`, `MAXT_OUTRG_EN`; model `TMPSENS_STAT`, `MAXT_OUTRG_ALERT`, `THR0`
+- `vtm-52483632`: read `0x4204010c`, `0x30000`, `0x42040108`, `LT_TH0_EN`, `TH0`; model `LT_TH0`
+- `vtm-198a648f`: read `0x42040100`, `0x42040120`, `0x42040140`; model `VD_DEVINFO_2[12]`, `AVS0_SUP`, `VD_OPPVID_2`, `OPP_1`
+- `vtm-26789f5f`: read `0x42050008`, `0x42050020`, `0x42050304`; model `CLK_CTRL`, `TSENS_CLK_DIV`, `SAMPLE_CTRL`, `TMPSENS_TRIM`
+- `vtm-94495393`: read `0x42050008`, `SAMPLE_CTRL`; model `CLK_CTRL`, `TSENS_CLK_SEL`
+- `vtm-bd7debb7`: read `MCU_ADC`; model `VDDA_ADC`
+- `vtm-28d6eb93`: read `0x40200044`; model `MEM_INIT_DONE`, `SMPL_CLK`
+- `vtm-fc32122a`: read `0x40F040B0`, `0x40200100`, `MCU_ADC0_AIN0`; model -
+- `vtm-b855e50e`: read `MCU_ADC0_AIN0`; model -
+- `vtm-758f90ff`: read `0x40200024`, `IRQ_STATUS_RAW`; model `MCU_ADC`
+- `vtm-35277208`: read `0x40200000`, `0x40200040`, `0x40200064`, `0x40200068`, `0x40200054`, `0x40200024`, `MCU_ADC0`, `END_OF_SEQUENCE`; model `MCU_ADC`
+- `vtm-72fecffb`: read `0x40200024`, `0x40200100`, `0x40200028`, `0x402000E4`, `MCU_ADC0`, `IRQ_STATUS_RAW`, `FIFO0WC`; model `MODULE_ENABLE = 0`
+- `vtm-595e9de1`: read `0x40200054`, `0x402000e4`, `0x40208100`, `FIFO0`, `FIFO0WC`, `FIFO0DATA`; model `MCU_ADC0`, `FIFO_DMA_DATA0`, `FIFO_DMA_DATA1`, `FIFO0DATA`, `FIFO1DATA`
+- `vtm-a8fe8058`: read `0x4020004c`, `0x40200058`, `0x40200034`, `0x4020005C`, `0x40200060`; model `MCU_ADC0`
+- `vtm-f9e71e6c`: read `MCU_ADC0`, `FIFO0`; model `MCU_ADC`, `SMPL_CLK`
+- `vtm-209ac6c8`: read `MCU_ADC0_REFP`, `MCU_ADC1_REFP`, `VDDA_ADC`; model `MCU_ADC`, `VDDA_ADC`
+- `vtm-3a46f898`: read `0x43019008`, `0x68ef3490`, `0x4301900c`, `0xd172bc5a`, `0x43018110`, `0x80000046`, `0x43018210`, `0x0002807f`; model `WKUP_ESM0`, `VDD_CORE`, `VDDR_MCU`, `VDDA_PMIC_IN`
+- `vtm-8c899696`: read `0x43018110`, `CTRL_MMR`, `POK_VDD_CORE_UV_CTRL`; model `POK_TRIM`
+- `vtm-7fc10aaf`: read `POK_TRIM`, `HYST_EN`; model `HYST_EN`
+- `vtm-6c943516`: read `0x43018120`, `0x80000080`, `VDD_CORE`; model `OVER_VOLT_DET`
+- `vtm-706814df`: read `0x42080440`, `WKUP_ESM0`; model `WKUP_ESM0`
+- `vtm-5fc7dd7c`: read `0x43018190`, `0xc0042121`, `0x430181b0`, `VDD_CORE`, `TPS6594`; model `LP_FILTER_SEL`, `THRESH_HI`, `THRESH_LO`
+- `vtm-078cebbc`: read `VDDSHV0_MCU`; model `VDDSHV0_MCU`, `VDDSHV_WKUP_GEN`, `VDD_MON3P3`
+- `vtm-bedd280f`: read `CAP_VDDS0_MCU`; model `CAP_VDDS0_MCU`, `VMON_CAP_MCU_GEN`
+- `vtm-92d81285`: read `VMON1_ER_VSYS`; model `VMON1_ER_VSYS`
+- `vtm-ece05338`: read `0x42040100`, `0x42040120`, `0x42040140`, `TPS62873`; model `VD_DEVINFO_2[12]`, `AVS0_SUP`, `VD_OPPVID_2`, `OPP_1`, `OPP_0`, `OPP_2`, `OPP_3`, `VD_DEVINFO_0`
+- `vtm-ba7afb94`: read `0x42050008`, `0x42050020`, `0x42050304`; model `CLK_CTRL`, `TSENS_CLK_DIV`, `SAMPLE_CTRL`, `TMPSENS_TRIM`
+- `vtm-555261e8`: read `0x40F040B0`, `0x40200100`, `MCU_TIMER4`, `ADC0`, `HW_MAP`, `FIFO0WC`; model `TRIG_SEL`, `MCU_TIMER4`
+- `vtm-e4f56a84`: read `0x40F040B0`, `0x00104160`, `0x0300003a`, `0x402000E4`, `ADC0`, `HW_MAP`, `EPWM0`, `CTRL_MMR0`; model `MCU_ADC`, `TRIG_SEL`, `CTRL_MMR0`, `SOCA_SEL`, `SOCB_SEL`
+- `vtm-b2fcf168`: read `0x42110070`, `0x40F040B0`, `MCU_ADC0_AIN0`, `WKUP_GPIO0`, `IN_DATA45`; model `GPI_MODE_EN = 0`
+- `vtm-3025fbc6`: read `0x42040100`, `0x42040120`, `0x42040140`; model `VD_DEVINFO`, `VD_MAP`, `VDD_CPU_AVS`
+- `vtm-3ce3dc79`: read `0x42040308`; model `TMPSENS_STAT`, `VD_MAP`
+- `vtm-f58fee77`: read `0x42040234`, `0x42050010`, `MCU_RESET`; model `MCU_RESET`, `SW_MCU_WARMRST`
+- `vtm-f298e72b`: read `0x42050010`, `0x42050300`, `0x42040308`, `ANY_MAXT_OUTRG_ALERT_EN`, `THR0`, `MAXT_OUTRG_EN`; model `TMPSENS_STAT`, `MAXT_OUTRG_ALERT`, `THR0`, `THERM_MAXTEMP_OUTRANGE_ALERT`
+- `vtm-32ec9aea`: read `0x42040308`, `DATA_OUT`, `THR0`, `MAXT_OUTRG_EN`, `ANY_MAXT_OUTRG_ALERT_EN`; model `MAXT_OUTRG_ALERT_THR`
+- `vtm-46117950`: read `0x42040308`; model `TMPSENS_STAT`, `DATA_OUT`
+- `vtm-658462c9`: read `0x42050020`, `0x42050008`, `0x42050300`, `SAMPLE_CTRL`, `CLK_CTRL`, `SAMPLE_PER_CNT`, `TSENS_CLK_DIV`; model `SAMPLE_PER_CNT`, `TSENS_CLK_DIV`, `DATA_OUT`
+- `vtm-d06ab996`: read `0x4204010c`, `0x30000`, `0x42040108`, `LT_TH0_EN`, `TH0`; model `LT_TH0`
+- `vtm-48a00615`: read `0x42040254`, `0x42040248`, `0x42040244`, `LT_TH0`, `TH0`; model `GT_TH1`, `GT_TH2`, `LT_TH0`
+- `vtm-6b442691`: read `HI_MID_EN`, `HI_MID_SEL`, `FIFO0DATA`; model -
+- `vtm-b7c2b332`: read `HI_MID_SEL`; model -
+- `vtm-adc11f4f`: read `STEP_ID_EN`; model -
+- `vtm-45a88da2`: read -; model -
+- `vtm-7dd7d632`: read `FIFO0WC`, `IRQ_STATUS_RAW`; model `PD = 1`
+- `vtm-6a584aad`: read `0x42050300`; model -
+- `vtm-64257f5a`: read `0x42040004`; model `DEVINFO_PWR0[19:16]`, `VTM_VD_MAP`, `VD_WKUP`
+- `vtm-c5a552b4`: read `0x42040100`, `0x42040120`, `0x42040140`; model `VD_DEVINFO`, `VD_MAP`
+- `vtm-1a6ac534`: read `0x42040140`, `0x42040144`; model `AVS0_SUP = 1`
+- `vtm-2dfcb225`: read `0x42050300`; model `DATA_VALID`
+- `vtm-cd55b380`: read `0x42050300`, `0x42040308`, `ANY_MAXT_OUTRG_ALERT_EN`, `THR0`, `MAXT_OUTRG_EN`; model `TMPSENS_STAT`, `MAXT_OUTRG_ALERT`, `THR0`
+- `vtm-bfd564ff`: read `0x42040234`, `0x42050010`, `MCU_RESET`; model `VD_EVT_SEL`, `MISC_CTRL`
+- `vtm-ad0df518`: read `0x40200024`, `0x40200028`, `0x4020002c`; model `IRQ_STATUS`
+- `vtm-44d72dfb`: read `0x40200000`, `0x40200100`, `STEP_ID_EN`; model -
+- `vtm-b26eb6bb`: read `0x40200024`, `FIFO0THRESHOLD`; model -
+- `vtm-83803b50`: read `0x402000e4`; model -
+- `vtm-9b783652`: read `AIN2`, `AIN5`, `DIFF_CNTRL`; model -
+- `vtm-3330aa74`: read `0x40200040`, `0x402000e4`, `0x40200024`; model `PD = 1`
+- `vtm-934ad3d4`: read `0x43018110`, `0x80000046`, `0x42080440`, `PRG_PP_MAIN`, `WKUP_ESM0`; model `POK_TRIM`, `OVER_VOLT_DET`
+- `vtm-65cab651`: read `0x42810008`, `0x42810180`, `0x42810080`, `0x42810014`, `0x0000000a`, `0x42810040`, `0x42810140`, `ECC_CHECK`; model `FORCE_SE`
+- `sleep-79ee3c43`: read -; model -
+- `sleep-c93a20a0`: read `SAFETY_CAPT_SIGNATURE`; model -
+- `sleep-18e4f772`: read `0x049001FC`, `DSS_DSI1`, `ID_REG`, `AM69`; model -
+- `sleep-5ac05de6`: read `VOUT0`, `VOUT1`; model `DPI0`, `DPI1`
+- `sleep-e1b1313f`: read `0x43005008`, `0x68ef3490`, `0x4300500c`, `0xd172bc5a`, `0x43004008`, `0x10000`, `MCU_PWR_CTRL`, `WAKE_EN`; model `PMIC_WAKE0`, `PMIC_WAKE1`, `MAIN_PWR_CTRL`, `WAKE_EN`, `MCU_PWR_CTRL`
+- `sleep-4d82e02f`: read `0x0306`, `MCU_MCAN0_RX`, `IO_ONLY_PLUS_DDR`, `TISCI_MSG_LPM_WAKE_REASON`; model `PMIC_WAKE`, `IO_ONLY_PLUS_DDR`, `PMCTRL_IO`, `GLOBAL_WUEN`, `IO_ISO_CTRL`, `MCU_IO`, `PMCTRL_IO_0`, `MAIN_IO`
+- `sleep-a28f8592`: read `0x4301C0BC`, `0x20050180`, `0x43014084`, `0x43014088`, `0x4301831c`, `IO_ONLY_PLUS_DDR`, `MCU_MCAN0_RX`, `SOC_OFF`; model `ENTER_SLEEP`, `IO_ONLY_PLUS_DDR`, `IO_ISO_CTRL`, `GLOBAL_WUEN`, `PMCTRL_IO_0`, `PMCTRL_IO_1`, `MCU_GEN_WAKE_CTRL`, `SOC_OFF`
+- `sleep-8bc80c4e`: read `0x4301C0BC`, `0x60050180`, `0x08214007`, `IO_ONLY_PLUS_DDR`, `MCU_MCAN0_RX`; model `IO_ONLY_PLUS_DDR`, `WKUP_EN`, `WKUP_EVT`
+- `sleep-d13e88eb`: read `0x43015008`, `0x68ef3490`, `0x4301500c`, `0xd172bc5a`, `0x43014084`, `WUCLK_CTRL`; model `PMCTRL_IO_0`, `IO_ISO_STATUS`, `IO_ISO_CTRL`, `WUCLK_STATUS`, `WUCLK_CTRL`, `ISOCLK_STATUS`, `ISOCLK_OVRD`, `IO_ON_STATUS`
+- `sleep-aaa269fe`: read `0x43019008`, `0x68ef3490`, `0x4301900c`, `0xd172bc5a`, `0x43018310`, `0x55555554`, `0x55555555`, `0x43018318`; model `MW_LOAD_EN = 0`
+- `sleep-5cb8e9c9`: read `0x43019008`, `0x68ef3490`, `0x4301900c`, `0xd172bc5a`, `0x43018300`, `0x55555554`, `0x55555555`, `0x43018308`; model `MW_LOAD_EN = 0`
+- `sleep-35b67212`: read `0x01900014`, `0x40F80400`, `GICR_WAKER`, `GICD_ISPENDR`; model `GICR_WAKER`, `ICC_PMR`
+- `sleep-9159e489`: read `0x0A000018`, `0x0A000000`; model `KEEP_ALIVE`
+- `sleep-de6ae2eb`: read `0x0A000034`, `0x0A000010`, `0x0A000070`, `MAILBOX_INT_MASK`, `HPD_STATE`; model `APB_INT_STATUS`, `MAILBOX_INT_STATUS`, `MAILBOX_INT_MASK`, `SW_EVENTS0`
+- `sleep-270d5b41`: read `0x0A000010`, `0x0A003068`, `DP_VB_ID`; model `GENERAL_REGISTER_READ`, `DPTX_WRITE_REGISTER`, `DPTX_WRITE_FIELD`
+- `sleep-2973846c`: read `0x0A000010`, `0x0A000014`, `0x0A00000C`, `0x0A000018`; model `GENERAL_MAIN_CONTROL`, `KEEP_ALIVE`
+- `sleep-d968ed21`: read `0x0A000010`, `0x0A000014`; model `DPTX_HPD_STATE`, `DPTX_READ_EVENT`
+- `sleep-462d288e`: read `0x0A000010`, `0x0A000014`, `0x0A00000C`; model `DPTX_READ_DPCD`, `DPTX_WRITE_DPCD`, `DPTX_GET_EDID`
+- `sleep-dbc86c6d`: read `0x0A00001C`, `0x0A000020`, `0x0A000024`, `0x0A000028`, `0x0A000000`, `0x0A000018`; model `APB_CTRL = 8`, `APB_CTRL = 0`
+- `sleep-277fe9ab`: read `0x0A000000`, `0x0A000010`, `0x0A000008`; model `MAILBOX_FULL`
+- `sleep-7b82da19`: read `0x04F40004`, `0x0A010000`, `0x0A0000A0`, `CDNS_DID`; model `DPTX_IPCFG`, `APB_SECURE_REG_BLOCK_EN`
+- `sleep-222828a3`: read `0x0A000B00`, `0x2000`, `0x0A003010`, `0x20000`, `0x0A010000`, `BND_HSYNC2VSYNC`, `MSA_MISC`; model `CDNS_SOURCE_VIDEO_IF`, `CDNS_DPTX_STREAM`
+- `sleep-64cdb474`: read `0x0A000018`, `0x04F48018`; model `KEEP_ALIVE_S`, `KEEP_ALIVE_P`
+- `sleep-682f0e87`: read `0x0A000000`, `0x04F48010`, `0x04F48008`, `APB_CTRL_P`, `MAILBOX0_WR_DATA_S`; model `MAILBOX_FULL_ADDR_S`, `MAILBOX_INT_STATUS_S`, `MAILBOX_FULL_INT_STATUS`, `MAILBOX_EMPTY_ADDR_S`
+- `sleep-1d6c4064`: read `0x0A030B0C`, `0x0A030B04`, `ASF_INT_TEST`; model `ASF_INT_STATUS`, `ASF_INT_RAW_STATUS`
+- `sleep-07c14bc2`: read `0x0A030B0C`, `0x0A030B04`; model `ASF_INT_TEST`, `ENC_ASF_INT_TEST`
+- `sleep-785d8e6f`: read `0x0A030F00`; model `ENC_ASF_INT_STAT_P`, `ENC_ASF_INT_TEST_P`, `ENC_ASF_INT_CLR_P`
+- `sleep-df51ddab`: read `0x0A030F04`, `0x0A030F30`, `0x0A030F00`, `ENC_ASF_INT_MASK_P`, `ESM0`; model `ENC_ASF_INT_STAT_P`, `ASF_CSR_ERR`
+- `sleep-674ec22d`: read `0x0A030B08`, `0x04F40014`, `ASF_INT_MASK`, `DPTX_VIF_SECURE_MODE_CFG`; model `DSS_EDP0`, `INTG_CFG_VP`
+- `sleep-68eadfed`: read -; model -
+- `sleep-c4cf4ee3`: read `0x04A00030`, `0x04A00028`, `0x04A0002C`; model `DISPC_FUNC_IRQ`, `DISPC_IRQSTATUS`, `DISPC_IRQSTATUS_RAW`
+- `sleep-f8a5eac7`: read `0x04A00068`, `0x04A00028`, `VP_IRQENABLE_0`, `VP1`; model `VID_IRQSTATUS`, `DISPC_IRQSTATUS_RAW`, `VID_IRQENABLE`, `DISPC_IRQSTATUS`
+- `sleep-1cd4dba2`: read `0x04A000F0`, `0x04A000F4`; model `GLOBAL_DMA_THREADSIZESTATUS`
+- `sleep-4012959b`: read `VP1`, `DELTA_LPP`, `VPVSYNC_ODD`; model `VP_SIZE_SCREEN`, `DELTA_LPP`
+- `sleep-e0584372`: read `VP_IRQSTATUS`; model `DSS0`
+- `sleep-9b22ce44`: read `0x04A80044`, `VP1`; model `VP_LINE_NUMBER`
+- `sleep-690bea98`: read `0x04A80004`, `VP1`; model -
+- `sleep-aa5f809f`: read `0x04A502BC`, `0x04A000A0`, `0x04A50038`; model `BUF_SIZE_STATUS`, `DISPC_GLOBAL_BUFFER`, `DMA_BUFSIZE`, `GLOBAL_BUFFER`
+- `sleep-da5f8e52`: read `0x04A70008`, `0x04A00008`, `0x04A00020`; model -
+- `sleep-0aed6ee2`: read `0x04A00028`, `0x04A00030`, `0x04A00008`; model -
+- `sleep-f3c5a8ee`: read `0x04A80004`, `VP1`; model -
+- `sleep-d571c683`: read `0x01900014`, `EL3`, `GICR_WAKER`; model `GICR_WAKER`
+- `sleep-8c8fff43`: read `0x4301d008`, `0x68ef3490`, `0x4301d00c`, `0xd172bc5a`, `0x4301c0bc`, `0x20050180`, `0x60050180`, `0x00050180`; model `WKUP_EN = 0`
+- `sleep-7c43b6e5`: read `0xC4000001`, `0x00010000`; model `CPU_SUSPEND`, `BL31`, `EL3`, `AFFINITY_INFO`
+- `sleep-4e25d978`: read -; model `SOC_OFF`
+- `sleep-22c2ef9c`: read `TISCI_MSG_QUERY_FW_CAPS`; model -
+- `sleep-2f1cf43c`: read `PREPARE_SLEEP`; model -
+- `sleep-bfaab752`: read `TISCI_MSG_LPM_WAKE_REASON`; model -
+- `sleep-69cfba1b`: read `BL31`; model `LPM_GET_NEXT_SYS_MODE`
+- `sleep-99a15b88`: read -; model -
+- `sleep-350d1c2c`: read `IO_ISO_CTRL`; model -
+- `sleep-6c1e8b24`: read `SW15`; model `GPIO4`
+- `sleep-238f07d1`: read `SW15`; model `SOC_OFF`
+- `sleep-aef722c0`: read `TISCI_MSG_QUERY_FW_CAPS`; model -
+- `sleep-2eb8bd61`: read `0xC4000001`, `0x00010000`, `EL2`, `BL31`; model `CPU_SUSPEND`, `EL3`
+- `sleep-047f3ffc`: read `SW15`; model `SOC_OFF`, `ENTER_SLEEP`, `GPIO_OUT_1`, `I2C_7`

@@ -1,0 +1,459 @@
+/*
+ * QTests for the "todo: qtest" rows of the TRM 12.4.4.x MCAN behaviour
+ * rows (the project's docs tree; TRM SPRUJ52E 12.4.4):
+ * behaviours the model has and no other MCAN test shows. main_mcan0 sends,
+ * main_mcan1 receives, main_mcan2 looks on (one can-bus).
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * - /j784s4-mcan-todo/rxbuf-63 (row R9; TRM 12.4.4.3.7.3, 12.4.4.3.10.2: up
+ *   to 64 dedicated Rx buffers): filter elements that store into Rx buffers
+ *   63, 32, 31, 0 (standard) and 62 (extended); each frame lands in its
+ *   element at RXBC.RBSA + index x element size, New Data bit index (NDAT1
+ *   0-31, NDAT2 32-63) sets, the word after buffer 63 is untouched, both Rx
+ *   FIFOs stay empty; buffer 63 is taken again once its New Data bit is
+ *   cleared.
+ * - /j784s4-mcan-todo/dual-same-id (row R12; TRM 12.4.4.3.7.1.2: a dual ID
+ *   filter with both IDs equal filters one specific ID): SFT 1 with SFID1 =
+ *   SFID2 = 155h takes 155h and neither neighbour (154h, 156h, 555h);
+ *   EFT 1 with EFID1 = EFID2 = 1234567h takes that ID alone.
+ * - /j784s4-mcan-todo/txp-other-node (row T15; TRM 12.4.4.3.8.1: the
+ *   transmit pause lets other nodes send, even with lower-priority IDs):
+ *   node 0 with CCCR.TXP has 100h and 101h requested; node 1 requests 7FFh
+ *   when node 0's first frame ends: the looker-on gets 100h, 7FFh, 101h.
+ *   Without TXP node 0's second frame starts at the end of the first and
+ *   the order is 100h, 101h, 7FFh. (The model has no arbitration: a node
+ *   holds back only its own next frame, hw/net/can/m_can.c "Limits".)
+ * - /j784s4-mcan-todo/ram-order (row X3; TRM 12.4.4.3.10.1: the Message RAM
+ *   sections may be placed in any order): both nodes with the sections in
+ *   the reverse of the usual order (Tx buffers first, then Tx event FIFO,
+ *   Rx buffers, Rx FIFO 1, Rx FIFO 0, extended filters, standard filters
+ *   last); frames through each filter list land in Rx FIFO 0, Rx FIFO 1
+ *   and an Rx buffer, the Tx events in the sender's Tx event FIFO, the
+ *   filter elements are unchanged, IR.MRAF stays 0.
+ *
+ * Row X2 (TOCC.ETOC) is /j784s4-mcan-t2a/toc-etoc of j784s4-mcan-t2a-test.
+ */
+
+#include "qemu/osdep.h"
+#include "libqtest.h"
+
+static uint64_t SS(int n)
+{
+    return 0x02700000ULL + n * 0x10000;
+}
+
+static uint64_t CORE(int n)
+{
+    return SS(n) + 0x1000;
+}
+
+static uint64_t MRAM(int n)
+{
+    return SS(n) + 0x8000;
+}
+
+#define CCCR    0x18
+#define NBTP    0x1c
+#define IR      0x50
+#define GFC     0x80
+#define SIDFC   0x84
+#define XIDFC   0x88
+#define NDAT1   0x98
+#define NDAT2   0x9c
+#define RXF0C   0xa0
+#define RXF0S   0xa4
+#define RXBC    0xac
+#define RXF1C   0xb0
+#define RXF1S   0xb4
+#define RXESC   0xbc
+#define TXBC    0xc0
+#define TXFQS   0xc4
+#define TXESC   0xc8
+#define TXBRP   0xcc
+#define TXBAR   0xd0
+#define TXBTO   0xd8
+#define TXEFC   0xf0
+#define TXEFS   0xf4
+
+#define INIT    0x1
+#define CCE     0x2
+#define TXP     0x4000
+
+#define IR_MRAF (1u << 17)
+#define IR_DRX  (1u << 19)
+
+/* the usual layout (TI's dtb bosch,mram-cfg), bytes */
+#define SIDF_OFF 0x0000
+#define XIDF_OFF 0x0200
+#define RXF0_OFF 0x0400
+#define RXF1_OFF 0x1600
+#define RXB_OFF  0x2800
+#define TXE_OFF  0x3a00
+#define TXB_OFF  0x3b00
+#define ELEM     72
+
+/* the reverse layout of /ram-order, bytes */
+#define R_TXB_OFF  0x0000       /* 4 Tx buffers */
+#define R_TXE_OFF  0x0120       /* 4 Tx event elements */
+#define R_RXB_OFF  0x0140       /* Rx buffers 0 and 1 */
+#define R_RXF1_OFF 0x01d0       /* 2 elements */
+#define R_RXF0_OFF 0x0260       /* 2 elements */
+#define R_XIDF_OFF 0x02f0       /* 2 elements */
+#define R_SIDF_OFF 0x0300       /* 3 elements */
+
+/* 500 kbit/s at the 80 MHz cclk: NBRP 0, NTSEG1 138, NTSEG2 19 (160 tq) */
+#define NBTP_500K   (138 << 8 | 19)
+/* a classic 4-byte standard frame at 500 kbit/s: 174 us (ti-mcan-test) */
+#define FRAME_4B_NS 174000
+/* the transmit pause: two bit times */
+#define PAUSE_NS    4000
+
+#define STD(id)     ((uint32_t)(id) << 18)
+#define XTD         (1u << 30)
+#define EFC         (1u << 23)
+#define MM(n)       ((uint32_t)(n) << 24)
+#define DLC(n)      ((uint32_t)(n) << 16)
+
+/* standard filter element: SFT, SFEC, SFID1, SFID2 */
+#define SF(sft, sfec, id1, id2) \
+    ((uint32_t)(sft) << 30 | (uint32_t)(sfec) << 27 | \
+     (uint32_t)(id1) << 16 | (uint32_t)(id2))
+/* extended filter element words: EFEC, EFID1; EFT, EFID2 */
+#define XF0(efec, id1)  ((uint32_t)(efec) << 29 | (uint32_t)(id1))
+#define XF1(eft, id2)   ((uint32_t)(eft) << 30 | (uint32_t)(id2))
+
+#define FILL(v)     ((v) & 0x7f)
+#define FIDX(r1)    (((r1) >> 24) & 0xff)       /* ANMF and FIDX */
+
+static QTestState *start(const char *extra)
+{
+    return qtest_initf("-object can-bus,id=canbus "
+                       "-machine j784s4-evm,mcan-main0-bus=canbus,"
+                       "mcan-main1-bus=canbus,mcan-main2-bus=canbus %s",
+                       extra);
+}
+
+static uint32_t rd(QTestState *q, int n, uint32_t off)
+{
+    return qtest_readl(q, CORE(n) + off);
+}
+
+static void wr(QTestState *q, int n, uint32_t off, uint32_t v)
+{
+    qtest_writel(q, CORE(n) + off, v);
+}
+
+static uint32_t ram(QTestState *q, int n, uint32_t off)
+{
+    return qtest_readl(q, MRAM(n) + off);
+}
+
+static void ramw(QTestState *q, int n, uint32_t off, uint32_t v)
+{
+    qtest_writel(q, MRAM(n) + off, v);
+}
+
+/* configuration mode with the usual layout; stays in INIT | CCE */
+static void config(QTestState *q, int n, uint32_t cccr)
+{
+    wr(q, n, CCCR, INIT);
+    wr(q, n, CCCR, INIT | CCE);
+    wr(q, n, CCCR, INIT | CCE | cccr);
+    wr(q, n, NBTP, NBTP_500K);
+    wr(q, n, SIDFC, SIDF_OFF);
+    wr(q, n, XIDFC, XIDF_OFF);
+    wr(q, n, RXF0C, RXF0_OFF | 64 << 16);
+    wr(q, n, RXF1C, RXF1_OFF | 64 << 16);
+    wr(q, n, RXBC, RXB_OFF);
+    wr(q, n, RXESC, 0x777);
+    wr(q, n, TXEFC, TXE_OFF | 32 << 16);
+    wr(q, n, TXBC, TXB_OFF | 32 << 24);
+    wr(q, n, TXESC, 7);
+}
+
+/* configuration mode with the reverse layout; stays in INIT | CCE */
+static void config_reverse(QTestState *q, int n)
+{
+    wr(q, n, CCCR, INIT);
+    wr(q, n, CCCR, INIT | CCE);
+    wr(q, n, NBTP, NBTP_500K);
+    wr(q, n, TXBC, R_TXB_OFF | 4 << 24);
+    wr(q, n, TXESC, 7);
+    wr(q, n, TXEFC, R_TXE_OFF | 4 << 16);
+    wr(q, n, RXBC, R_RXB_OFF);
+    wr(q, n, RXF1C, R_RXF1_OFF | 2 << 16);
+    wr(q, n, RXF0C, R_RXF0_OFF | 2 << 16);
+    wr(q, n, RXESC, 0x777);
+    wr(q, n, XIDFC, R_XIDF_OFF | 2 << 16);
+    wr(q, n, SIDFC, R_SIDF_OFF | 3 << 16);
+}
+
+static void run(QTestState *q, int n, uint32_t cccr)
+{
+    wr(q, n, CCCR, cccr & ~(INIT | CCE));
+}
+
+/* one frame into the TX FIFO whose buffers start at txb */
+static void tx_at(QTestState *q, int n, uint32_t txb, uint32_t t0,
+                  uint32_t t1, uint32_t d0)
+{
+    unsigned put = (rd(q, n, TXFQS) >> 16) & 0x1f;
+    uint32_t a = txb + put * ELEM;
+
+    ramw(q, n, a, t0);
+    ramw(q, n, a + 4, t1);
+    ramw(q, n, a + 8, d0);
+    wr(q, n, TXBAR, 1u << put);
+}
+
+static void tx(QTestState *q, int n, uint32_t t0, uint32_t t1, uint32_t d0)
+{
+    tx_at(q, n, TXB_OFF, t0, t1, d0);
+}
+
+/* the standard ID of element i of node n's Rx FIFO 0 (usual layout) */
+static unsigned rxf0_id(QTestState *q, int n, unsigned i)
+{
+    return (ram(q, n, RXF0_OFF + i * ELEM) >> 18) & 0x7ff;
+}
+
+static void test_rxbuf_63(void)
+{
+    QTestState *q = start("-global m_can.timing=instant");
+    static const struct {
+        unsigned id, buf;
+    } std[] = {
+        { 0x100, 63 }, { 0x101, 32 }, { 0x102, 31 }, { 0x103, 0 },
+    };
+    uint64_t ndat = 0;
+
+    config(q, 0, 0);
+    config(q, 1, 0);
+    wr(q, 1, SIDFC, SIDF_OFF | (uint32_t)ARRAY_SIZE(std) << 16);
+    wr(q, 1, XIDFC, XIDF_OFF | 1 << 16);
+    wr(q, 1, GFC, 0x3f);                            /* reject non-matching */
+    for (unsigned i = 0; i < ARRAY_SIZE(std); i++) {
+        ramw(q, 1, SIDF_OFF + i * 4, SF(0, 7, std[i].id, std[i].buf));
+    }
+    ramw(q, 1, XIDF_OFF, XF0(7, 0x1abcdef));
+    ramw(q, 1, XIDF_OFF + 4, XF1(0, 62));
+    /* the word after Rx buffer 63: the Tx event FIFO's first */
+    g_assert_cmphex(RXB_OFF + 64 * ELEM, ==, TXE_OFF);
+    ramw(q, 1, TXE_OFF, 0x5a5a5a5a);
+    run(q, 0, 0);
+    run(q, 1, 0);
+
+    for (unsigned i = 0; i < ARRAY_SIZE(std); i++) {
+        uint32_t e = RXB_OFF + std[i].buf * ELEM;
+
+        tx(q, 0, STD(std[i].id), DLC(1), 0x11 + i);
+        ndat |= 1ULL << std[i].buf;
+        g_assert_cmphex(rd(q, 1, NDAT1), ==, (uint32_t)ndat);
+        g_assert_cmphex(rd(q, 1, NDAT2), ==, (uint32_t)(ndat >> 32));
+        g_assert_cmphex(ram(q, 1, e), ==, STD(std[i].id));
+        g_assert_cmpuint(FIDX(ram(q, 1, e + 4)), ==, i);
+        g_assert_cmphex(ram(q, 1, e + 8), ==, 0x11 + i);
+    }
+    g_assert_cmphex(rd(q, 1, IR) & IR_DRX, ==, IR_DRX);
+    /* an extended frame into Rx buffer 62 */
+    tx(q, 0, XTD | 0x1abcdef, DLC(1), 0x55);
+    ndat |= 1ULL << 62;
+    g_assert_cmphex(rd(q, 1, NDAT1), ==, (uint32_t)ndat);
+    g_assert_cmphex(rd(q, 1, NDAT2), ==, (uint32_t)(ndat >> 32));
+    g_assert_cmphex(ram(q, 1, RXB_OFF + 62 * ELEM), ==, XTD | 0x1abcdef);
+    g_assert_cmpuint(FIDX(ram(q, 1, RXB_OFF + 62 * ELEM + 4)), ==, 0);
+    g_assert_cmphex(ram(q, 1, RXB_OFF + 62 * ELEM + 8), ==, 0x55);
+    /* nothing past the last buffer, nothing in the FIFOs, no RAM failure */
+    g_assert_cmphex(ram(q, 1, TXE_OFF), ==, 0x5a5a5a5a);
+    g_assert_cmpuint(FILL(rd(q, 1, RXF0S)), ==, 0);
+    g_assert_cmpuint(FILL(rd(q, 1, RXF1S)), ==, 0);
+    g_assert_cmphex(rd(q, 1, IR) & IR_MRAF, ==, 0);
+    /* buffer 63 is free again once its New Data bit is cleared */
+    wr(q, 1, NDAT2, 1u << 31);
+    g_assert_cmphex(rd(q, 1, NDAT2), ==, (uint32_t)(ndat >> 32) & ~(1u << 31));
+    tx(q, 0, STD(0x100), DLC(1), 0x66);
+    g_assert_cmphex(rd(q, 1, NDAT2), ==, (uint32_t)(ndat >> 32));
+    g_assert_cmphex(ram(q, 1, RXB_OFF + 63 * ELEM + 8), ==, 0x66);
+    g_assert_cmphex(rd(q, 0, TXBRP), ==, 0);
+    qtest_quit(q);
+}
+
+static void test_dual_same_id(void)
+{
+    QTestState *q = start("-global m_can.timing=instant");
+
+    config(q, 0, 0);
+    config(q, 1, 0);
+    wr(q, 1, SIDFC, SIDF_OFF | 1 << 16);
+    wr(q, 1, XIDFC, XIDF_OFF | 1 << 16);
+    wr(q, 1, GFC, 0x3f);                            /* reject non-matching */
+    ramw(q, 1, SIDF_OFF, SF(1, 1, 0x155, 0x155));   /* dual, to FIFO 0 */
+    ramw(q, 1, XIDF_OFF, XF0(2, 0x1234567));        /* to FIFO 1 */
+    ramw(q, 1, XIDF_OFF + 4, XF1(1, 0x1234567));    /* dual */
+    run(q, 0, 0);
+    run(q, 1, 0);
+
+    tx(q, 0, STD(0x154), DLC(1), 0x01);
+    tx(q, 0, STD(0x156), DLC(1), 0x02);
+    tx(q, 0, STD(0x555), DLC(1), 0x03);
+    g_assert_cmpuint(FILL(rd(q, 1, RXF0S)), ==, 0);
+    tx(q, 0, STD(0x155), DLC(1), 0x04);
+    g_assert_cmpuint(FILL(rd(q, 1, RXF0S)), ==, 1);
+    g_assert_cmphex(ram(q, 1, RXF0_OFF), ==, STD(0x155));
+    g_assert_cmpuint(FIDX(ram(q, 1, RXF0_OFF + 4)), ==, 0);
+    g_assert_cmphex(ram(q, 1, RXF0_OFF + 8), ==, 0x04);
+    g_assert_cmpuint(FILL(rd(q, 1, RXF1S)), ==, 0);
+
+    tx(q, 0, XTD | 0x1234566, DLC(1), 0x05);
+    tx(q, 0, XTD | 0x1234568, DLC(1), 0x06);
+    tx(q, 0, XTD | 0x155, DLC(1), 0x07);
+    g_assert_cmpuint(FILL(rd(q, 1, RXF1S)), ==, 0);
+    tx(q, 0, XTD | 0x1234567, DLC(1), 0x08);
+    g_assert_cmpuint(FILL(rd(q, 1, RXF1S)), ==, 1);
+    g_assert_cmphex(ram(q, 1, RXF1_OFF), ==, XTD | 0x1234567);
+    g_assert_cmpuint(FIDX(ram(q, 1, RXF1_OFF + 4)), ==, 0);
+    g_assert_cmphex(ram(q, 1, RXF1_OFF + 8), ==, 0x08);
+    g_assert_cmpuint(FILL(rd(q, 1, RXF0S)), ==, 1);
+    /* all eight left the sender */
+    g_assert_cmphex(rd(q, 0, TXBRP), ==, 0);
+    g_assert_cmphex(rd(q, 0, TXBTO), ==, 0xff);
+    qtest_quit(q);
+}
+
+/* nodes 0-2 running on the bus, bit-rate timing; node 0 with cccr */
+static QTestState *three_nodes(uint32_t cccr)
+{
+    QTestState *q = start("");
+
+    config(q, 0, cccr);
+    config(q, 1, 0);
+    config(q, 2, 0);
+    run(q, 0, cccr);
+    run(q, 1, 0);
+    run(q, 2, 0);
+    return q;
+}
+
+static void test_txp_other_node(void)
+{
+    QTestState *q = three_nodes(TXP);
+
+    /* node 0 pauses after each frame: node 1's frame gets in between */
+    tx(q, 0, STD(0x100), DLC(4), 0);
+    tx(q, 0, STD(0x101), DLC(4), 0);
+    g_assert_cmphex(rd(q, 0, TXBTO), ==, 1);
+    qtest_clock_step(q, FRAME_4B_NS);               /* the first has ended */
+    g_assert_cmphex(rd(q, 0, TXBTO), ==, 1);
+    g_assert_cmphex(rd(q, 0, TXBRP), ==, 2);
+    tx(q, 1, STD(0x7ff), DLC(4), 0);
+    g_assert_cmphex(rd(q, 1, TXBTO), ==, 1);        /* sent in the pause */
+    g_assert_cmphex(rd(q, 0, TXBRP), ==, 2);
+    g_assert_cmpuint(FILL(rd(q, 0, RXF0S)), ==, 1);
+    g_assert_cmpuint(rxf0_id(q, 0, 0), ==, 0x7ff);
+    qtest_clock_step(q, PAUSE_NS);
+    g_assert_cmphex(rd(q, 0, TXBTO), ==, 3);
+    g_assert_cmpuint(FILL(rd(q, 2, RXF0S)), ==, 3);
+    g_assert_cmpuint(rxf0_id(q, 2, 0), ==, 0x100);
+    g_assert_cmpuint(rxf0_id(q, 2, 1), ==, 0x7ff);
+    g_assert_cmpuint(rxf0_id(q, 2, 2), ==, 0x101);
+    qtest_quit(q);
+
+    /* no pause: node 0's second frame follows its first at once */
+    q = three_nodes(0);
+    tx(q, 0, STD(0x100), DLC(4), 0);
+    tx(q, 0, STD(0x101), DLC(4), 0);
+    g_assert_cmphex(rd(q, 0, TXBTO), ==, 1);
+    qtest_clock_step(q, FRAME_4B_NS);
+    g_assert_cmphex(rd(q, 0, TXBTO), ==, 3);
+    tx(q, 1, STD(0x7ff), DLC(4), 0);
+    g_assert_cmphex(rd(q, 1, TXBTO), ==, 1);
+    g_assert_cmpuint(FILL(rd(q, 2, RXF0S)), ==, 3);
+    g_assert_cmpuint(rxf0_id(q, 2, 0), ==, 0x100);
+    g_assert_cmpuint(rxf0_id(q, 2, 1), ==, 0x101);
+    g_assert_cmpuint(rxf0_id(q, 2, 2), ==, 0x7ff);
+    qtest_quit(q);
+}
+
+static void test_ram_order(void)
+{
+    QTestState *q = start("-global m_can.timing=instant");
+    static const uint32_t sidf[3] = {
+        SF(1, 1, 0x100, 0x100),                     /* to FIFO 0 */
+        SF(1, 2, 0x101, 0x101),                     /* to FIFO 1 */
+        SF(0, 7, 0x102, 1),                         /* to Rx buffer 1 */
+    };
+    uint32_t efs;
+
+    config_reverse(q, 0);
+    config_reverse(q, 1);
+    wr(q, 1, GFC, 0x3f);                            /* reject non-matching */
+    for (unsigned i = 0; i < ARRAY_SIZE(sidf); i++) {
+        ramw(q, 1, R_SIDF_OFF + i * 4, sidf[i]);
+    }
+    ramw(q, 1, R_XIDF_OFF, XF0(1, 0x1abcdef));      /* to FIFO 0 */
+    ramw(q, 1, R_XIDF_OFF + 4, XF1(1, 0x1abcdef));
+    ramw(q, 1, R_XIDF_OFF + 8, 0);                  /* disabled */
+    ramw(q, 1, R_XIDF_OFF + 12, 0);
+    run(q, 0, 0);
+    run(q, 1, 0);
+
+    tx_at(q, 0, R_TXB_OFF, STD(0x100), EFC | MM(1) | DLC(1), 0x11);
+    tx_at(q, 0, R_TXB_OFF, STD(0x101), EFC | MM(2) | DLC(1), 0x22);
+    tx_at(q, 0, R_TXB_OFF, STD(0x102), EFC | MM(3) | DLC(1), 0x33);
+    tx_at(q, 0, R_TXB_OFF, XTD | 0x1abcdef, EFC | MM(4) | DLC(1), 0x44);
+    g_assert_cmphex(rd(q, 0, TXBTO), ==, 0xf);
+    g_assert_cmphex(rd(q, 0, TXBRP), ==, 0);
+
+    /* the receiver: Rx FIFO 0 (two frames), Rx FIFO 1, Rx buffer 1 */
+    g_assert_cmpuint(FILL(rd(q, 1, RXF0S)), ==, 2);
+    g_assert_cmphex(ram(q, 1, R_RXF0_OFF), ==, STD(0x100));
+    g_assert_cmpuint(FIDX(ram(q, 1, R_RXF0_OFF + 4)), ==, 0);
+    g_assert_cmphex(ram(q, 1, R_RXF0_OFF + 8), ==, 0x11);
+    g_assert_cmphex(ram(q, 1, R_RXF0_OFF + ELEM), ==, XTD | 0x1abcdef);
+    g_assert_cmpuint(FIDX(ram(q, 1, R_RXF0_OFF + ELEM + 4)), ==, 0);
+    g_assert_cmphex(ram(q, 1, R_RXF0_OFF + ELEM + 8), ==, 0x44);
+    g_assert_cmpuint(FILL(rd(q, 1, RXF1S)), ==, 1);
+    g_assert_cmphex(ram(q, 1, R_RXF1_OFF), ==, STD(0x101));
+    g_assert_cmpuint(FIDX(ram(q, 1, R_RXF1_OFF + 4)), ==, 1);
+    g_assert_cmphex(ram(q, 1, R_RXF1_OFF + 8), ==, 0x22);
+    g_assert_cmphex(rd(q, 1, NDAT1), ==, 1 << 1);
+    g_assert_cmphex(ram(q, 1, R_RXB_OFF + ELEM), ==, STD(0x102));
+    g_assert_cmpuint(FIDX(ram(q, 1, R_RXB_OFF + ELEM + 4)), ==, 2);
+    g_assert_cmphex(ram(q, 1, R_RXB_OFF + ELEM + 8), ==, 0x33);
+    /* its filter lists are as written */
+    for (unsigned i = 0; i < ARRAY_SIZE(sidf); i++) {
+        g_assert_cmphex(ram(q, 1, R_SIDF_OFF + i * 4), ==, sidf[i]);
+    }
+    g_assert_cmphex(ram(q, 1, R_XIDF_OFF), ==, XF0(1, 0x1abcdef));
+    g_assert_cmphex(ram(q, 1, R_XIDF_OFF + 4), ==, XF1(1, 0x1abcdef));
+
+    /* the sender: four Tx events, in order, at TXEFC.EFSA */
+    efs = rd(q, 0, TXEFS);
+    g_assert_cmpuint(efs & 0x3f, ==, 4);
+    g_assert_cmpuint((efs >> 8) & 0x1f, ==, 0);     /* get index */
+    g_assert_cmphex(ram(q, 0, R_TXE_OFF), ==, STD(0x100));
+    g_assert_cmphex(ram(q, 0, R_TXE_OFF + 8), ==, STD(0x101));
+    g_assert_cmphex(ram(q, 0, R_TXE_OFF + 16), ==, STD(0x102));
+    g_assert_cmphex(ram(q, 0, R_TXE_OFF + 24), ==, XTD | 0x1abcdef);
+    for (unsigned i = 0; i < 4; i++) {
+        g_assert_cmpuint(ram(q, 0, R_TXE_OFF + i * 8 + 4) >> 24, ==, i + 1);
+    }
+    /* its Tx buffers still hold what was written */
+    g_assert_cmphex(ram(q, 0, R_TXB_OFF + 3 * ELEM), ==, XTD | 0x1abcdef);
+    g_assert_cmphex(ram(q, 0, R_TXB_OFF + 3 * ELEM + 8), ==, 0x44);
+
+    g_assert_cmphex(rd(q, 0, IR) & IR_MRAF, ==, 0);
+    g_assert_cmphex(rd(q, 1, IR) & IR_MRAF, ==, 0);
+    qtest_quit(q);
+}
+
+int main(int argc, char **argv)
+{
+    g_test_init(&argc, &argv, NULL);
+    qtest_add_func("/j784s4-mcan-todo/rxbuf-63", test_rxbuf_63);
+    qtest_add_func("/j784s4-mcan-todo/dual-same-id", test_dual_same_id);
+    qtest_add_func("/j784s4-mcan-todo/txp-other-node", test_txp_other_node);
+    qtest_add_func("/j784s4-mcan-todo/ram-order", test_ram_order);
+    return g_test_run();
+}

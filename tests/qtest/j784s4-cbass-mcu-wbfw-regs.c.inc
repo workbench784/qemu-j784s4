@@ -1,0 +1,30 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* Generated from the
+ * register workbook 20250808 (split registers.tsv and register files):
+ * do not edit. 24 registers: firewall, region, address, reset, rw, ro, w1ts. */
+static const WbfwReg wbfw_regs[] = {
+    { 1269,  0, 0x4513d400, 0x00000000, 0x0000030f, 0x00000000, 0x00000010 }, /* CONTROL */
+    { 1269,  0, 0x4513d404, 0x00000000, 0x00ffffff, 0x00000000, 0x00000000 }, /* PERMISSION_0 */
+    { 1269,  0, 0x4513d408, 0x00000000, 0x00ffffff, 0x00000000, 0x00000000 }, /* PERMISSION_1 */
+    { 1269,  0, 0x4513d40c, 0x00000000, 0x00ffffff, 0x00000000, 0x00000000 }, /* PERMISSION_2 */
+    { 1269,  0, 0x4513d410, 0x40731000, 0xfffff000, 0x00000000, 0x00000000 }, /* START_ADDRESS_L */
+    { 1269,  0, 0x4513d414, 0x00000000, 0x0000ffff, 0x00000000, 0x00000000 }, /* START_ADDRESS_H */
+    { 1269,  0, 0x4513d418, 0x40731fff, 0xfffff000, 0x00000fff, 0x00000000 }, /* END_ADDRESS_L */
+    { 1269,  0, 0x4513d41c, 0x00000000, 0x0000ffff, 0x00000000, 0x00000000 }, /* END_ADDRESS_H */
+    { 1270,  0, 0x4513d800, 0x00000000, 0x0000030f, 0x00000000, 0x00000010 }, /* CONTROL */
+    { 1270,  0, 0x4513d804, 0x00000000, 0x00ffffff, 0x00000000, 0x00000000 }, /* PERMISSION_0 */
+    { 1270,  0, 0x4513d808, 0x00000000, 0x00ffffff, 0x00000000, 0x00000000 }, /* PERMISSION_1 */
+    { 1270,  0, 0x4513d80c, 0x00000000, 0x00ffffff, 0x00000000, 0x00000000 }, /* PERMISSION_2 */
+    { 1270,  0, 0x4513d810, 0x40732000, 0xfffff000, 0x00000000, 0x00000000 }, /* START_ADDRESS_L */
+    { 1270,  0, 0x4513d814, 0x00000000, 0x0000ffff, 0x00000000, 0x00000000 }, /* START_ADDRESS_H */
+    { 1270,  0, 0x4513d818, 0x40732fff, 0xfffff000, 0x00000fff, 0x00000000 }, /* END_ADDRESS_L */
+    { 1270,  0, 0x4513d81c, 0x00000000, 0x0000ffff, 0x00000000, 0x00000000 }, /* END_ADDRESS_H */
+    {  179,  0, 0x4502cc00, 0x00000000, 0x0000030f, 0x00000000, 0x00000010 }, /* CONTROL */
+    {  179,  0, 0x4502cc04, 0x00000000, 0x00ffffff, 0x00000000, 0x00000000 }, /* PERMISSION_0 */
+    {  179,  0, 0x4502cc08, 0x00000000, 0x00ffffff, 0x00000000, 0x00000000 }, /* PERMISSION_1 */
+    {  179,  0, 0x4502cc0c, 0x00000000, 0x00ffffff, 0x00000000, 0x00000000 }, /* PERMISSION_2 */
+    {  179,  0, 0x4502cc10, 0x42900000, 0xfffff000, 0x00000000, 0x00000000 }, /* START_ADDRESS_L */
+    {  179,  0, 0x4502cc14, 0x00000000, 0x0000ffff, 0x00000000, 0x00000000 }, /* START_ADDRESS_H */
+    {  179,  0, 0x4502cc18, 0x42900fff, 0xfffff000, 0x00000fff, 0x00000000 }, /* END_ADDRESS_L */
+    {  179,  0, 0x4502cc1c, 0x00000000, 0x0000ffff, 0x00000000, 0x00000000 }, /* END_ADDRESS_H */
+};

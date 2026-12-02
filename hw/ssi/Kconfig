@@ -1,0 +1,57 @@
+config PL022
+    bool
+    select SSI
+
+config SIFIVE_SPI
+    bool
+    select SSI
+
+config SSI
+    bool
+
+config XILINX_SPI
+    bool
+    select SSI
+
+config XILINX_SPIPS
+    bool
+    select SSI
+
+config STM32F2XX_SPI
+    bool
+    select SSI
+
+config BCM2835_SPI
+    bool
+    select SSI
+
+config PNV_SPI
+    bool
+    select SSI
+
+config ALLWINNER_A10_SPI
+    bool
+    select SSI
+
+config IMX_SPI
+    bool
+    select SSI
+
+config XLNX_VERSAL_OSPI
+    bool
+    select SSI
+    select XLNX_CSU_DMA
+
+config TI_MCSPI
+    bool
+    select SSI
+
+config SPI_LOGGER
+    bool
+    default y
+    depends on SSI
+
+config GPIO_SPI
+    bool
+    default y
+    depends on SSI

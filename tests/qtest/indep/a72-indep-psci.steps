@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Independent functional check of the A72 side: PSCI through TI's TF-A
+# k3 platform, the A72 generic timer fed by the GTC.  Written from TI's
+# documents and drivers only (TF-A plat/ti/k3/common/k3_psci.c, Linux
+# arm_arch_timer.c / psci.c, TRM 6.2.2.7 and 12.9.1).  Drives TI's chain
+# (tispl.bin: TF-A BL31, then U-Boot, then TI's Linux from the eMMC image)
+# with the session's console driver, from the session's top folder:
+#   tools/uboot-console-run.sh a72-indep-psci 900 \
+#       <qemu tree>/tests/qtest/indep/a72-indep-psci.steps emmc
+# Each check prints C<n>=PASS or C<n>=FAIL (the C$((n)) form keeps the
+# echoed command line from matching).
+# C8-C10 (the A72 counter is the GTC) need devmem, which this rootfs's
+# busybox lacks: they are in a72-indep-gtclink.input.
+# Lines: expect<TAB>send.
+Hit any key	\n
+=> 	setenv mmcdev 0; setenv bootpart 0:1; setenv dorprocboot 0; setenv name_overlays; boot\n
+~ # 	dmesg | grep -i -E 'psci|arch_timer|smp: |Booted secondary|CPU[0-9]+: shutdown'; echo C$((0))=LOGGED\n
+C0=LOGGED	
+# C1: CPU_ON at boot brought up all eight A72s
+~ # 	o=$(cat /sys/devices/system/cpu/online); echo online=$o; [ \"$o\" = 0-7 ] && echo C$((1))=PASS || echo C$((1))=FAIL\n
+C1=	
+# C2: PSCI 1.1 from TF-A over SMC (DT method "smc")
+~ # 	dmesg | grep -q 'psci: PSCIv1.1 detected in firmware' && dmesg | grep -q 'psci: Using standard PSCI v0.2 function IDs' && echo C$((2))=PASS || echo C$((2))=FAIL\n
+C2=	
+# C3: CPU_OFF of one core; Linux polls AFFINITY_INFO until OFF
+~ # 	echo 0 > /sys/devices/system/cpu/cpu7/online; sleep 1; o=$(cat /sys/devices/system/cpu/online); echo online=$o; dmesg | tail -4; [ \"$o\" = 0-6 ] && dmesg | grep -q 'psci: CPU7 killed' && echo C$((3))=PASS || echo C$((3))=FAIL\n
+C3=	
+# C4: CPU_ON at run time
+~ # 	echo 1 > /sys/devices/system/cpu/cpu7/online; sleep 1; o=$(cat /sys/devices/system/cpu/online); echo online=$o; dmesg | tail -2; [ \"$o\" = 0-7 ] && echo C$((4))=PASS || echo C$((4))=FAIL\n
+C4=	
+# C5: a whole cluster off (the last core takes TF-A's cluster path), then on
+~ # 	for c in 4 5 6 7; do echo 0 > /sys/devices/system/cpu/cpu$c/online; done; sleep 1; o=$(cat /sys/devices/system/cpu/online); echo off=$o; for c in 4 5 6 7; do echo 1 > /sys/devices/system/cpu/cpu$c/online; done; sleep 1; p=$(cat /sys/devices/system/cpu/online); echo on=$p; [ \"$o\" = 0-3 ] && [ \"$p\" = 0-7 ] && [ $(dmesg | grep -c -E 'psci: CPU[4-7] killed') -ge 5 ] && echo C$((5))=PASS || echo C$((5))=FAIL\n
+C5=	
+# C6: CNTFRQ as TF-A sets it from GTC CNTFID0: 200 MHz on TI's chain
+~ # 	dmesg | grep 'arch_timer: cp15 timer(s) running at'; dmesg | grep -q 'arch_timer: cp15 timer(s) running at 200.00MHz' && echo C$((6))=PASS || echo C$((6))=FAIL\n
+C6=	
+# C7: the A72 timer PPIs fire on the online cores
+~ # 	grep arch_timer /proc/interrupts; a=$(grep arch_timer /proc/interrupts | awk '{s=0; for (i = 2; i <= 9; i++) s += $i; print s}' | head -1); sleep 1; b=$(grep arch_timer /proc/interrupts | awk '{s=0; for (i = 2; i <= 9; i++) s += $i; print s}' | head -1); echo irqs=$a,$b; [ \"$b\" -gt \"$a\" ] && echo C$((7))=PASS || echo C$((7))=FAIL\n
+C7=	
+# C11: SYSTEM_RESET: reboot -> PSCI -> TF-A -> TISCI SYS_RESET; the chain starts again
+~ # 	echo C$((11))=REBOOTING; reboot -f\n
+C11=REBOOTING	
+BL31: 	
+U-Boot SPL	
+Hit any key	\n
+# C12: SYSTEM_OFF: U-Boot's poweroff is PSCI SYSTEM_OFF -> TF-A -> TISCI put
+# of BOARD0; QEMU then exits by itself (shown by a separate probe, see the log)
+=> 	poweroff\n
+poweroff ...	

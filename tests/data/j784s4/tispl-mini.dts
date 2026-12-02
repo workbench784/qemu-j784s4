@@ -1,0 +1,69 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/*
+ * A small stand-in for TI's tispl.bin (FIT) for tests/qtest/j784s4-boot-test.c:
+ * TF-A, OP-TEE, the DM firmware (arch arm32, to be skipped) and the A72 SPL,
+ * three of them with a minimal x509-like header (30 82 00 0a 30 82: TI's
+ * certificate test, 14 bytes), and fdt-0 (a 2-node dtb with the same
+ * header) that goes behind the SPL. OP-TEE's 4 bytes are a raw image that
+ * starts with 0x30 (30 00 00 14, an arm64 "b" forward), loaded whole. Rebuild with
+ *   dtc -I dts -O dtb -o tispl-mini.itb tispl-mini.dts
+ * (tests/qtest/meson.build does this at build time, into the build directory;
+ * the qtests read tests/qtest/tispl-mini.itb from there)
+ */
+/dts-v1/;
+/ {
+	description = "j784s4 qtest FIT";
+	#address-cells = <1>;
+	images {
+		atf {
+			type = "firmware";
+			arch = "arm64";
+			os = "arm-trusted-firmware";
+			compression = "none";
+			load = <0x70000000>;
+			entry = <0x70000000>;
+			data = [30 82 00 0a 30 82 00 06 03 04 05 06 07 08 11 22 33 44 aa bb cc dd];
+		};
+		tee {
+			type = "tee";
+			arch = "arm64";
+			os = "tee";
+			compression = "none";
+			load = <0x9e800000>;
+			entry = <0x9e800000>;
+			data = [30 00 00 14];
+		};
+		dm {
+			type = "firmware";
+			arch = "arm32";
+			os = "DM";
+			compression = "none";
+			load = <0x89000000>;
+			entry = <0x89000000>;
+			data = [30 82 00 0a 30 82 00 06 03 04 05 06 07 08 de ad be ef];
+		};
+		spl {
+			type = "standalone";
+			arch = "arm64";
+			os = "U-Boot";
+			compression = "none";
+			load = <0x80080000>;
+			entry = <0x80080000>;
+			data = [30 82 00 0a 30 82 00 06 03 04 05 06 07 08 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d];
+		};
+		fdt-0 {
+			type = "flat_dt";
+			arch = "arm";
+			compression = "none";
+			data = [30 82 00 0a 30 82 00 06 03 04 05 06 07 08 d0 0d fe ed 00 00 00 73 00 00 00 38 00 00 00 68 00 00 00 28 00 00 00 11 00 00 00 10 00 00 00 00 00 00 00 0b 00 00 00 30 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 03 00 00 00 11 00 00 00 00 71 65 6d 75 2c 6a 37 38 34 73 34 2d 74 65 73 74 00 00 00 00 00 00 00 02 00 00 00 09 63 6f 6d 70 61 74 69 62 6c 65 00];
+		};
+	};
+	configurations {
+		default = "conf-0";
+		conf-0 {
+			firmware = "atf";
+			loadables = "tee", "dm", "spl";
+			fdt = "fdt-0";
+		};
+	};
+};
