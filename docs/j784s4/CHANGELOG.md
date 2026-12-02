@@ -19,7 +19,7 @@ bundle and tarball carry the same name (see [howto/offline.md](howto/offline.md)
   our releases: [howto/sync.md](howto/sync.md).
 - Coverage numbers are not repeated here; they are in [status.md](status.md) and each block's `status.md`.
 
-## Unreleased
+## 0.1.1
 
 The first public release of the model.
 
