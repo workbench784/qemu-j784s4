@@ -18,7 +18,7 @@ change that could break you is announced.
 Fetch it and rebase your branch onto it:
 
 ```sh
-git remote add j784s4 <our repository URL>     # once
+git remote add j784s4 https://github.com/workbench784/qemu-j784s4.git     # once
 git fetch j784s4
 git switch my-board
 git rebase j784s4/main

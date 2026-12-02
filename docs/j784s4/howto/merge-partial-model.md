@@ -12,7 +12,7 @@ The model as a whole: [../soc/overview.md](../soc/overview.md). Every block's pa
 Fetch this model as a branch next to your own work, in your QEMU clone:
 
 ```sh
-git remote add j784s4 <our repository URL>
+git remote add j784s4 https://github.com/workbench784/qemu-j784s4.git
 git fetch j784s4
 git switch -c merge-onto-j784s4 j784s4/main
 ```

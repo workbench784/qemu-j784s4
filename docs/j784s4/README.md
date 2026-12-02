@@ -50,7 +50,7 @@ You need the usual QEMU build dependencies (a C compiler, Python 3, meson's need
 own build documentation lists them per distribution.
 
 ```sh
-git clone <this repository> qemu-j784s4
+git clone https://github.com/workbench784/qemu-j784s4.git qemu-j784s4
 cd qemu-j784s4
 mkdir build && cd build
 ../configure --target-list=aarch64-softmmu --enable-slirp
