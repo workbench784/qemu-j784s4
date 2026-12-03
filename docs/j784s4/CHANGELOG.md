@@ -19,6 +19,23 @@ bundle and tarball carry the same name (see [howto/offline.md](howto/offline.md)
   our releases: [howto/sync.md](howto/sync.md).
 - Coverage numbers are not repeated here; they are in [status.md](status.md) and each block's `status.md`.
 
+## 0.1.3
+
+### Added
+
+- **Backup boot in the ROM stand-in** (`tiboot3=medium`; TRM 4.3-4.4): when the boot image at the medium's read
+  address 0 is missing, fails to parse or is refused (GP checks, HS-FS/HS-SE authentication), the stand-in tries
+  read address 1 from the boot parameter table (OSPI/QSPI/xSPI 0x400000, SPI 0x4000, MMC/SD raw 0x400000), then
+  the backup boot mode the BOOTMODE pins select. The boot index at 0x41CFDBFC says where it booted from (0 for
+  the primary mode's read address 0, 1 otherwise), and the active table's read index is written. MMC/SD raw mode
+  is now read (port 0 eMMC user area, port 1 SD card).
+- qtests for each medium type and failure kind, including OSPI with offset 0 erased and the image at 0x400000.
+
+### Changed
+
+- With `tiboot3=medium` a bad image no longer stops QEMU: the stand-in warns and tries the next boot source;
+  `rom-fail=exit` exits only once no source is left. `tiboot3=<file>` still exits on a bad image.
+
 ## 0.1.1
 
 The first public release of the model.

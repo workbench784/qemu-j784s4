@@ -1372,6 +1372,190 @@ static void test_medium(void)
     unlink(img);
 }
 
+/* Write @len bytes of @data at @at into the file @path. */
+static void put_at(const char *path, const void *data, size_t len, off_t at)
+{
+    int fd = open(path, O_WRONLY);
+
+    g_assert_cmpint(fd, >=, 0);
+    g_assert_cmpint(pwrite(fd, data, len, at), ==, len);
+    close(fd);
+}
+
+/* The file @img at @at of the file @path. */
+static void put_file_at(const char *path, const char *img, off_t at)
+{
+    g_autofree gchar *data = NULL;
+    gsize len;
+
+    g_assert_true(g_file_get_contents(img, &data, &len, NULL));
+    put_at(path, data, len, at);
+}
+
+#define ROM_PARAM_TABLE0    0x41cfdc00
+#define ROM_PARAM_TABLE1    0x41cfde00
+#define READ_INDEX          292     /* Table 4-67 Read Index */
+#define RAW_INDEX           416     /* Table 4-71 RawIndex */
+#define MEDIUM_SD_SIZE      (16 * 1024 * 1024)
+/* an OTP key hash no test key matches (128 hex digits) */
+#define SMPKH_ZERO  "00000000000000000000000000000000" "00000000000000000000000000000000" \
+                    "00000000000000000000000000000000" "00000000000000000000000000000000"
+
+/*
+ * TRM 4.1.2 ("A backup mode is tried if primary boot mode fails"), 4.2.3
+ * Figure 4-2, 4.4.5 Table 4-67, 4.4.6 Table 4-68, 4.4.9 Table 4-71 (Read
+ * Addr 1 / Raw Offset 1, the "Backup read address": 0x400000, SPI
+ * 0x4000; Read Index / RawIndex "Index to the active read address"),
+ * 4.3.2.2 Table 4-9 and 4.3.2.4 Table 4-11 (the backup mode, BOOTMODE
+ * 3:1, its port pin BOOTMODE 7), 4.7.2 Table 4-82 (the parameter table
+ * index at 0x41CFDBFC): with tiboot3=medium, an image missing,
+ * unparsable or refused at read address 0 makes the ROM read its
+ * medium's read address 1, then the backup mode; the image it boots
+ * runs (the SBL at MCU_MSRAM0, "EXTBOOT"), with the boot index 0 only
+ * for the primary mode's read address 0 and the read address in the
+ * active table's index field. Refusals never stop QEMU there; nothing
+ * that boots leaves the R5 in reset.
+ */
+static void test_backup_boot(void)
+{
+    enum { NONE, GOOD, JUNK, BAD_HASH, PLAIN };
+    static const struct {
+        const char *name;
+        const char *dev;    /* device-type */
+        uint32_t mcu, main;
+        int medium;         /* 0 ospi0, 1 ospi1, 2 emmc, 3 sd */
+        int at0, at1;       /* what is at read address 0 and 1 */
+        uint32_t addr1;
+        int backup1;        /* on ospi1 at 0 (backup SPI port 1) */
+        bool boots;
+        uint32_t index;
+        uint64_t field;     /* the read index field checked, 0: none */
+        uint32_t read;
+    } c[] = {
+        { "ospi, 0 erased, image at 0x400000", "gp", 0x08, 0x00, 0,
+          NONE, GOOD, 0x400000, NONE, true, 1,
+          ROM_PARAM_TABLE0 + READ_INDEX, 1 },
+        { "ospi, image at 0 and 0x400000", "gp", 0x08, 0x00, 0,
+          GOOD, GOOD, 0x400000, NONE, true, 0,
+          ROM_PARAM_TABLE0 + READ_INDEX, 0 },
+        { "ospi, unparsable at 0", "gp", 0x08, 0x00, 0,
+          JUNK, GOOD, 0x400000, NONE, true, 1,
+          ROM_PARAM_TABLE0 + READ_INDEX, 1 },
+        { "ospi, refused at 0 (degenerate key, SBL hash)", "gp", 0x08, 0x00,
+          0, BAD_HASH, GOOD, 0x400000, NONE, true, 1,
+          ROM_PARAM_TABLE0 + READ_INDEX, 1 },
+        { "ospi, refused at both, backup none", "gp", 0x08, 0x00, 0,
+          BAD_HASH, BAD_HASH, 0x400000, NONE, false, 0, 0, 0 },
+        { "qspi port 1, image at 0x400000", "gp", 0x10, 0x00, 1,
+          NONE, GOOD, 0x400000, NONE, true, 1,
+          ROM_PARAM_TABLE0 + READ_INDEX, 1 },
+        { "spi port 0, image at 0x4000", "gp", 0x30, 0x01, 0,
+          NONE, GOOD, 0x4000, NONE, true, 1,
+          ROM_PARAM_TABLE0 + READ_INDEX, 1 },
+        { "spi port 0, image at 0x400000 only", "gp", 0x30, 0x01, 0,
+          NONE, GOOD, 0x400000, NONE, false, 0, 0, 0 },
+        { "xspi, image at 0x400000", "gp", 0x18, 0x00, 0,
+          NONE, GOOD, 0x400000, NONE, true, 1, 0, 0 },
+        { "mmc-sd raw port 1, image at 0", "gp", 0x00, 0x51, 3,
+          GOOD, NONE, 0x400000, NONE, true, 0,
+          ROM_PARAM_TABLE0 + RAW_INDEX, 0 },
+        { "mmc-sd raw port 1, image at 0x400000", "gp", 0x00, 0x51, 3,
+          JUNK, GOOD, 0x400000, NONE, true, 1,
+          ROM_PARAM_TABLE0 + RAW_INDEX, 1 },
+        { "mmc-sd raw port 0, eMMC user area at 0", "gp", 0x00, 0x11, 2,
+          GOOD, NONE, 0x400000, NONE, true, 0,
+          ROM_PARAM_TABLE0 + RAW_INDEX, 0 },
+        { "mmc-sd file system mode: not read", "gp", 0x00, 0x41, 3,
+          GOOD, NONE, 0x400000, NONE, false, 0, 0, 0 },
+        { "ospi empty, backup spi port 1", "gp", 0x08, 0x8c, 0,
+          NONE, NONE, 0x400000, GOOD, true, 1,
+          ROM_PARAM_TABLE1 + READ_INDEX, 0 },
+        { "ospi refused, backup spi port 1", "gp", 0x08, 0x8c, 0,
+          BAD_HASH, JUNK, 0x400000, GOOD, true, 1,
+          ROM_PARAM_TABLE1 + READ_INDEX, 0 },
+        { "ospi empty, backup none (BOOTMODE 3:1 000)", "gp", 0x08, 0x80, 0,
+          NONE, NONE, 0x400000, GOOD, false, 0, 0, 0 },
+        { "emmc boot0 empty, backup spi port 1", "gp", 0x08, 0x8d, 2,
+          NONE, NONE, 0x400000, GOOD, true, 1,
+          ROM_PARAM_TABLE1 + READ_INDEX, 0 },
+        { "hs-fs, refused at 0 and 0x400000", "hs-fs", 0x08, 0x00, 0,
+          PLAIN, PLAIN, 0x400000, NONE, false, 0, 0, 0 },
+        { "hs-se, refused at 0 and 0x400000 and backup",
+          "hs-se,smpkh=" SMPKH_ZERO, 0x08,
+          0x8c, 0, PLAIN, PLAIN, 0x400000, PLAIN, false, 0, 0, 0 },
+    };
+    static const uint8_t junk[16] = { 0x30, 0x82, 0xff, 0xff, 0x01 };
+    g_autofree char *good = tiboot3_sbl(MSRAM, 0, sbl8, sizeof(sbl8));
+    g_autofree char *bad = NULL;
+    g_autofree gchar *img = NULL;
+    gsize len;
+
+    /* a degenerate-key image with its SBL's last byte flipped */
+    cert_kind = KEY_DEGENERATE;
+    bad = tiboot3_sbl(MSRAM, 0, sbl8, sizeof(sbl8));
+    cert_kind = KEY_PLAIN;
+    g_assert_true(g_file_get_contents(bad, &img, &len, NULL));
+    img[len - 1] ^= 0xff;
+    g_assert_true(g_file_set_contents(bad, img, len, NULL));
+
+    for (int i = 0; i < ARRAY_SIZE(c); i++) {
+        const char *files[] = { NULL, good, NULL, bad, good };
+        char *f[4] = {
+            medium_file(NULL, 0, MEDIUM_MT35X_SIZE),
+            medium_file(NULL, 0, MEDIUM_FLASH_SIZE),
+            medium_file(NULL, 0, MEDIUM_EMMC_SIZE),
+            medium_file(NULL, 0, MEDIUM_SD_SIZE),
+        };
+        /* MMC/SD port 0: the eMMC user area, behind its boot partitions */
+        off_t base = c[i].medium == 2 && c[i].main & 0x10 ?
+                     2 * MEDIUM_EMMC_BOOT : 0;
+        int what[2] = { c[i].at0, c[i].at1 };
+        QTestState *qts;
+        char magic[8] = { 0 };
+
+        for (int k = 0; k < 2; k++) {
+            off_t at = base + (k ? c[i].addr1 : 0);
+
+            if (what[k] == JUNK) {
+                put_at(f[c[i].medium], junk, sizeof(junk), at);
+            } else if (what[k] != NONE) {
+                put_file_at(f[c[i].medium], files[what[k]], at);
+            }
+        }
+        if (c[i].backup1 != NONE) {
+            put_file_at(f[1], files[c[i].backup1], 0);
+        }
+        g_test_message("%s: MCU_BOOTMODE 0x%03x BOOTMODE 0x%02x %s",
+                       c[i].name, c[i].mcu, c[i].main, c[i].dev);
+        qts = qtest_initf("-machine j784s4-evm,tiboot3=medium,"
+                          "mcu-bootmode=0x%x,main-bootmode=0x%x,"
+                          "device-type=%s,ospi0-flash=mt35xu01g "
+                          "-drive if=mtd,index=0,format=raw,file=%s "
+                          "-drive if=mtd,index=1,format=raw,file=%s "
+                          "-drive if=sd,index=0,format=raw,file=%s "
+                          "-drive if=sd,index=1,format=raw,file=%s",
+                          c[i].mcu, c[i].main, c[i].dev, f[0], f[1], f[2],
+                          f[3]);
+        g_assert_cmphex(qtest_readl(qts, MSRAM), ==,
+                        c[i].boots ? 0xeafffffe : 0);
+        g_assert_cmphex(qtest_readl(qts, MSRAM + 4), ==,
+                        c[i].boots ? 0x44332211 : 0);
+        qtest_memread(qts, ROM_EXTBOOT_DATA, magic, 7);
+        g_assert_cmpstr(magic, ==, c[i].boots ? "EXTBOOT" : "");
+        g_assert_cmpuint(qtest_readl(qts, ROM_BOOT_INDEX), ==, c[i].index);
+        if (c[i].field) {
+            g_assert_cmpuint(qtest_readl(qts, c[i].field), ==, c[i].read);
+        }
+        qtest_quit(qts);
+        for (int k = 0; k < 4; k++) {
+            unlink(f[k]);
+            g_free(f[k]);
+        }
+    }
+    unlink(good);
+    unlink(bad);
+}
+
 /* The first min(@len, @max) bytes of the file @img in a new file. */
 static char *head_file(const char *img, gsize max)
 {
@@ -2016,6 +2200,7 @@ int main(int argc, char **argv)
         qtest_add_func("/j784s4-bootrom/r5-thumb", test_r5_thumb);
         qtest_add_func("/j784s4-bootrom/warm-reset", test_warm_reset);
         qtest_add_func("/j784s4-bootrom/medium-run", test_medium_run);
+        qtest_add_func("/j784s4-bootrom/backup-boot", test_backup_boot);
         qtest_add_func("/j784s4-bootrom/uart-r5", test_uart_r5);
     }
     return g_test_run();

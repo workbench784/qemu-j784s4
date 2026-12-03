@@ -580,6 +580,71 @@ static const char *const rom_refused_cases[][5] = {
       "j784s4-evm: tiboot3: algorithm: component 3 hash is not SHA-512" },
 };
 
+/*
+ * TRM SPRUJ52E 4.4.5 Table 4-67 (Read Addr 1 0x400000, Read Index),
+ * 4.7.2 Table 4-82, 4.1.2: tiboot3=medium with OSPI boot pins on HS-FS
+ * and HS-SE: an image the HS ROM refuses at read address 0 (one SBL
+ * byte flipped: its hash) is passed over, the one at read address 1
+ * that passes signing and hashes boots: its R5 SPL at 0x41c00000, the
+ * boot index 1 at 0x41cfdbfc, table 0's Read Index 1.
+ */
+#define ROM_BOOT_INDEX      0x41cfdbfcULL
+#define ROM_TABLE0_READ_IDX (0x41cfdc00ULL + 292)
+#define OSPI_READ_ADDR1     0x400000
+#define OSPI_MT35X_SIZE     (128 * 1024 * 1024)
+
+static void put_image(int fd, const char *img, off_t at)
+{
+    g_autofree gchar *data = NULL;
+    gsize len;
+
+    g_assert_true(g_file_get_contents(img, &data, &len, NULL));
+    g_assert_cmpint(pwrite(fd, data, len, at), ==, len);
+}
+
+static void rom_read1(const char *opts)
+{
+    uint8_t *sbl;
+    size_t n;
+    g_autofree char *good = rom_image("tiboot3.bin", -1, &sbl, &n);
+    g_autofree char *bad = rom_image("tiboot3.bin", 0, NULL, NULL);
+    g_autofree uint8_t *got = g_malloc(n);
+    g_autofree char *mopts = opts_expand(opts);
+    g_autofree char *flash = NULL;
+    int fd = g_file_open_tmp("j784s4-sb-ospi-XXXXXX", &flash, NULL);
+    QTestState *qts;
+
+    g_assert_cmpint(fd, >=, 0);
+    g_assert_cmpint(ftruncate(fd, OSPI_MT35X_SIZE), ==, 0);
+    put_image(fd, bad, 0);
+    put_image(fd, good, OSPI_READ_ADDR1);
+    close(fd);
+    qts = qtest_initf("-machine j784s4-evm%s,tiboot3=medium,"
+                      "mcu-bootmode=0x08,main-bootmode=0x00,"
+                      "ospi0-flash=mt35xu01g "
+                      "-drive if=mtd,index=0,format=raw,file=%s",
+                      mopts, flash);
+    qtest_memread(qts, R5_SBL_ADDR, got, n);
+    g_assert_cmpmem(got, n, sbl, n);
+    g_assert_cmpuint(qtest_readl(qts, ROM_BOOT_INDEX), ==, 1);
+    g_assert_cmpuint(qtest_readl(qts, ROM_TABLE0_READ_IDX), ==, 1);
+    qtest_quit(qts);
+    unlink(flash);
+    unlink(good);
+    unlink(bad);
+    g_free(sbl);
+}
+
+static void test_rom_read1_hs_fs(void)
+{
+    rom_read1(",device-type=hs-fs");
+}
+
+static void test_rom_read1_hs_se(void)
+{
+    rom_read1(",device-type=hs-se,smpkh=" SMPKH_A);
+}
+
 static void test_no_vectors(void)
 {
     g_test_skip("test vectors not built (no host openssl)");
@@ -611,6 +676,8 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-sb/rom/no-inner-cert-auth-strict-off",
                    test_rom_noinner_relaxed);
     qtest_add_func("/j784s4-sb/rom/refused-hang", test_rom_hang);
+    qtest_add_func("/j784s4-sb/rom/medium-read1-hs-fs", test_rom_read1_hs_fs);
+    qtest_add_func("/j784s4-sb/rom/medium-read1-hs-se", test_rom_read1_hs_se);
     for (int i = 0; i < ARRAY_SIZE(rom_refused_cases); i++) {
         g_autofree char *name = g_strdup_printf("/j784s4-sb/rom/refused/%s",
                                                 rom_refused_cases[i][2]);
