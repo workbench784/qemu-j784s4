@@ -2,8 +2,8 @@
  * QTest: the J784S4 VPACs' own firewalls on the slaves of their
  * configuration interconnect (SCRPFW), held by the DMSC: the CBASS_FW
  * registers as the DMSC's (TIFS's) view shows them, TISCI
- * FWL_SET/GET/CHANGE_OWNER on their IDs. (SCRMFW and SCRMISC: unit
- * vpac-missing-a.)
+ * FWL_SET/GET/CHANGE_OWNER on their IDs, and their enforcement over the
+ * VPAC windows (fw-enforce). (SCRMFW and SCRMISC: elsewhere.)
  *
  * TI's text: TRM SPRUJ52E 6.7.2.12 and Figure 6-49 (the VPAC FW/ISC
  * summary: Firewall IDs 6048-6053, 6055, 6057-6060 (SCRP), region
@@ -24,7 +24,11 @@
  * register addresses are the workbook's.
  *
  * qtest's own accesses to 0x45000000-0x458FFFFF stand for TIFS's (on
- * silicon firewall 639 regions 5 and 6 keep them TIFS's).
+ * silicon firewall 639 regions 5 and 6 keep them TIFS's). fw-enforce
+ * checks qtest's VPAC reads as another master's (the firewall model's
+ * check-other, other-privid) and reads the VPACs' SCRPGLB loggers
+ * (TRM Table 2-1: VPAC0_DMSC_VPAC_SCRPGLB 0x45B0DC00, VPAC1 0x45B0E400;
+ * HEADER0 0x24, TRM 3.2.4.2.2) unchecked.
  *
  * Copyright (c) 2026 Vectorfield
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -32,6 +36,7 @@
 
 #include "qemu/osdep.h"
 #include "j784s4-tisci.h"
+#include "qobject/qdict.h"
 
 #define FW(id)          (0x45000000ULL + (id) * 0x400ULL)
 #define REG(id, r, w)   (FW(id) + (r) * 0x20 + (w) * 4)
@@ -369,10 +374,130 @@ static void test_fw_tisci(void)
     qtest_quit(qts);
 }
 
+#define VPAC0           0x03800000ULL
+#define VPAC1           0x03c00000ULL
+#define GLB_VPAC0       0x45b0dc00ULL
+#define GLB_VPAC1       0x45b0e400ULL
+#define HEADER0         0x24
+#define HEADER1         0x28
+#define DATA0           0x2c
+#define DATA3           0x38
+#define CTL_EN          0xa
+#define CTL_BG          0x100
+#define R5_PRIVID       212     /* vision_apps' VPAC remote service core */
+
+/* qtest's next accesses checked as Priv-ID @privid's (non-secure, priv) */
+static void as_master(QTestState *qts, int privid)
+{
+    qtest_qom_set_bool(qts, "/machine/soc/fwl", "check-other", true);
+    qobject_unref(qtest_qmp(qts, "{ 'execute': 'qom-set', 'arguments': "
+                            "{ 'path': '/machine/soc/fwl', 'property': "
+                            "'other-privid', 'value': %d } }", privid));
+    qtest_qom_set_bool(qts, "/machine/soc/fwl", "other-secure", false);
+    qtest_qom_set_bool(qts, "/machine/soc/fwl", "other-user", false);
+}
+
+/* qtest's next accesses unchecked (TIFS's) */
+static void as_tifs(QTestState *qts)
+{
+    qtest_qom_set_bool(qts, "/machine/soc/fwl", "check-other", false);
+}
+
+static uint64_t blocked(QTestState *qts)
+{
+    QDict *r = qtest_qmp(qts, "{ 'execute': 'qom-get', 'arguments': "
+                         "{ 'path': '/machine/soc/fwl', "
+                         "'property': 'blocked' } }");
+    uint64_t v = qdict_get_uint(r, "return");
+
+    qobject_unref(r);
+    return v;
+}
+
+/*
+ * The SCRP firewalls guard the VPAC's configuration slaves: an enabled
+ * region (START/END VPAC-local, the workbook's resets: 6051 HTS
+ * 0x10000-0x1FFFF) is checked against accesses at the VPAC window plus
+ * START..END, Priv-ID slots as for any CBASS firewall (TRM 3.2.4.2.1,
+ * code 3 "Priv-ID not found"), a foreground region over a background one,
+ * a violation logged in the VPAC's SCRPGLB (HEADER0: PEND, Firewall ID).
+ * With CONTROL at its reset 0 nothing is checked (no boot entry).
+ */
+static void test_fw_enforce(void)
+{
+    QTestState *qts = qtest_init("-machine j784s4-evm");
+    uint64_t n;
+
+    /* reset: not enabled, every master passes */
+    as_master(qts, 1);
+    n = blocked(qts);
+    rd(qts, VPAC0 + 0x10000);
+    rd(qts, VPAC1 + 0x10000);
+    g_assert_cmpuint(blocked(qts), ==, n);
+
+    /* 6051 region 0 (HTS 0x10000-0x1FFFF) for Priv-ID 212 only */
+    as_tifs(qts);
+    qtest_writel(qts, REG(6051, 0, PERM0), R5_PRIVID << 16 | 0xffff);
+    qtest_writel(qts, REG(6051, 0, CONTROL), CTL_EN);
+    as_master(qts, 1);
+    rd(qts, VPAC0 + 0x10000);
+    g_assert_cmpuint(blocked(qts), ==, n + 1);
+    rd(qts, VPAC0 + 0x1fffc);
+    g_assert_cmpuint(blocked(qts), ==, n + 2);
+    /* LDC0 (6055) and VPAC1's HTS (6067) not enabled: pass */
+    rd(qts, VPAC0 + 0x20000);
+    rd(qts, VPAC1 + 0x10000);
+    g_assert_cmpuint(blocked(qts), ==, n + 2);
+    as_master(qts, R5_PRIVID);
+    rd(qts, VPAC0 + 0x10000);
+    g_assert_cmpuint(blocked(qts), ==, n + 2);
+    as_tifs(qts);
+    g_assert_cmphex(rd(qts, GLB_VPAC0 + HEADER0), ==, 1u << 24 | 6051u << 8);
+    g_assert_cmphex(rd(qts, GLB_VPAC0 + HEADER1), ==, 3u << 16);
+    g_assert_cmphex(rd(qts, GLB_VPAC0 + DATA0), ==, (uint32_t)VPAC0 + 0x10000);
+    rd(qts, GLB_VPAC0 + DATA3);
+
+    /*
+     * 6053 (VISS0): region 0 background 0x1000-0x103FFF for Priv-ID 1,
+     * region 1 foreground 0x100000-0x100FFF (its reset) for 212.
+     */
+    qtest_writel(qts, REG(6053, 0, END_L), 0x103fff);
+    qtest_writel(qts, REG(6053, 0, PERM0), 1u << 16 | 0xffff);
+    qtest_writel(qts, REG(6053, 0, CONTROL), CTL_BG | CTL_EN);
+    qtest_writel(qts, REG(6053, 1, PERM0), R5_PRIVID << 16 | 0xffff);
+    qtest_writel(qts, REG(6053, 1, CONTROL), CTL_EN);
+    as_master(qts, 1);
+    rd(qts, VPAC0 + 0x1000);
+    rd(qts, VPAC0 + 0x103000);
+    g_assert_cmpuint(blocked(qts), ==, n + 2);
+    rd(qts, VPAC0 + 0x100000);
+    g_assert_cmpuint(blocked(qts), ==, n + 3);
+    as_master(qts, R5_PRIVID);
+    rd(qts, VPAC0 + 0x100000);
+    g_assert_cmpuint(blocked(qts), ==, n + 3);
+    rd(qts, VPAC0 + 0x1000);
+    g_assert_cmpuint(blocked(qts), ==, n + 4);
+    as_tifs(qts);
+    g_assert_cmphex(rd(qts, GLB_VPAC0 + HEADER0), ==, 1u << 24 | 6053u << 8);
+    rd(qts, GLB_VPAC0 + DATA3);
+
+    /* VPAC1: 6067 region 0, logged in VPAC1's SCRPGLB */
+    qtest_writel(qts, REG(6067, 0, PERM0), R5_PRIVID << 16 | 0xffff);
+    qtest_writel(qts, REG(6067, 0, CONTROL), CTL_EN);
+    as_master(qts, 1);
+    rd(qts, VPAC1 + 0x10000);
+    g_assert_cmpuint(blocked(qts), ==, n + 5);
+    as_tifs(qts);
+    g_assert_cmphex(rd(qts, GLB_VPAC1 + HEADER0), ==, 1u << 24 | 6067u << 8);
+    g_assert_cmphex(rd(qts, GLB_VPAC1 + DATA0), ==, (uint32_t)VPAC1 + 0x10000);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("/j784s4-vpac-scrp/fw-view", test_fw_view);
     qtest_add_func("/j784s4-vpac-scrp/fw-tisci", test_fw_tisci);
+    qtest_add_func("/j784s4-vpac-scrp/fw-enforce", test_fw_enforce);
     return g_test_run();
 }

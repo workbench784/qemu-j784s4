@@ -71,7 +71,9 @@
  *   itself or shorter than the packet length) goes back unsent with CTL.ERROR.
  *   Each popped descriptor costs 64 of the budget, each buffer 64 and
  *   the bytes. Teardown: the teardown packet to the peer (a graceful
- *   teardown waits for the peer to take it), then EN and PEER_RT_EN's
+ *   teardown waits for the peer to take it; TX_TDTYPE 1 waits further
+ *   for a peer's completion message, ti_k3_udmap_psil_tdown_done(), when
+ *   its endpoint sends one), then EN and PEER_RT_EN's
  *   ENABLE clear and the marker goes to the CQ unless supr_tdpkt;
  *   graceful teardown fetches no more descriptors, which stay in the ring.
  * - Packet mode, RX: ti_k3_udmap_psil_send() from an endpoint's source
@@ -949,26 +951,62 @@ static void ti_k3_udmap_chcfg_write(TIK3UdmapState *s, bool tx, hwaddr addr,
     }
 }
 
+/*
+ * TRM 10.1.3.3 and 10.1.3.11: every write to the Tx (Rx) channel
+ * configuration registers overwrites the channel state "for all bytes that
+ * are enabled for the write transaction". An 8- or 16-bit write therefore
+ * replaces only the bytes it carries: the other bytes of the 32-bit
+ * register keep their value (read, merge, write the whole register).
+ * A sub-word read returns the addressed bytes of the register.
+ */
+static uint32_t ti_k3_udmap_subword_merge(uint32_t old, hwaddr addr,
+                                          uint64_t v, unsigned size)
+{
+    unsigned shift = (addr & 3) * 8;
+    uint32_t mask = (size >= 4 ? 0xffffffffu : ((1u << (size * 8)) - 1))
+                    << shift;
+
+    return (old & ~mask) | (((uint32_t)v << shift) & mask);
+}
+
+static uint64_t ti_k3_udmap_subword_extract(uint32_t v, hwaddr addr,
+                                            unsigned size)
+{
+    return size >= 4 ? v : (v >> ((addr & 3) * 8)) &
+                           ((1u << (size * 8)) - 1);
+}
+
 static uint64_t ti_k3_udmap_tchan_read(void *opaque, hwaddr addr, unsigned size)
 {
-    return ti_k3_udmap_chcfg_read(opaque, true, addr);
+    return ti_k3_udmap_subword_extract(
+        ti_k3_udmap_chcfg_read(opaque, true, addr & ~3ULL), addr, size);
 }
 
 static void ti_k3_udmap_tchan_write(void *opaque, hwaddr addr, uint64_t v,
                                     unsigned size)
 {
-    ti_k3_udmap_chcfg_write(opaque, true, addr, v);
+    if (size < 4) {
+        v = ti_k3_udmap_subword_merge(
+            ti_k3_udmap_chcfg_read(opaque, true, addr & ~3ULL), addr, v, size);
+    }
+    ti_k3_udmap_chcfg_write(opaque, true, addr & ~3ULL, v);
 }
 
 static uint64_t ti_k3_udmap_rchan_read(void *opaque, hwaddr addr, unsigned size)
 {
-    return ti_k3_udmap_chcfg_read(opaque, false, addr);
+    return ti_k3_udmap_subword_extract(
+        ti_k3_udmap_chcfg_read(opaque, false, addr & ~3ULL), addr, size);
 }
 
 static void ti_k3_udmap_rchan_write(void *opaque, hwaddr addr, uint64_t v,
                                     unsigned size)
 {
-    ti_k3_udmap_chcfg_write(opaque, false, addr, v);
+    if (size < 4) {
+        v = ti_k3_udmap_subword_merge(
+            ti_k3_udmap_chcfg_read(opaque, false, addr & ~3ULL), addr, v,
+            size);
+    }
+    ti_k3_udmap_chcfg_write(opaque, false, addr & ~3ULL, v);
 }
 
 /* RFA-RFH (sheet 210, NAVSS_UDMAP_0_UDMASS_UDMAP0_CFG_RFLOW) */
@@ -1067,7 +1105,7 @@ static uint64_t ti_k3_udmap_rflow_read(void *opaque, hwaddr addr, unsigned size)
                       HWADDR_PRIx ": no register\n", addr);
     }
     trace_ti_k3_udmap_rt_read("rflow", n, r * 4, v);
-    return v;
+    return ti_k3_udmap_subword_extract(v, addr, size);
 }
 
 static void ti_k3_udmap_rflow_write(void *opaque, hwaddr addr, uint64_t v,
@@ -1079,6 +1117,11 @@ static void ti_k3_udmap_rflow_write(void *opaque, hwaddr addr, uint64_t v,
 
     trace_ti_k3_udmap_rt_write("rflow", n, r * 4, v);
     if (n < s->eng.num_rflows && r < TI_K3_UDMAP_RFLOW_REGS) {
+        /* byte enables, as for the channel configuration (10.1.3.11) */
+        if (size < 4) {
+            v = ti_k3_udmap_subword_merge(rflow_get(&s->eng.rflow[n], r),
+                                          addr, v, size);
+        }
         rflow_set(&s->eng.rflow[n], r, v);
     } else {
         qemu_log_mask(LOG_GUEST_ERROR, "ti-k3-udmap: rflow write of 0x%"
@@ -1090,21 +1133,21 @@ static const MemoryRegionOps ti_k3_udmap_tchan_ops = {
     .read = ti_k3_udmap_tchan_read,
     .write = ti_k3_udmap_tchan_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
-    .valid = { .min_access_size = 4, .max_access_size = 4 },
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
 };
 
 static const MemoryRegionOps ti_k3_udmap_rchan_ops = {
     .read = ti_k3_udmap_rchan_read,
     .write = ti_k3_udmap_rchan_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
-    .valid = { .min_access_size = 4, .max_access_size = 4 },
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
 };
 
 static const MemoryRegionOps ti_k3_udmap_rflow_ops = {
     .read = ti_k3_udmap_rflow_read,
     .write = ti_k3_udmap_rflow_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
-    .valid = { .min_access_size = 4, .max_access_size = 4 },
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
 };
 
 static void ch_cfg_common(TIK3UdmapChan *c, const TIK3UdmapChCfg *cfg)
@@ -2147,6 +2190,11 @@ void ti_k3_udmap_psil_kick(TIK3UdmapState *s, uint32_t dst_thread)
     ti_k3_udmap_engine_psil_kick(&s->eng, dst_thread);
 }
 
+void ti_k3_udmap_psil_tdown_done(TIK3UdmapState *s, uint32_t dst_thread)
+{
+    ti_k3_udmap_engine_psil_tdown_done(&s->eng, dst_thread);
+}
+
 static bool ti_k3_udmap_ep_receive(void *opaque, uint32_t thread,
                                    const TIK3PsilPacket *pkt)
 {
@@ -2161,6 +2209,13 @@ static bool ti_k3_udmap_ep_receive(void *opaque, uint32_t thread,
         return true;            /* configuration only: dropped */
     }
     return ep->ops->receive(ep->opaque, thread, pkt);
+}
+
+static bool ti_k3_udmap_ep_tdown_ack(void *opaque, uint32_t thread)
+{
+    TIK3PsilEndpoint *ep = psil_endpoint(opaque, thread);
+
+    return ep && ep->ops->tdown_ack && ep->ops->tdown_ack(ep->opaque, thread);
 }
 
 static void ti_k3_udmap_ep_teardown(void *opaque, uint32_t thread)
@@ -2383,6 +2438,7 @@ static void ti_k3_udmap_realize(DeviceState *dev, Error **errp)
     e->kick = ti_k3_udmap_kick;
     e->psil_receive = ti_k3_udmap_ep_receive;
     e->psil_teardown = ti_k3_udmap_ep_teardown;
+    e->psil_tdown_ack = ti_k3_udmap_ep_tdown_ack;
     e->psil_space = ti_k3_udmap_ep_space;
     e->utc_send = ti_k3_udmap_utc_send;
     e->chan_event = ti_k3_udmap_chan_event;
@@ -2517,6 +2573,22 @@ static const VMStateDescription vmstate_ti_k3_udmap_chan_rx_in_pkt = {
     },
 };
 
+static bool ti_k3_udmap_chan_tdown_peer_needed(void *opaque)
+{
+    return ((TIK3UdmapChan *)opaque)->tdown_peer;
+}
+
+static const VMStateDescription vmstate_ti_k3_udmap_chan_tdown_peer = {
+    .name = "ti-k3-udmap/chan/tdown-peer",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ti_k3_udmap_chan_tdown_peer_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8(tdown_peer, TIK3UdmapChan),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static const VMStateDescription vmstate_ti_k3_udmap_chan = {
     .name = "ti-k3-udmap/chan",
     .version_id = 10,
@@ -2590,6 +2662,7 @@ static const VMStateDescription vmstate_ti_k3_udmap_chan = {
     .subsections = (const VMStateDescription * const []) {
         &vmstate_ti_k3_udmap_chan_rx_in_pkt,
         &vmstate_ti_k3_udmap_chan_rx_drop,
+        &vmstate_ti_k3_udmap_chan_tdown_peer,
         NULL
     },
 };

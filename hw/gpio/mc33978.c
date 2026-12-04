@@ -10,6 +10,10 @@
  * sections 9.7 (INT_B), 9.9 (SPI) and 9.10 (SPI control registers).
  *
  * An SPI secondary on an SSI bus: -device mc33978,bus=<spi bus>,cs=<N>.
+ * Type mc34978 is the MC34978: the data sheet covers both (MC33978 and
+ * MC34978 part numbers in one document), the two differing only in their
+ * ambient temperature range, which is not modelled; it behaves as the
+ * mc33978 in every register and answer.
  * Chip select is active low (CS_B).
  *
  * Inputs (GPIO in): named "sg" 0-13 are SG0-SG13, named "sp" 0-7 are
@@ -55,6 +59,18 @@
  *   the switch status with FAULT STATUS and INTflg set (9.10.25).
  * - Reset (0x49): every configuration register back to its power-on
  *   value; the answer is the switch status (9.10.30).
+ *
+ * The variant mc33cd1020 is NXP's CD1020 (product data sheet Rev. 5,
+ * 20 August 2024): the same SPI addresses and answers (its table 4 is
+ * the MC33978's table 12), less these fields, which it lists as unused
+ * or leaves out:
+ * - device configuration bits 9-8, Aconfig1-0 (CD1020 table 7: unused);
+ * - low-power mode configuration bits 7-4, the interrupt timer int3-0
+ *   (CD1020 table 19: unused, only poll3-0);
+ * - the slow polling SP/SG and wake-up debounce SP/SG registers,
+ *   addresses 0x18-0x1b (absent from CD1020 table 4): a command to them
+ *   is a wrong address, an SPI error (CD1020 table 35).
+ * Unused bits read 0 and ignore writes, as in the MC33978.
  *
  * Not modelled: analog levels (thresholds, wetting and sustain currents,
  * the AMUX voltage), the polling and interrupt timers of low-power mode,
@@ -140,6 +156,22 @@ static const uint32_t mc33978_mask[MC33978_NUM_REGS] = {
     [REG_AMUX]     = 0x7f,
 };
 
+/* the CD1020: no Aconfig, no interrupt timer, no 0x18-0x1b */
+static const uint32_t cd1020_mask[MC33978_NUM_REGS] = {
+    [REG_DEVCFG]   = 0x3cff,
+    [REG_TRI_SP]   = SP_BITS,   [REG_TRI_SG]   = SG_BITS,
+    [REG_WET_SP]   = 0xffffff,  [REG_WET_SG0]  = 0xffffff,
+    [REG_WET_SG1]  = 0x3ffff,
+    [REG_CWET_SP]  = SP_BITS,   [REG_CWET_SG]  = SG_BITS,
+    [REG_IE_SP]    = SP_BITS,   [REG_IE_SG]    = SG_BITS,
+    [REG_LPM_CFG]  = 0x0f,
+    [REG_WAKE_SP]  = SP_BITS,   [REG_WAKE_SG]  = SG_BITS,
+    [REG_CMP_SP]   = SP_BITS,   [REG_CMP_SG]   = SG_BITS,
+    [REG_LPMTH_SP] = SP_BITS,   [REG_LPMTH_SG] = SG_BITS,
+    [REG_POLL_SP]  = SP_BITS,   [REG_POLL_SG]  = SG_BITS,
+    [REG_AMUX]     = 0x7f,
+};
+
 /* power-on values ("Default on POR" rows of tables 14-43) */
 static const uint32_t mc33978_por[MC33978_NUM_REGS] = {
     [REG_DEVCFG]   = 0x0008ff,  /* WAKE_B VDDQ check, SP0-7 to battery */
@@ -151,6 +183,14 @@ static const uint32_t mc33978_por[MC33978_NUM_REGS] = {
     [REG_LPM_CFG]  = 0x0f,      /* interrupt timer off, 64 ms polling */
     [REG_WAKE_SP]  = SP_BITS,   [REG_WAKE_SG]  = SG_BITS,
 };
+
+/* every configuration register to its power-on value, the variant's bits */
+static void mc33978_load_por(MC33978State *s)
+{
+    for (int i = 0; i < MC33978_NUM_REGS; i++) {
+        s->regs[i] = mc33978_por[i] & s->wmask[i];
+    }
+}
 
 static uint32_t mc33978_pair(MC33978State *s, int sp_reg, int sg_reg)
 {
@@ -299,7 +339,7 @@ static void mc33978_command(MC33978State *s, uint32_t word)
         if (!wr) {
             break;
         }
-        memcpy(s->regs, mc33978_por, sizeof(s->regs));
+        mc33978_load_por(s);
         s->last_cmd = STATUS_CMD_BYTE;
         return;
     case REG_SPI_CHECK:
@@ -311,11 +351,11 @@ static void mc33978_command(MC33978State *s, uint32_t word)
         s->last_cmd = cmd;
         return;
     default:
-        if (addr >= MC33978_NUM_REGS || !mc33978_mask[addr]) {
+        if (addr >= MC33978_NUM_REGS || !s->wmask[addr]) {
             break;
         }
         if (wr) {
-            s->regs[addr] = data & mc33978_mask[addr];
+            s->regs[addr] = data & s->wmask[addr];
         }
         s->last_cmd = cmd;
         return;
@@ -413,7 +453,7 @@ static void mc33978_reset(DeviceState *dev)
 {
     MC33978State *s = MC33978(dev);
 
-    memcpy(s->regs, mc33978_por, sizeof(s->regs));
+    mc33978_load_por(s);
     timer_del(s->pulse_timer);
     s->int_pulse = false;
     s->faults = FAULT_POR;
@@ -437,6 +477,16 @@ static void mc33978_realize(SSIPeripheral *dev, Error **errp)
                             MC33978_NUM_SP);
     qdev_init_gpio_out_named(DEVICE(dev), &s->int_b, "int-b", 1);
     s->pulse_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, mc33978_pulse_end, s);
+}
+
+static void mc33978_init(Object *obj)
+{
+    MC33978(obj)->wmask = mc33978_mask;
+}
+
+static void cd1020_init(Object *obj)
+{
+    MC33978(obj)->wmask = cd1020_mask;
 }
 
 static const VMStateDescription vmstate_mc33978 = {
@@ -476,12 +526,35 @@ static void mc33978_class_init(ObjectClass *oc, const void *data)
     set_bit(DEVICE_CATEGORY_MISC, dc->categories);
 }
 
+static void mc34978_class_init(ObjectClass *oc, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(oc);
+
+    dc->desc = "NXP MC34978 multiple switch detection interface";
+}
+
+static void cd1020_class_init(ObjectClass *oc, const void *data)
+{
+    DEVICE_CLASS(oc)->desc = "NXP CD1020 multiple switch detection interface";
+}
+
 static const TypeInfo mc33978_types[] = {
     {
         .name = TYPE_MC33978,
         .parent = TYPE_SSI_PERIPHERAL,
         .instance_size = sizeof(MC33978State),
+        .instance_init = mc33978_init,
         .class_init = mc33978_class_init,
+    }, {
+        .name = TYPE_MC33CD1020,
+        .parent = TYPE_MC33978,
+        .instance_init = cd1020_init,
+        .class_init = cd1020_class_init,
+    },
+    {
+        .name = TYPE_MC34978,
+        .parent = TYPE_MC33978,
+        .class_init = mc34978_class_init,
     },
 };
 

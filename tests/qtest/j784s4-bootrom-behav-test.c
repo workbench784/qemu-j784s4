@@ -12,6 +12,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
+#include <sys/socket.h>
 #include "qemu/bitops.h"
 #include "qemu/bswap.h"
 #include "libqtest.h"
@@ -1548,6 +1549,55 @@ static void test_medium(void)
     unlink(img);
 }
 
+/*
+ * TRM 4.4.9 Table 4-71 (eMMC: bootAck 1, bootAlt 1, the card's boot
+ * operation) and 4.1.2 Table 4-1 (boot partition, falling back to the
+ * file system): the ROM reads the partition EXT_CSD PARTITION_CONFIG
+ * enables (-global emmc.boot-config: BOOT_ACK [6], BOOT_PARTITION_ENABLE
+ * [5:3]), boot partition 1 or 2 or the user area from 0; with no
+ * acknowledge or no partition enabled the boot operation fails, and with
+ * no file system on the user area nothing boots.
+ */
+static void test_emmc_boot_op(void)
+{
+    static const struct {
+        const char *name;
+        unsigned cfg;
+        off_t at;           /* the image's offset on the drive */
+        bool boots;
+    } c[] = {
+        { "ack, boot partition 1", 0x48, 0, true },
+        { "ack, boot partition 2", 0x50, MEDIUM_EMMC_BOOT, true },
+        { "ack, boot partition 2, image in 1", 0x50, 0, false },
+        { "ack, user area", 0x78, 2 * MEDIUM_EMMC_BOOT, true },
+        { "ack, user area, image in boot partition 1", 0x78, 0, false },
+        { "no ack, boot partition 1", 0x08, 0, false },
+        { "ack, no partition enabled", 0x40, 0, false },
+        { "nothing enabled", 0x00, 0, false },
+    };
+    g_autofree char *img = tiboot3_sbl(MSRAM, 0, sbl8, sizeof(sbl8));
+
+    for (int i = 0; i < ARRAY_SIZE(c); i++) {
+        g_autofree char *fe = medium_file(img, c[i].at, MEDIUM_EMMC_SIZE);
+        QTestState *qts;
+        char magic[8] = { 0 };
+
+        g_test_message("%s: PARTITION_CONFIG 0x%02x", c[i].name, c[i].cfg);
+        qts = qtest_initf("-machine j784s4-evm,tiboot3=medium,"
+                          "mcu-bootmode=0x08,main-bootmode=0x01 "
+                          "-global emmc.boot-config=%u "
+                          "-drive if=sd,index=0,format=raw,file=%s",
+                          c[i].cfg, fe);
+        g_assert_cmphex(qtest_readl(qts, MSRAM), ==,
+                        c[i].boots ? 0xeafffffe : 0);
+        qtest_memread(qts, ROM_EXTBOOT_DATA, magic, 7);
+        g_assert_cmpstr(magic, ==, c[i].boots ? "EXTBOOT" : "");
+        qtest_quit(qts);
+        unlink(fe);
+    }
+    unlink(img);
+}
+
 /* Write @len bytes of @data at @at into the file @path. */
 static void put_at(const char *path, const void *data, size_t len, off_t at)
 {
@@ -3079,6 +3129,243 @@ static void test_backup_mode(void)
     unlink(good);
 }
 
+/*
+ * Ethernet boot (TRM SPRUJ52E 4.6.6, Table 4-69): the ROM stand-in's
+ * BOOTP/TFTP client on MCU_CPSW0 port 1, here a socket netdev with the
+ * test as the BOOTP and TFTP server. MCU_BOOTMODE[5:3] = 100: RGMII.
+ */
+#define EN_MAC              "02:12:34:56:78:9a"
+#define EN_YIADDR           0xc0a8010a      /* 192.168.1.10 */
+#define EN_SIADDR           0xc0a80101      /* 192.168.1.1 */
+#define EN_SPORT            3000            /* the server's TFTP port */
+
+static const uint8_t en_mac[6] = { 0x02, 0x12, 0x34, 0x56, 0x78, 0x9a };
+static const uint8_t en_smac[6] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x01 };
+
+typedef struct EnHost {
+    QTestState *qts;
+    int fd;
+} EnHost;
+
+static void en_open(EnHost *h)
+{
+    int sv[2];
+
+    g_assert_cmpint(socketpair(PF_UNIX, SOCK_STREAM, 0, sv), ==, 0);
+    h->fd = sv[0];
+    h->qts = qtest_initf("-machine j784s4-evm,tiboot3=medium,"
+                         "mcu-bootmode=0x20,main-bootmode=0x00 -nodefaults "
+                         "-nic socket,fd=%d,mac=" EN_MAC, sv[1]);
+    close(sv[1]);
+}
+
+static void en_close(EnHost *h)
+{
+    qtest_quit(h->qts);
+    close(h->fd);
+}
+
+/* The next frame the ROM sends within @ms of virtual time; -1 if none */
+static int en_recv(EnHost *h, uint8_t *buf, size_t max, int ms)
+{
+    uint32_t be;
+
+    for (int i = 0; i < ms; i++) {
+        if (recv(h->fd, &be, 4, MSG_DONTWAIT) == 4) {
+            uint32_t len = be32_to_cpu(be);
+
+            g_assert(len <= max);
+            g_assert_cmpint(recv(h->fd, buf, len, MSG_WAITALL), ==, len);
+            return len;
+        }
+        qtest_clock_step(h->qts, 1000000);
+    }
+    return -1;
+}
+
+/* A frame to the ROM: Ethernet II (@type) IPv4 UDP unless @type isn't */
+static void en_send(EnHost *h, uint16_t type, uint16_t frag, uint32_t src,
+                    uint32_t dst, uint16_t sport, uint16_t dport,
+                    const uint8_t *d, size_t len)
+{
+    uint8_t f[1600] = { 0 };
+    uint8_t *ip = f + 14, *u = ip + 20;
+    uint32_t n = 14 + 20 + 8 + len, be = cpu_to_be32(n);
+
+    memcpy(f, en_mac, 6);
+    memcpy(f + 6, en_smac, 6);
+    stw_be_p(f + 12, type);
+    ip[0] = 0x45;
+    stw_be_p(ip + 2, 20 + 8 + len);
+    stw_be_p(ip + 6, frag);
+    ip[8] = 64;
+    ip[9] = 17;
+    stl_be_p(ip + 12, src);
+    stl_be_p(ip + 16, dst);
+    stw_be_p(u, sport);
+    stw_be_p(u + 2, dport);
+    stw_be_p(u + 4, 8 + len);
+    memcpy(u + 8, d, len);
+    g_assert_cmpint(send(h->fd, &be, 4, 0), ==, 4);
+    g_assert_cmpint(send(h->fd, f, n, 0), ==, (ssize_t)n);
+}
+
+static void en_bootp_reply(uint8_t *b)
+{
+    memset(b, 0, 300);
+    b[0] = 2;
+    b[1] = 1;
+    b[2] = 6;
+    stl_be_p(b + 4, 1);
+    stl_be_p(b + 16, EN_YIADDR);
+    stl_be_p(b + 20, EN_SIADDR);
+    memcpy(b + 28, en_mac, 6);
+    strcpy((char *)b + 108, "tiboot3.bin");
+    stl_be_p(b + 236, 0x63825363);
+    b[240] = 255;
+}
+
+/* The ROM's BOOTP request (4.6.6.2.1.2.1-4.6.6.2.1.2.4) */
+static void en_check_bootp(const uint8_t *f, int n)
+{
+    static const uint8_t opt[] = {
+        60, 16, 'T', 'I', ' ', 'K', '3', ' ', 'B', 'o', 'o', 't', 'p', ' ',
+        'B', 'o', 'o', 't', 61, 7, 1, 0x02, 0x12, 0x34, 0x56, 0x78, 0x9a, 255
+    };
+    const uint8_t *ip = f + 14, *u = ip + 20, *b = u + 8;
+
+    g_assert_cmpint(n, >=, 14 + 20 + 8 + 300);
+    for (int i = 0; i < 6; i++) {
+        g_assert_cmphex(f[i], ==, 0xff);
+    }
+    g_assert_cmpmem(f + 6, 6, en_mac, 6);
+    g_assert_cmphex(lduw_be_p(f + 12), ==, 0x0800);
+    g_assert_cmphex(ip[0], ==, 0x45);
+    g_assert_cmpuint(lduw_be_p(ip + 4), ==, 1);         /* ID */
+    g_assert_cmphex(ip[8], ==, 0x10);                   /* TTL */
+    g_assert_cmpuint(ip[9], ==, 17);
+    g_assert_cmphex((uint32_t)ldl_be_p(ip + 12), ==, 0);
+    g_assert_cmphex((uint32_t)ldl_be_p(ip + 16), ==, 0xffffffff);
+    g_assert_cmpuint(lduw_be_p(u), ==, 68);
+    g_assert_cmpuint(lduw_be_p(u + 2), ==, 67);
+    g_assert_cmpuint(b[0], ==, 1);
+    g_assert_cmpuint(b[1], ==, 1);
+    g_assert_cmpuint(b[2], ==, 6);
+    g_assert_cmphex((uint32_t)ldl_be_p(b + 4), ==, 1);            /* xid */
+    g_assert_cmpmem(b + 28, 6, en_mac, 6);              /* chaddr */
+    g_assert_cmphex((uint32_t)ldl_be_p(b + 236), ==, 0x63825363);
+    g_assert_cmpmem(b + 240, sizeof(opt), opt, sizeof(opt));
+}
+
+/*
+ * The ROM broadcasts its BOOTP request; a reply in a VLAN-tagged frame,
+ * an 802.3 frame or an IP fragment is dropped (4.6.6.2.1.1); the good
+ * reply gets a TFTP read request for its boot file to its server, each
+ * DATA block an ACK (a repeated one ACKed, not taken twice), and after
+ * the short last block the image boots: the SBL at its destAddr,
+ * "EXTBOOT" and boot index 0 (4.6.6.3).
+ */
+static void test_eth_boot(void)
+{
+    g_autoptr(GByteArray) img = xm_image(xm_prog, ARRAY_SIZE(xm_prog), 3000);
+    uint8_t f[1600], b[300], d[516];
+    char magic[8] = { 0 };
+    uint16_t rport, blk;
+    size_t off;
+    int n;
+    EnHost h;
+
+    g_assert_cmpuint(img->len % 512, !=, 0);
+    en_open(&h);
+    n = en_recv(&h, f, sizeof(f), 50);
+    g_assert_cmpint(n, >, 0);
+    en_check_bootp(f, n);
+    g_assert_cmphex(qtest_readl(h.qts, MSRAM), ==, 0);
+
+    en_bootp_reply(b);
+    en_send(&h, 0x8100, 0, EN_SIADDR, 0xffffffff, 67, 68, b, 300);
+    en_send(&h, 0x0130, 0, EN_SIADDR, 0xffffffff, 67, 68, b, 300);
+    en_send(&h, 0x0800, 0x2000, EN_SIADDR, 0xffffffff, 67, 68, b, 300);
+    /* dropped: nothing until the next BOOTP request, 4 s on */
+    n = en_recv(&h, f, sizeof(f), 5000);
+    g_assert_cmpint(n, >, 0);
+    en_check_bootp(f, n);
+
+    en_send(&h, 0x0800, 0, EN_SIADDR, 0xffffffff, 67, 68, b, 300);
+    n = en_recv(&h, f, sizeof(f), 50);
+    g_assert_cmpint(n, >=, 14 + 20 + 8 + 2 + 12 + 6);
+    g_assert_cmpmem(f, 6, en_smac, 6);
+    g_assert_cmphex((uint32_t)ldl_be_p(f + 26), ==, EN_YIADDR);
+    g_assert_cmphex((uint32_t)ldl_be_p(f + 30), ==, EN_SIADDR);
+    g_assert_cmpuint(lduw_be_p(f + 36), ==, 69);
+    rport = lduw_be_p(f + 34);
+    g_assert_cmpuint(lduw_be_p(f + 42), ==, 1);         /* RRQ */
+    g_assert_cmpmem(f + 44, 18, "tiboot3.bin\0octet\0", 18);
+
+    for (off = 0, blk = 1; ; blk++) {
+        size_t len = MIN(512, img->len - off);
+
+        stw_be_p(d, 3);
+        stw_be_p(d + 2, blk);
+        memcpy(d + 4, img->data + off, len);
+        en_send(&h, 0x0800, 0, EN_SIADDR, EN_YIADDR, EN_SPORT, rport, d,
+                len + 4);
+        n = en_recv(&h, f, sizeof(f), 50);
+        g_assert_cmpint(n, >, 0);
+        g_assert_cmpuint(lduw_be_p(f + 36), ==, EN_SPORT);
+        g_assert_cmpuint(lduw_be_p(f + 42), ==, 4);     /* ACK */
+        g_assert_cmpuint(lduw_be_p(f + 44), ==, blk);
+        if (blk == 1) {
+            /* our ACK lost: block 1 again, ACKed, not taken twice */
+            en_send(&h, 0x0800, 0, EN_SIADDR, EN_YIADDR, EN_SPORT, rport,
+                    d, len + 4);
+            n = en_recv(&h, f, sizeof(f), 50);
+            g_assert_cmpint(n, >, 0);
+            g_assert_cmpuint(lduw_be_p(f + 44), ==, 1);
+        }
+        off += len;
+        if (len < 512) {
+            break;
+        }
+        g_assert_cmphex(qtest_readl(h.qts, MSRAM), ==, 0);
+    }
+    g_assert_cmphex(qtest_readl(h.qts, MSRAM), ==, xm_prog[0]);
+    g_assert_cmphex(qtest_readl(h.qts, MSRAM + 16), ==, A_B_SELF);
+    qtest_memread(h.qts, ROM_EXTBOOT_DATA, magic, 7);
+    g_assert_cmpstr(magic, ==, "EXTBOOT");
+    g_assert_cmphex(qtest_readl(h.qts, ROM_BOOT_INDEX), ==, 0);
+    en_close(&h);
+}
+
+/*
+ * No BOOTP server: a request every BOOTP timeout (4 s), the first and
+ * 10 retries (Table 4-69), each with IPv4 ID 1; then the Ethernet boot
+ * fails, nothing more is sent and nothing boots.
+ */
+static void test_eth_bootp_retry(void)
+{
+    uint8_t f[1600];
+    int64_t last = 0;
+    int count = 0, n;
+    EnHost h;
+
+    en_open(&h);
+    while ((n = en_recv(&h, f, sizeof(f), 4100)) > 0) {
+        int64_t now = qtest_clock_step(h.qts, 0 + 1);
+
+        en_check_bootp(f, n);
+        if (count) {
+            g_assert_cmpint(now - last, >=, 3990000000LL);
+            g_assert_cmpint(now - last, <=, 4010000000LL);
+        }
+        last = now;
+        g_assert_cmpint(++count, <=, 11);
+    }
+    g_assert_cmpint(count, ==, 11);
+    g_assert_cmphex(qtest_readl(h.qts, MSRAM), ==, 0);
+    en_close(&h);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -3087,10 +3374,14 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-bootrom/config-pins", test_config_pins);
     qtest_add_func("/j784s4-bootrom/medium", test_medium);
     qtest_add_func("/j784s4-bootrom/medium-ports", test_medium_ports);
+    qtest_add_func("/j784s4-bootrom/emmc-boot-op", test_emmc_boot_op);
     qtest_add_func("/j784s4-bootrom/mmcsd-fs", test_mmcsd_fs);
     qtest_add_func("/j784s4-bootrom/i2c-boot", test_i2c_boot);
     qtest_add_func("/j784s4-bootrom/ospi-protocol", test_ospi_protocol);
     qtest_add_func("/j784s4-bootrom/uart-boot", test_uart_boot);
+    qtest_add_func("/j784s4-bootrom/eth-boot", test_eth_boot);
+    qtest_add_func("/j784s4-bootrom/eth-bootp-retry",
+                   test_eth_bootp_retry);
     qtest_add_func("/j784s4-bootrom/uart-ping", test_uart_ping);
     qtest_add_func("/j784s4-bootrom/uart-errors", test_uart_errors);
     qtest_add_func("/j784s4-bootrom/spi-protocols", test_spi_protocols);

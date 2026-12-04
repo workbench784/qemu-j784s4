@@ -39,6 +39,10 @@ config MC33972
     bool
     depends on SSI
 
+config CD1030
+    bool
+    depends on SSI
+
 config TCA6416
     bool
     depends on I2C

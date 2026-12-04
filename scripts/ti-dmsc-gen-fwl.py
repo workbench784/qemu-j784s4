@@ -136,10 +136,28 @@ for _n in ("CBASS_AC_CFG0", "CBASS_AC_CFG_NONSAFE0", "CBASS_AC_NONSAFE0",
 # Firewall ID -> (instance, workbook block name, regions); 3 Priv-ID slots
 # each (PERMISSION_0-2). VPAC0's IDs are Figure 6-49's; VPAC1's follow from
 # its instance addresses by the ID rule (Figure 6-49 shows one VPAC:
-# HW-VERIFY in hw/misc/ti-dmsc-j784s4.c). Register store and TISCI only:
-# no protected range (no cover row; their addresses are bank-local or
-# VPAC-local) and no boot entry (TISCI soc_firewalls has none: reset values
-# until a host programs them).
+# HW-VERIFY in hw/misc/ti-dmsc-j784s4.c). No boot entry (TISCI
+# soc_firewalls has none: reset values until a host programs them). SCRM
+# (SL2 banks 0-3): enforced the same way over bank m of the VPAC's SL2 (its
+# region resets 0x0-0x1FFFF: 128 KB a bank, 4 x 128 KB = the 512 KB SL2),
+# START/END compared bank-local, logged in the VPAC's SCRMGLB.
+# HW-VERIFY(vpac-sl2): bank m is the SL2's contiguous 128 KB at window +
+# m x 0x20000 and its firewall compares the address less that base; TI:
+# Table 2-1 names the window CBASS_STRIPE_MSRAM_SLV (a striped bank
+# interleave, granule not given), 6.7.2.5 says nothing of the banks; check:
+# on a board enable 6081 region 0 (0x0-0x1FFFF) for one Priv-ID only, read
+# 0x4F00020000 and 0x4F00000040 from another master and read
+# VPAC0_DMSC_VPAC_SCRMGLB HEADER0 (0x45B0D824) after each. SCRP:
+# enforced like WORKBOOK_COVER's firewalls over the merged ranges of their
+# region resets, placed in the VPAC's window (VPAC_LOCAL) and with region
+# START/END compared VPAC-local (the cover row's `local`), logged in the
+# VPAC's SCRPGLB; 6048/6064 (ECC_AGGR, under SoC firewalls 2719/2720 at
+# 0x02A6xxxx) and 6049/6065 (VPAC_REGS, no region reset) get no cover row.
+# HW-VERIFY(bus): SCRP regions match VPAC-local addresses (an access at the
+# VPAC window base + START..END); TI: the workbook's resets are VPAC-local
+# (6051 HTS 0x10000-0x1FFFF), the TRM says nothing of the compare; check:
+# on a board enable 6051 region 0 for one Priv-ID only, read 0x03810000
+# from another master and read VPAC0_DMSC_VPAC_SCRPGLB HEADER0 (0x45B0DC24).
 VPAC_SCR = {}
 for _v, _p, _m in (("VPAC0", 6048, 6080), ("VPAC1", 6064, 6084)):
     for _i, _b, _n in ((0, "ECC_AGGR_CFG", 2), (1, "VPAC_REGS_CFG", 1),
@@ -152,6 +170,12 @@ for _v, _p, _m in (("VPAC0", 6048, 6080), ("VPAC1", 6064, 6084)):
     for _i in range(4):
         VPAC_SCR[_m + _i] = (_v, "SCRMFW_MSRAM%d_FW" % _i, 8)
 VPAC_SCR_REGIONS = ("VPAC_DMSC_VPAC_SCRMFW", "VPAC_DMSC_VPAC_SCRPFW")
+VPAC_LOCAL = {"VPAC0": 0x03800000, "VPAC1": 0x03C00000}  # TRM Table 2-1
+VPAC_SL2 = {"VPAC0": 0x4F00000000, "VPAC1": 0x4F00400000}  # TRM Table 2-1
+VPAC_SL2_BANK = 0x20000
+for _v in VPAC_LOCAL:
+    GLB_OF_IP[_v + "_SCRP"] = _v + "_DMSC_VPAC_SCRPGLB"
+    GLB_OF_IP[_v + "_SCRM"] = _v + "_DMSC_VPAC_SCRMGLB"
 
 
 def add_vpac_scr(fw):
@@ -481,6 +505,28 @@ def main():
         for lo, hi in merged:
             cover.append((lo, hi, fid, 0, 0, "TI_J784S4_FWL_PATH_ALL", ip,
                           tgt, iface, fw[fid]["base"]))
+    for fid, (inst, blk, nreg) in sorted(VPAC_SCR.items()):
+        if not blk.startswith(("SCRPFW_", "SCRMFW_")):
+            continue
+        rr = sorted({(rs[1] << 32 | rs[0], rs[3] << 32 | rs[2])
+                     for (f, rg), rs in resets.items() if f == fid})
+        merged = []
+        for lo, hi in rr:
+            if merged and lo <= merged[-1][1] + 1:
+                merged[-1][1] = max(merged[-1][1], hi)
+            else:
+                merged.append([lo, hi])
+        if blk.startswith("SCRMFW_"):
+            loc = VPAC_SL2[inst] + int(blk[12]) * VPAC_SL2_BANK
+            ip, iface = inst + "_SCRM", "SL2"
+        else:
+            loc = VPAC_LOCAL[inst]
+            ip, iface = inst + "_SCRP", "CFG"
+        for lo, hi in merged:
+            cover.append((loc + lo, loc + hi, fid, 0, 0,
+                          "TI_J784S4_FWL_PATH_ALL", ip,
+                          inst + " " + blk[7:-3], iface, fw[fid]["base"],
+                          0, loc))
 
     # The GLB loggers of Tables 2-1 to 2-3.
     glbs = {}
@@ -662,7 +708,8 @@ def main():
         w("static const TIJ784S4FwlCover j784s4_fwl_cover[] = {\n")
         for lo, hi, fid, first, size, path_c, ip, tgt, iface, base, \
                 *ln in cover:
-            ln = ", %d" % ln[0] if ln else ""
+            ln = "".join(", %d" % v if not k else ", 0x%x" % v
+                         for k, v in enumerate(ln))
             w("    { 0x%011x, 0x%011x, %5d, %4d, %5d, %s, %3d%s }, "
               "/* %s %s */\n"
               % (lo, hi, fid, first, size, path_c, glb_of(fid, ip), ln, tgt,

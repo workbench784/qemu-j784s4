@@ -85,12 +85,14 @@
 #define EV_H3A_AEW              BIT(1)
 #define EV_H3A_AF               BIT(2)
 #define EV_H3A                  BIT(3)
+#define EV_H3A_BUF_OVF          BIT(4)
 #define EV_NSF4V_LINEMEM        BIT(5)
 #define EV_GLBCE_CFG_ERR        BIT(8)
 #define EV_GLBCE_FILT_START     BIT(9)
 #define EV_GLBCE_FILT_DONE      BIT(10)
 #define EV_FCFA_CFG_ERR         BIT(14)
 #define EV_FCC_CFG_ERR          BIT(15)
+#define EV_FCC_OUTIF_OVF        BIT(16)
 #define EV_FCC_HIST_READ_ERR    BIT(17)
 #define EV_EE_CFG_ERR           BIT(18)
 #define EV_LSE_FR_DONE          BIT(20)
@@ -550,6 +552,102 @@ static void test_h3a_one_engine(void)
 }
 
 /*
+ * Sheet 248 H3A_PCR.OVF (R/W1TC) and TRM 6.7.3.2.3.1 H3A_BUF_OVRFLOW: an
+ * H3A engine on with no LSE H3A output channel (H3A_BUF_BA.ENABLE 0)
+ * overflows the H3A output buffer at the frame's end; with the channel on
+ * it does not.
+ */
+static void test_h3a_overflow(void)
+{
+    QTestState *q = viss_start();
+
+    wr(q, H3A_PCR, 0xffc007f8);                         /* engines off */
+    frame_begin(q);
+    frame_end(q);
+    g_assert_cmphex(rd(q, H3A_PCR), ==, 0xffc007f8);
+
+    wr(q, H3A_PCR, 0xffc007f8 | BIT(0));                /* AF_EN */
+    wr(q, LSE_H3A_BUF_BA, BIT(31));                     /* channel on */
+    frame_begin(q);
+    frame_end(q);
+    g_assert_cmphex(rd(q, H3A_PCR), ==, 0xffc007f8 | BIT(0));
+    g_assert_cmphex(rd(q, INTD_ST_L0(0)) & EV_H3A_BUF_OVF, ==, 0);
+
+    wr(q, LSE_H3A_BUF_BA, 0);                           /* channel off */
+    frame_begin(q);
+    g_assert_cmphex(rd(q, H3A_PCR) & BIT(21), ==, 0);
+    frame_end(q);
+    g_assert_cmphex(rd(q, H3A_PCR), ==, 0xffc007f8 | BIT(0) | BIT(21));
+    g_assert_cmphex(rd(q, INTD_ST_L0(0)) & EV_H3A_BUF_OVF, ==,
+                    EV_H3A_BUF_OVF);
+    wr(q, H3A_PCR, 0xffc007f8 | BIT(0));                /* 0: OVF kept */
+    g_assert_cmphex(rd(q, H3A_PCR) & BIT(21), ==, BIT(21));
+    wr(q, H3A_PCR, 0xffc007f8 | BIT(0) | BIT(21));      /* W1TC */
+    g_assert_cmphex(rd(q, H3A_PCR), ==, 0xffc007f8 | BIT(0));
+    qtest_quit(q);
+}
+
+/*
+ * FLEXCC_INT_STATUS OVERFLOW_IF_* (VPAC0 0x03910068 bits 4:0, R/W1TC) and
+ * VISS event 16 FCC_OUTIF_OVF_ERR (TRM 6.7.2.4): an FCC output interface
+ * enabled in FLEXCC_CFG_1 that no enabled LSE output channel takes through
+ * LSEOUT_MUX_CNTL (reset 2200h) overflows at the frame's end; FCP2's only
+ * with FCP2_CNTL.PIXCLK_EN.  The FIFO cause itself is a HW-VERIFY choice.
+ */
+static void test_fcc_overflow(void)
+{
+    const uint64_t lseout_mux = 0x100044, fcp2 = 0x60000;
+    QTestState *q = viss_start();
+
+    g_assert_cmphex(rd(q, lseout_mux), ==, 0x2200);
+    wr(q, LSE_DST_BA(0), BIT(31));                      /* LSE[0]: FCP Y12 */
+    wr(q, FCC_CFG_1, BIT(11));                          /* Y12 */
+    frame_begin(q);
+    frame_end(q);
+    g_assert_cmphex(rd(q, FCC_INT_STATUS), ==, 0);
+    g_assert_cmphex(rd(q, INTD_ST_L0(0)) & EV_FCC_OUTIF_OVF, ==, 0);
+
+    wr(q, FCC_CFG_1, BIT(11) | BIT(12));                /* Y12, UV12 */
+    frame_begin(q);
+    g_assert_cmphex(rd(q, FCC_INT_STATUS), ==, 0);
+    frame_end(q);
+    g_assert_cmphex(rd(q, FCC_INT_STATUS), ==, BIT(1));  /* UV12 lost */
+    g_assert_cmphex(rd(q, INTD_ST_L0(0)) & EV_FCC_OUTIF_OVF, ==,
+                    EV_FCC_OUTIF_OVF);
+    wr(q, FCC_INT_STATUS, 0);                           /* 0: kept */
+    g_assert_cmphex(rd(q, FCC_INT_STATUS), ==, BIT(1));
+    wr(q, FCC_INT_STATUS, BIT(1));                      /* W1TC */
+    g_assert_cmphex(rd(q, FCC_INT_STATUS), ==, 0);
+
+    wr(q, LSE_DST_CFG(0), BIT(28));     /* YUV422: LSE[1]'s FCP UV12 too */
+    frame_begin(q);
+    frame_end(q);
+    g_assert_cmphex(rd(q, FCC_INT_STATUS), ==, 0);
+
+    /* LSE[0] to FCP2 Y12: FCP's Y12 lost; FCP2's Y12 taken */
+    wr(q, lseout_mux, 0x2201);
+    wr(q, fcp2 + FCC_CFG_1, BIT(11) | (2 << 18));       /* Y12, B8 */
+    frame_begin(q);
+    frame_end(q);
+    g_assert_cmphex(rd(q, FCC_INT_STATUS), ==, BIT(0));
+    g_assert_cmphex(rd(q, fcp2 + FCC_INT_STATUS), ==, 0);   /* no PIXCLK */
+    wr(q, FCP2_CNTL, BIT(0));
+    frame_begin(q);
+    frame_end(q);
+    g_assert_cmphex(rd(q, fcp2 + FCC_INT_STATUS), ==, BIT(4));  /* S8B8 */
+    wr(q, LSE_DST_BA(4), BIT(31));
+    wr(q, lseout_mux, 0x12201);                         /* LSE[4]: FCP2 S8 */
+    wr(q, fcp2 + FCC_INT_STATUS, 0x1f);
+    wr(q, FCC_INT_STATUS, 0x1f);
+    wr(q, FCC_CFG_1, BIT(12));                          /* UV12 only */
+    frame_begin(q);
+    frame_end(q);
+    g_assert_cmphex(rd(q, fcp2 + FCC_INT_STATUS), ==, 0);
+    g_assert_cmphex(rd(q, FCC_INT_STATUS), ==, 0);
+    qtest_quit(q);
+}
+
+/*
  * H3A_ADVANCED (VPAC0 0x0392047C): AF_MODE is stored R/W (its effect needs
  * the ID key, sheet 248), AEW_MODE takes a write only after the ID key
  * 0xDC00; the key is taken at [31:16] (sheet 248) or [31:15] (TRM
@@ -804,6 +902,8 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-vpac-viss/lse-yuv422", test_lse_yuv422);
     qtest_add_func("/j784s4-vpac-viss/defaults", test_defaults);
     qtest_add_func("/j784s4-vpac-viss/h3a-one-engine", test_h3a_one_engine);
+    qtest_add_func("/j784s4-vpac-viss/h3a-overflow", test_h3a_overflow);
+    qtest_add_func("/j784s4-vpac-viss/fcc-overflow", test_fcc_overflow);
     qtest_add_func("/j784s4-vpac-viss/h3a-advanced", test_h3a_advanced);
     qtest_add_func("/j784s4-vpac-viss/hist-bank", test_hist_bank);
     qtest_add_func("/j784s4-vpac-viss/glbce-ee-control", test_glbce_ee_control);

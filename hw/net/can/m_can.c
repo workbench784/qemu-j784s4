@@ -88,6 +88,13 @@
  *   while its passive error flag lets the other frame go on. Receivers'
  *   REC and LEC are not moved by those error frames; three or more
  *   senders of one field are resolved two at a time.
+ * - A receiver whose nominal bit time differs by more than 1 % from an
+ *   M_CAN sender's (both timing=bitrate) reads a stuff error, and its
+ *   active error flag destroys the frame (m_can_rate_differs()). Likewise
+ *   for the data bit time (DBTP) of an FD frame with BRS at an FD receiver:
+ *   DLEC = stuff error and IR.PED there, DLEC = Bit1Error and IR.PED at the
+ *   sender whose frame an active receiver destroys
+ *   (m_can_data_rate_differs()).
  * - No bit timing, bus errors other than the above; no error
  *   frames on QEMU's can-bus (a classic node's error frame for an FD frame
  *   does not reach the sender). Unless force-ack=on, a frame nobody
@@ -1039,6 +1046,106 @@ static void m_can_fd_at_classic(MCanState *s, const qemu_can_frame *f)
 }
 
 /*
+ * A frame sent at another nominal bit rate (two M_CAN nodes with
+ * timing=bitrate whose nominal bit times, NBTP at their CAN clocks,
+ * differ by more than 1 %): the receiver samples the frame at its own
+ * bit time, so six equal bits in a row come early, which ISO 11898-1
+ * calls a stuff error. The receiver's side: LEC = stuff error, IR.PEA,
+ * REC + 1 (frozen in restricted operation, m_can_counters()); the frame
+ * is neither stored nor acknowledged there. An error active node's flag
+ * destroys the frame for every node (m_can_destroys_frame()). This is
+ * the case TI names for restricted operation: software that tries bit
+ * rates in turn sees the errors with the node silent, and leaves ASM
+ * after a valid frame (TRM 12.4.4.3.3.5).
+ * HW-VERIFY(mcan): an MCAN receiving a frame sent at another nominal bit rate reads PSR.LEC = 1 (stuff error), sets IR.PEA and its REC goes up by 1 per frame, and the frame is not stored; TI: 12.4.4.3.3.5 says only that restricted operation suits software that tests different bit rates and leaves ASM after a valid frame, silent on the error code; the 1 % limit is the model's (the real limit depends on the frame's bits, the sample point and SJW); check: two MCANs on a bus, the receiver at 250 kbit/s and the sender at 500 kbit/s, send one frame and read the receiver's PSR, IR and ECR (with CCCR.ASM = 1 too: ECR unchanged, CEL + 1)
+ */
+static MCanState *m_can_rate_sender(MCanState *s)
+{
+    CanBusClientState *c;
+    MCanState *o;
+
+    if (!s->bitrate_timing || !s->bus_client.bus) {
+        return NULL;
+    }
+    c = can_bus_current_sender(s->bus_client.bus);
+    if (!c || c == &s->bus_client || c->info != s->bus_client.info) {
+        return NULL;
+    }
+    o = container_of(c, MCanState, bus_client);
+    return o->bitrate_timing ? o : NULL;
+}
+
+static bool m_can_rate_differs(MCanState *s)
+{
+    MCanState *o = m_can_rate_sender(s);
+    uint64_t a, b;
+
+    if (!o) {
+        return false;
+    }
+    a = m_can_nbt(s) * m_can_cclk(o);
+    b = m_can_nbt(o) * m_can_cclk(s);
+    return a * 100 > b * 101 || b * 100 > a * 101;
+}
+
+/*
+ * The data phase of an FD frame with BRS (TRM 12.4.4.3.3.4: the bit rate
+ * switches to DBTP's at the BRS bit and back at the CRC delimiter) at a
+ * receiver in CAN FD operation whose data bit time differs by more than
+ * 1 % from the M_CAN sender's: an error in the data phase, which TI shows
+ * in PSR.DLEC ("Type of last error that occurred in the data phase of a
+ * CAN FD format frame with its BRS flag set", sheet 155 PSR) and flags
+ * with IR.PED ("Protocol error in data phase detected (MCAN_PSR[10-8]
+ * DLEC != 0,7)", sheet 155 IR). The receiver's side: DLEC = stuff error,
+ * IR.PED, REC + 1; the sender's (after an active receiver's error flag):
+ * DLEC = Bit1Error, IR.PED, TEC + 8 (m_can_tx_one()).
+ * HW-VERIFY(mcan): an MCAN in CAN FD operation receiving an FD frame with BRS whose data bit rate differs from its own DBTP (nominal rates equal) reads PSR.DLEC = 1 (stuff error), PSR.LEC unchanged, IR.PED and REC + 1, the frame not stored; the sender reads PSR.DLEC = 4 (Bit1Error), IR.PED and TEC + 8 per try; TI: sheet 155 PSR.DLEC/IR.PED say a data-phase error goes to DLEC and sets PED, silent on which error code a data rate mismatch gives (a CRC error is as likely); the 1 % limit is the model's; check: two MCANs on a bus with CCCR.FDOE = BRSE = 1, equal NBTP, the receiver's DBTP at 1 Mbit/s and the sender's at 2 Mbit/s, send one FD frame with BRS and read both nodes' PSR, IR and ECR
+ */
+static bool m_can_data_rate_differs(MCanState *s, const qemu_can_frame *f)
+{
+    MCanState *o;
+    uint64_t a, b;
+
+    if (!(f->flags & QEMU_CAN_FRMF_TYPE_FD) ||
+        !(f->flags & QEMU_CAN_FRMF_BRS) ||
+        !(s->regs[R_CCCR] & CCCR_FDOE)) {
+        return false;
+    }
+    o = m_can_rate_sender(s);
+    if (!o) {
+        return false;
+    }
+    a = m_can_dbt(s) * m_can_cclk(o);
+    b = m_can_dbt(o) * m_can_cclk(s);
+    return a * 100 > b * 101 || b * 100 > a * 101;
+}
+
+static void m_can_data_rate_error(MCanState *s, const qemu_can_frame *f,
+                                  bool destroys)
+{
+    if (destroys) {
+        m_can_rate_sender(s)->data_phase_destroyed = true;
+    }
+    s->regs[R_PSR] = (s->regs[R_PSR] & ~PSR_DLEC) |
+                     (PSR_LEC_STUFF << 8);
+    m_can_set_ir(s, IR_PED);
+    m_can_counters(s, s->tec, s->rec + 1, true);
+    trace_m_can_rx(DEVICE(s)->canonical_path, f->can_id, f->can_dlc,
+                   f->flags, "data-rate-mismatch", -1);
+    m_can_update_irq(s);
+}
+
+static void m_can_rate_error(MCanState *s, const qemu_can_frame *f)
+{
+    s->regs[R_PSR] = (s->regs[R_PSR] & ~PSR_LEC_MASK) | PSR_LEC_STUFF;
+    m_can_set_ir(s, IR_PEA);
+    m_can_counters(s, s->tec, s->rec + 1, true);
+    trace_m_can_rx(DEVICE(s)->canonical_path, f->can_id, f->can_dlc,
+                   f->flags, "rate-mismatch", -1);
+    m_can_update_irq(s);
+}
+
+/*
  * TEST.TX = 10: "Dominant (0) level at the MCAN TX pin" (workbook sheet
  * 155 TEST.TX), which holds the whole bus dominant; in internal loopback
  * the "TX pin is held recessive" (TRM 12.4.4.3.3.9.1), and while
@@ -1148,9 +1255,20 @@ static bool m_can_destroys_frame(CanBusClientState *client,
     MCanState *s = container_of(client, MCanState, bus_client);
 
     if (!m_can_bus_listening(s) || (f->can_id & QEMU_CAN_ERR_FLAG) ||
-        !(f->flags & QEMU_CAN_FRMF_TYPE_FD) ||
-        (s->regs[R_CCCR] & (CCCR_FDOE | CCCR_ASM | CCCR_MON)) ||
+        (s->regs[R_CCCR] & (CCCR_ASM | CCCR_MON)) ||
         (s->regs[R_PSR] & PSR_EP)) {
+        return false;
+    }
+    if (m_can_rate_differs(s)) {
+        m_can_rate_error(s, f);
+        return true;
+    }
+    if (m_can_data_rate_differs(s, f)) {
+        m_can_data_rate_error(s, f, true);
+        return true;
+    }
+    if (!(f->flags & QEMU_CAN_FRMF_TYPE_FD) ||
+        (s->regs[R_CCCR] & CCCR_FDOE)) {
         return false;
     }
     m_can_fd_at_classic(s, f);
@@ -1181,6 +1299,11 @@ static bool m_can_rx_frame(MCanState *s, const qemu_can_frame *f)
     if (f->can_id & QEMU_CAN_ERR_FLAG) {
         return true;
     }
+    if (m_can_rate_differs(s)) {
+        /* error passive, restricted or monitoring: the stuff error alone */
+        m_can_rate_error(s, f);
+        return false;
+    }
     if (fd && !(s->regs[R_CCCR] & CCCR_FDOE)) {
         /*
          * A classic node that sends no error frame (error passive, or in
@@ -1188,6 +1311,11 @@ static bool m_can_rx_frame(MCanState *s, const qemu_can_frame *f)
          * still sees the form error; it doesn't acknowledge.
          */
         m_can_fd_at_classic(s, f);
+        return false;
+    }
+    if (m_can_data_rate_differs(s, f)) {
+        /* error passive, restricted or monitoring: the data-phase error */
+        m_can_data_rate_error(s, f, false);
         return false;
     }
     len = fd ? MIN(f->can_dlc, 64) : MIN(f->can_dlc, 8);
@@ -1738,9 +1866,26 @@ static bool m_can_tx_one(MCanState *s, unsigned b)
         /* the other sender put the same frame on the bus with ours */
         acked = tie == CAN_BUS_TIE_SENT;
     } else if (s->bus_client.bus) {
-        ssize_t r = can_bus_client_send(&s->bus_client, &f, 1);
+        ssize_t r;
+
+        s->data_phase_destroyed = false;
+        r = can_bus_client_send(&s->bus_client, &f, 1);
 
         acked = r > 0;
+        if (r == CAN_BUS_SEND_ERROR_FRAME && s->data_phase_destroyed) {
+            /*
+             * An FD receiver's error flag in the data phase (a data bit
+             * rate it can't follow, m_can_data_rate_differs()): the event
+             * goes to DLEC with IR.PED (sheet 155 PSR.LEC note, IR.PED),
+             * TEC + 8, retransmitted.
+             */
+            s->data_phase_destroyed = false;
+            s->regs[R_PSR] = (s->regs[R_PSR] & ~PSR_DLEC) |
+                             (PSR_LEC_BIT1 << 8);
+            m_can_set_ir(s, IR_PED);
+            m_can_counters(s, s->tec + 8, s->rec, true);
+            return m_can_tx_failed(s, b);
+        }
         if (r == CAN_BUS_SEND_ERROR_FRAME) {
             /*
              * Another node's error frame destroyed the frame (an FD frame at

@@ -356,6 +356,82 @@ static void test_transmit_xtrsh0(void)
 }
 
 /*
+ * Target transmitter with the TX threshold 1 (TRM 12.1.3.4.1.1.3: I2C_BUF
+ * XTRSH 0 in target transmit mode, as the bus controller's length is not
+ * known in advance): XRDY asks for one byte at a time, the host writes one
+ * byte per XRDY, so when the bus controller ends the read nothing is left
+ * in the TX FIFO and the next read gets the host's next byte (with a
+ * higher threshold the bytes beyond the read stay: transmit-leftover).
+ */
+static void test_transmit_threshold_one(void)
+{
+    QTestState *qts = init();
+
+    wr(qts, T, BUF, 0);                     /* XTRSH 0: threshold 1 */
+    m_read(qts, OWN0, 4);
+    for (int i = 0; i < 4; i++) {
+        g_assert_cmphex(rd(qts, T, IRQSTATUS_RAW) &
+                        (ST_XRDY | ST_XUDF | ST_BF), ==, ST_XRDY | ST_XUDF);
+        g_assert_cmpuint(rxstat(qts, M), ==, i);
+        g_assert_cmphex(rd(qts, M, IRQSTATUS_RAW) & ST_ARDY, ==, 0);
+        wr(qts, T, IRQSTATUS, ST_XRDY | ST_XUDF);
+        wr(qts, T, DATA, 0xd0 + i);
+    }
+    g_assert_cmpuint(rxstat(qts, M), ==, 4);
+    g_assert_cmphex(rd(qts, T, IRQSTATUS_RAW) & (ST_AAS | ST_BF | ST_BB), ==,
+                    ST_BF);
+    for (int i = 0; i < 4; i++) {
+        g_assert_cmphex(rd(qts, M, DATA), ==, 0xd0 + i);
+    }
+    /* ARDY of a read once the host has read the RX FIFO */
+    g_assert_cmphex(rd(qts, M, IRQSTATUS_RAW) & (ST_ARDY | ST_NACK), ==,
+                    ST_ARDY);
+
+    /* nothing left over: the next read gets the host's next byte */
+    wr(qts, T, IRQSTATUS, 0xffff);
+    m_read(qts, OWN0, 1);
+    g_assert_cmphex(rd(qts, T, IRQSTATUS_RAW) & ST_XUDF, ==, ST_XUDF);
+    wr(qts, T, DATA, 0xe5);
+    g_assert_cmphex(rd(qts, M, DATA), ==, 0xe5);
+    g_assert_cmphex(rd(qts, M, IRQSTATUS_RAW) & (ST_ARDY | ST_NACK), ==,
+                    ST_ARDY);
+    qtest_quit(qts);
+}
+
+/*
+ * Clock stretching as bus time (TRM 12.1.3.2.2.10): with bus-timing on, a
+ * target whose TX FIFO is empty holds SCL low (XUDF, 12.1.3.2.2.7) and the
+ * bus controller's read waits however long that lasts (1 ms here, some
+ * 8000 of its SCL periods) with BB set and no byte received; once the
+ * host writes, the read goes on in bus time (no ARDY at once) and ends.
+ */
+static void test_stretch_time(void)
+{
+    QTestState *qts = init_timing("on");
+
+    m_read(qts, OWN0, 2);
+    qtest_clock_step(qts, 1000000);
+    g_assert_cmphex(rd(qts, T, IRQSTATUS_RAW) & (ST_AAS | ST_XUDF), ==,
+                    ST_AAS | ST_XUDF);
+    g_assert_cmphex(rd(qts, M, IRQSTATUS_RAW) & (ST_ARDY | ST_BB), ==,
+                    ST_BB);
+    g_assert_cmpuint(rxstat(qts, M), ==, 0);
+
+    wr(qts, T, DATA, 0x5a);
+    wr(qts, T, DATA, 0xa5);
+    g_assert_cmphex(rd(qts, M, IRQSTATUS_RAW) & ST_ARDY, ==, 0);
+    g_assert_cmpuint(rxstat(qts, M), ==, 0);
+    qtest_clock_step(qts, 20000);       /* 20 us: 160 periods of M's SCL */
+    g_assert_cmpuint(rxstat(qts, M), ==, 2);
+    g_assert_cmphex(rd(qts, M, DATA), ==, 0x5a);
+    g_assert_cmphex(rd(qts, M, DATA), ==, 0xa5);
+    g_assert_cmphex(rd(qts, M, IRQSTATUS_RAW) & (ST_ARDY | ST_NACK), ==,
+                    ST_ARDY);
+    g_assert_cmphex(rd(qts, T, IRQSTATUS_RAW) & ST_BF, ==, ST_BF);
+    qtest_quit(qts);
+}
+
+/*
  * A write of the register pointer at OA3, then a repeated START for the
  * read (format (c), TRM 12.1.3.2.2.4): AAS and ACTOA stay, the target
  * turns transmitter.
@@ -691,6 +767,9 @@ int main(int argc, char **argv)
                    test_transmit_leftover);
     qtest_add_func("/j784s4-i2c/target/transmit-xtrsh0",
                    test_transmit_xtrsh0);
+    qtest_add_func("/j784s4-i2c/target/transmit-threshold-one",
+                   test_transmit_threshold_one);
+    qtest_add_func("/j784s4-i2c/target/stretch-time", test_stretch_time);
     qtest_add_func("/j784s4-i2c/target/repeated-start", test_repeated_start);
     qtest_add_func("/j784s4-i2c/target/sblock", test_sblock);
     qtest_add_func("/j784s4-i2c/target/general-call", test_general_call);

@@ -60,6 +60,7 @@ config J784S4_EVM
     select TCA6416
     select MC33978
     select MC33972
+    select CD1030
     select OV5640
     select PCA954X
     select TPS6594

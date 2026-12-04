@@ -8,6 +8,7 @@
 
 #include "hw/core/sysbus.h"
 #include "qom/object.h"
+#include "qemu/timer.h"
 #include "hw/misc/ti-dmsc.h"
 
 #define TYPE_TI_J7_CC_BOOT "ti-j7-cc-boot"
@@ -20,6 +21,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(TIJ7CcBootState, TI_J7_CC_BOOT)
 /*
  * FFI timeout gaskets (GPIO out "ffi-timed-out"): line n is MSMC port n's
  * (PM_FFI_CONFIGn), line 8 + k DRUk's (PM_FFI_DRUk_CONFIG, k 0-9).
+ * GPIO in "ffi-hang" (same lines) is the far side of that interface not
+ * answering (a test input: no master or slave hangs in QEMU otherwise).
  */
 #define TI_J7_CC_BOOT_FFI_DRU0 8
 #define TI_J7_CC_BOOT_NFFI     18
@@ -33,6 +36,10 @@ struct TIJ7CcBootState {
     bool warned;                /* LOG_UNIMP once */
     uint32_t ffi_timed_out;     /* the gaskets' sticky timeouts, by line */
     qemu_irq ffi_out[TI_J7_CC_BOOT_NFFI];
+    uint32_t ffi_hang;          /* "ffi-hang" input levels, by line */
+    /* a gasket's counter expiry (virtual ns), -1 while it does not count */
+    int64_t ffi_deadline[TI_J7_CC_BOOT_NFFI];
+    QEMUTimer *ffi_timer;       /* at the earliest ffi_deadline */
     /*
      * The DMSC whose A72 cores ports 0 and 1 hold (link "dmsc"): their
      * RST_VEC registers are its boot vectors, PM_STATUS follows its cores.

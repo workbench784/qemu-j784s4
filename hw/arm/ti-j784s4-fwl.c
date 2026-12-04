@@ -454,7 +454,8 @@ static int fwl_eval(TIJ784S4Fwl *s, const TIJ784S4FwlCover *c, int f,
                 continue;
             }
             any = true;
-            if (a < reg_start(w) || a > reg_end(w)) {
+            /* c->local: see TIJ784S4FwlCover and the generator's VPAC_LOCAL */
+            if (a - c->local < reg_start(w) || a - c->local > reg_end(w)) {
                 continue;
             }
             if (w[0] & CTL_BACKGROUND) {
@@ -819,7 +820,8 @@ static GArray *fwl_need(TIJ784S4Fwl *s, int f)
         g_array_append_val(cut, x);
         for (uint32_t r = 0; r < d->regions; r++) {
             const uint32_t *w = fwl_regs(s, f, r);
-            uint64_t b[2] = { reg_start(w), reg_end(w) + 1 };
+            uint64_t b[2] = { reg_start(w) + c->local,
+                              reg_end(w) + 1 + c->local };
 
             if ((w[0] & 0xf) != CTL_ENABLED) {
                 continue;
@@ -844,8 +846,9 @@ static GArray *fwl_need(TIJ784S4Fwl *s, int f)
             for (uint32_t r = 0; r < d->regions; r++) {
                 const uint32_t *w = fwl_regs(s, f, r);
 
-                if ((w[0] & 0xf) != CTL_ENABLED || a < reg_start(w) ||
-                    a > reg_end(w)) {
+                if ((w[0] & 0xf) != CTL_ENABLED ||
+                    a < reg_start(w) + c->local ||
+                    a > reg_end(w) + c->local) {
                     continue;
                 }
                 if (w[0] & CTL_BACKGROUND) {
@@ -976,6 +979,20 @@ void ti_j784s4_fwl_set_bypass(TIJ784S4Fwl *s, bool bypass)
     memory_region_transaction_begin();
     memory_region_set_enabled(&s->ovl, !bypass);
     memory_region_transaction_commit();
+}
+
+void ti_j784s4_fwl_module_reset(TIJ784S4Fwl *s, const char *glb,
+                                uint16_t lo, uint16_t hi)
+{
+    for (uint32_t g = 0; g < s->num_glb && g < ARRAY_SIZE(j784s4_fwl_glbs);
+         g++) {
+        if (!strcmp(j784s4_fwl_glbs[g].name, glb)) {
+            s->held -= s->glb[g].held;
+            memset(&s->glb[g], 0, sizeof(s->glb[g]));
+            glb_update(s, g);
+        }
+    }
+    ti_dmsc_fwl_module_reset(s->dmsc, lo, hi);
 }
 
 /* CBASS_FW register view */

@@ -383,8 +383,8 @@ static void test_oui(void)
  * BCAST_LIMIT, ALE_CONTROL ENABLE_RATE_LIMIT / BCAST_MCAST_CTL: each
  * prescale pulse loads BCAST_LIMIT into the port's counter; once it
  * reaches zero further broadcasts are dropped until the next pulse
- * (ALE_RATE_LIMIT_DROP).  Receive mode counts on the receive port,
- * transmit mode on each transmit port.  A supervisory broadcast entry
+ * (ALE_RATE_LIMIT_DROP of the receive port).  Receive mode limits
+ * the receive port, transmit mode each transmit port.  A supervisory broadcast entry
  * (SUPER, 12.2.2.3.6.1.8) is not rate limited.
  */
 static void test_rate_limit(void)
@@ -435,6 +435,35 @@ static void test_rate_limit(void)
     EXPECT(&sw, n2 == 2 && n3 == 5, "model: 12.2.2.3.6.1.17.3 transmit rate "
            "limit on port 2 (BCAST_MCAST_CTL): port 2 got %d, port 3 %d of "
            "5, want 2 and 5", n2, n3);
+    sw_drain(&sw);
+    /*
+     * 12.2.1.2.6.18.1.18: ALE_RATE_LIMIT_DROP of the receive port also
+     * counts a frame the transmit rate limit kept from any destination
+     * port, once per frame however many ports refused it; the transmit
+     * ports' own counters stay put.
+     */
+    EXPECT(&sw, pstat(&sw, 1, ST_ALE_RATE_LIMIT_DROP) == 6,
+           "model: 12.2.1.2.6.18.1.18 transmit rate limit drops counted on "
+           "the receive port: ALE_RATE_LIMIT_DROP port 1 reads %u, want 6",
+           pstat(&sw, 1, ST_ALE_RATE_LIMIT_DROP));
+    EXPECT(&sw, pstat(&sw, 2, ST_ALE_RATE_LIMIT_DROP) == 0,
+           "model: ALE_RATE_LIMIT_DROP port 2 reads %u, want 0",
+           pstat(&sw, 2, ST_ALE_RATE_LIMIT_DROP));
+    /* Ports 2 and 3 both limited: frames 3-5 refused by port 2, 4-5 by 3. */
+    wr(sw.qts, ale(&sw) + ALE_PORTCTL(3), PORTSTATE_FORWARD |
+       PORTCTL_BCAST_LIMIT(3));
+    tick(sw.qts, 30000000);
+    sw_burst(&sw, SLOT_9G(1), f, 60, 5);
+    n2 = sw_count(&sw, SLOT_9G(2));
+    n3 = sw_count(&sw, SLOT_9G(3));
+    sw_drain(&sw);
+    EXPECT(&sw, n2 == 2 && n3 == 3, "model: 12.2.2.3.6.1.17.3 transmit rate "
+           "limits 2 and 3: port 2 got %d, port 3 %d of 5, want 2 and 3",
+           n2, n3);
+    EXPECT(&sw, pstat(&sw, 1, ST_ALE_RATE_LIMIT_DROP) == 9,
+           "model: 12.2.1.2.6.18.1.18 a frame refused by two ports counts "
+           "once: ALE_RATE_LIMIT_DROP port 1 reads %u, want 9",
+           pstat(&sw, 1, ST_ALE_RATE_LIMIT_DROP));
     sw_end(&sw);
 }
 

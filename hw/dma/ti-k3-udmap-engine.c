@@ -483,11 +483,31 @@ static bool teardown(TIK3UdmapEngine *e, uint32_t ch, TIK3UdmapChan *c)
             .flow_id = TI_K3_PSIL_FLOW_NONE,
         };
 
-        if (!tx_deliver(e, ch, c, &td) && !forced) {
-            c->blocked = true;
+        /* TX_TDTYPE 1: still waiting for the peer's completion message */
+        if (c->tdown_peer == 1 && !forced) {
             return false;
         }
+        if (!c->tdown_peer) {
+            if (!tx_deliver(e, ch, c, &td) && !forced) {
+                c->blocked = true;
+                return false;
+            }
+            /*
+             * TCHAN_TCFG_j TX_TDTYPE (bit 9) = 1: "wait until remote peer
+             * sends back a completion message"; 0: "return immediately
+             * once all traffic is complete in UDMAP". The completion
+             * waits for ti_k3_udmap_psil_tdown_done() from a peer that
+             * sends one (its tdown_ack op); a forced teardown waits not.
+             */
+            /* HW-VERIFY(dma): with TX_TDTYPE = 1 a peer model that sends no teardown completion message of its own (the CPSW, SA2UL, PDMA models and our own Rx channels: no tdown_ack op) counts as having sent it when it takes the teardown packet, so the TCQ record and EN clear come at once; TI: TCHAN_TCFG_j bit 9 says only that the channel waits for the remote PSI-L peer's completion message, not when each peripheral sends it; check: on a board, a main UDMA Tx channel paired with a PDMA thread (Linux sets TX_TDTYPE for PDMA_XY peers), with the PDMA's own channel held (its peripheral not draining), write C0000000h to TCHANRT_CTL at 0x35000000 + ch*0x1000 and read it back: EN still set until the PDMA drains means a later message, which the model lacks for those peers */
+            if (c->tdtype && !forced && e->psil_tdown_ack &&
+                e->psil_tdown_ack(e->opaque, c->peer_thread)) {
+                c->tdown_peer = 1;
+                return false;
+            }
+        }
     }
+    c->tdown_peer = 0;
     /*
      * TX_TEARDOWN stays 1 once the teardown has completed (workbook sheet
      * 208 TCHANRT_CTL_j bit 30); EN clears.
@@ -637,6 +657,9 @@ static uint64_t level_unit(const uint16_t *cnt, unsigned level)
 {
     return ti_k3_tr_level_unit(cnt, level);
 }
+
+/* the most ICNT decrement events one dropped TR gives at once */
+#define DROP_EVENTS_MAX 65536u
 
 /* TR triggers: include/hw/dma/ti-k3-tr.h ti_k3_tr_trig_allowed() */
 static uint64_t tr_allowed(const TIK3UdmapChan *c, const TR15 *t,
@@ -2095,7 +2118,7 @@ static TIK3PsilStatus rx_tr_run(TIK3UdmapEngine *e, uint32_t ri,
         uint16_t cnt[4] = { 1, 1, 1, 1 };
         int64_t dim[4] = { 0 };
         uint32_t flags = 0, evsz;
-        bool ok, has_trig, trapped = false;
+        bool ok, has_trig, trapped = false, tr_dropped = false;
         TR15 tt = { 0 };
 
         if (eol_pend && *taken == len && !short_run &&
@@ -2274,6 +2297,7 @@ static TIK3PsilStatus rx_tr_run(TIK3UdmapEngine *e, uint32_t ri,
             *taken = len;
             resp[0] = RESP_EXC_LONG;
         }
+        tr_dropped = drop_run;
         if (drop_run) {
             resp[0] = RESP_ABORTED;
         } else if (r->tr_err && !resp[0]) {
@@ -2305,6 +2329,27 @@ static TIK3PsilStatus rx_tr_run(TIK3UdmapEngine *e, uint32_t ri,
          * not even end of TR (10.1.3.20.1.2/3, Table 10-92)
          */
         if (!trapped && !(flags & TR_CSF_SUPR_EVT)) {
+            /*
+             * A TR a drop runs on without data: "events will be generated
+             * as normal" (10.1.3.20.2.3), so first the ICNT1/2/3
+             * decrements of its EVENT_SIZE for the iterations not run.
+             * HW-VERIFY(dma): a TR a PSI-L drop runs on without data gives, unless SUPR_EVT, the ICNT1/2/3 decrement events of its EVENT_SIZE for the iterations not yet run (at most 65536 per TR) and then its completion event, all at once; TI: 10.1.3.20.2.3 "continue executing the TRs but without data transfer up until a TR is completed for which the EOP condition was set. Events will be generated as normal", whether "as normal" covers the decrement events of iterations that move no data is not said; check: a PDMA or CPSW source that asserts drop into a split TR rchan whose descriptor has a type 1 TR ICNT0 8, ICNT1 4, EVENT_SIZE 1 and a 32-byte TR, the rchan's event a counted global event (GEVI counter): both responses 02h, no data placed, the descriptor on its return queue and the counter at 5 mean the model is right
+             */
+            if (tr_dropped && evsz && n_total && r->tr_done < n_total) {
+                uint64_t unit = level_unit(cnt, evsz);
+                uint64_t n = (n_total - 1) / unit - r->tr_done / unit;
+
+                if (n > DROP_EVENTS_MAX) {
+                    qemu_log_mask(LOG_UNIMP, "ti-k3-udmap: rchan %u: TR %u: "
+                                  "%" PRIu64 " decrement events of a drop "
+                                  "cut to %u\n", ri, r->tr_idx, n,
+                                  DROP_EVENTS_MAX);
+                    n = DROP_EVENTS_MAX;
+                }
+                while (n--) {
+                    rx_tr_event(e, ri, r);
+                }
+            }
             rx_tr_event(e, ri, r);
         }
         r->tr_done = 0;
@@ -2461,6 +2506,21 @@ TIK3PsilStatus ti_k3_udmap_engine_psil_send(TIK3UdmapEngine *e,
         }
     }
     return TI_K3_PSIL_NOT_PAIRED;
+}
+
+/* The peer on @dst_thread sends its teardown completion message. */
+void ti_k3_udmap_engine_psil_tdown_done(TIK3UdmapEngine *e,
+                                        uint32_t dst_thread)
+{
+    for (uint32_t i = 0; i < e->num_tchans; i++) {
+        TIK3UdmapChan *c = &e->tchan[i];
+
+        if (c->paired && c->peer_thread == dst_thread &&
+            c->tdown_peer == 1) {
+            c->tdown_peer = 2;
+            e->kick(e->opaque);
+        }
+    }
 }
 
 void ti_k3_udmap_engine_psil_kick(TIK3UdmapEngine *e, uint32_t dst_thread)

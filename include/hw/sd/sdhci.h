@@ -114,6 +114,27 @@ struct SDHCIState {
      * AUTOCMD_ERR_STS bits 1-4, a timeout when none); cleared when used.
      */
     uint32_t inject_error;
+    /*
+     * TI K3 "cmd-line-ns": virtual time a command spends on the CMD line,
+     * Command Inhibit (CMD) 1 meanwhile; 0 (the default): a command ends
+     * at its write. cmd_on_line/line_arg: the command sent and its
+     * argument while cmd_timer runs.
+     */
+    uint32_t cmd_line_ns;
+    bool cmd_on_line;
+    uint32_t line_arg;
+    QEMUTimer *cmd_timer;
+    /*
+     * TI K3 with "cmd-line-ns": the Auto CMD12 of a transfer is on the CMD
+     * line for cmd_line_ns too (acmd_timer); acmd_line_err holds its fault
+     * until it leaves the line; cmd_waiting: a command without data written
+     * meanwhile (argument in line_arg), issued after it or, on an Auto CMD12
+     * error, not issued (AUTOCMD_ERR_STS CMD_NOT_ISSUED).
+     */
+    bool acmd_on_line;
+    bool cmd_waiting;
+    uint16_t acmd_line_err;
+    QEMUTimer *acmd_timer;
     bool gap_paused;        /* stopped at a block gap, can be continued */
     /*
      * TI K3: a read whose data the card does not send: Data Timeout Error

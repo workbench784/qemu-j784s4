@@ -226,7 +226,7 @@ static void ti_sa2ul_write(void *opaque, hwaddr addr, uint64_t val,
                           val & ~(uint64_t)TI_SA2UL_EEC_MASK);
         }
         s->enable = val & TI_SA2UL_EEC_MASK;
-        /* HW-VERIFY(sa2ul): the CPPI input and output ports take and give packets only while ENGINE_ENABLE_CONTROL CPPI_PORT_IN_EN (bit 9) and CPPI_PORT_OUT_EN (bit 11) are set, a packet waiting (not dropped) until then, while ENCSS_EN and AUTHSS_EN are not checked per packet; TI: silent (Linux sa2ul.c:2333-2339 sets 0xa8b once at probe); check: on the EVM write 0x4e01000 = 0x08b after boot, run a cbc(aes) request from a kernel module and see whether it completes once 0xa8b is written */
+        /* HW-VERIFY(sa2ul): the CPPI input and output ports take and give packets only while ENGINE_ENABLE_CONTROL CPPI_PORT_IN_EN (bit 9) and CPPI_PORT_OUT_EN (bit 11) are set, a packet waiting (not dropped) until then, while the engines' own enables are checked per packet in sa2ul_run(); TI: silent (Linux sa2ul.c:2333-2339 sets 0xa8b once at probe); check: on the EVM write 0x4e01000 = 0x08b after boot, run a cbc(aes) request from a kernel module and see whether it completes once 0xa8b is written */
         if ((s->enable & SA_EEC_PORTS) == SA_EEC_PORTS && s->udmap) {
             sa2ul_kick_tx(s);
         }
@@ -797,6 +797,12 @@ static bool sa2ul_run(TISa2ulState *s, const TIK3PsilPacket *pkt,
     req->swinfo[1] = pkt->epib[2];
     req->swinfo[2] = pkt->epib[3];
     sc_addr = req->swinfo[1] | ((uint64_t)(req->swinfo[2] & 0xffff) << 32);
+    /* HW-VERIFY(sa2ul): a packet taken in while an engine it needs is disabled in ENGINE_ENABLE_CONTROL (CTXCACH_EN bit 7 for the security context fetch every packet makes, ENCSS_EN bit 0 for an EM1 hop, AUTHSS_EN bit 1 for an AM1 hop) is not worked and comes back, data unchanged, with packet error 1 like any request the engine cannot run, the CPPI ports being enabled; PKA_EN and TRNG_EN gate no packet engine; TI: silent (no SA2UL register sheet; Linux sa2ul.c:2333-2339 enables 0xa8b once at probe and never clears a bit); check: on the EVM write 0x4e01000 = 0xa8a (ENCSS off), run a cbc(aes) request from a kernel module and dump the RX descriptor's info1 [31:28] and data; repeat with 0xa89 (AUTHSS off) for sha256 and 0xa0b (CTXCACH off) */
+    if (!(s->enable & TI_SA2UL_EEC_CTXCACH_EN)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "ti-sa2ul: packet while CTXCACH_EN "
+                      "is clear, not worked\n");
+        return false;
+    }
     if (!sa2ul_fetch_sc(s, sc_addr, req->sc)) {
         return false;
     }
@@ -844,6 +850,13 @@ static bool sa2ul_run(TISa2ulState *s, const TIK3PsilPacket *pkt,
             qemu_log_mask(LOG_GUEST_ERROR, "ti-sa2ul: engine %u data %u+%u "
                           "beyond the packet's %u bytes\n", eng, off, dlen,
                           req->len);
+            return false;
+        }
+        if ((eng == ENG_EM1 && !(s->enable & TI_SA2UL_EEC_ENCSS_EN)) ||
+            (eng == ENG_AM1 && !(s->enable & TI_SA2UL_EEC_AUTHSS_EN))) {
+            qemu_log_mask(LOG_GUEST_ERROR, "ti-sa2ul: engine %u disabled in "
+                          "ENGINE_ENABLE_CONTROL (0x%x), packet not worked\n",
+                          eng, s->enable);
             return false;
         }
         switch (eng) {

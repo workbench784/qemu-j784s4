@@ -107,6 +107,29 @@ typedef struct J784S4EvmMachineState {
         GByteArray *img;
     } rom_uart;
     /*
+     * Ethernet boot (TRM SPRUJ52E 4.6.6): the ROM stand-in's BOOTP and
+     * TFTP client on MCU_CPSW0 port 1, run by a timer and the port's
+     * received frames from each reset (j784s4_evm_rom_eth_poll()); img
+     * is the image received so far (NULL: the pins name no Ethernet
+     * boot), table the boot parameter table it runs from, last the last
+     * frame sent (sent again on a timeout).
+     */
+    struct {
+        int state;
+        const char *mode;
+        int retries;
+        int64_t deadline;
+        uint8_t table[0x200];
+        uint8_t mac[6], server_mac[6];
+        uint32_t ip, server_ip;
+        uint16_t ip_id, tid, blk;
+        char file[129];
+        uint8_t last[600];
+        size_t last_len;
+        QEMUTimer *timer;
+        GByteArray *img;
+    } rom_eth;
+    /*
      * The ROM ran (tiboot3= and pins that boot): it sets the pads of the
      * primary boot mode's interface (TRM SPRUJ52E 4.3.4-4.3.17) after
      * each system reset, j784s4_evm_rom_pads().

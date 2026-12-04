@@ -1073,6 +1073,96 @@ static void switch_setup(QTestState *qts, unsigned pa, unsigned pc)
     }
 }
 
+/* The Ethernet CRC-32 of @len bytes (the FCS, sent least significant first) */
+static uint32_t eth_crc(const uint8_t *b, size_t len)
+{
+    uint32_t c = 0xffffffff;
+
+    for (size_t i = 0; i < len; i++) {
+        c ^= b[i];
+        for (int k = 0; k < 8; k++) {
+            c = (c >> 1) ^ (0xedb88320 & -(c & 1));
+        }
+    }
+    return ~c;
+}
+
+/*
+ * Tag removal pad (TRM SPRUJ52E 12.2.1.2.6.4.1.2-.3, 12.2.2.3.6.4.1.3):
+ * a 64-67-byte frame (60-63 without its FCS) tagged VID 1 enters port 5;
+ * VLAN 1 is force-untagged, so it leaves port 6 without its 4 tag bytes,
+ * padded to 64 with the input CRC bytes: all four for 64 bytes, the
+ * first two for 66, and no pad for 68 (64 already).
+ */
+static void test_untag_pad(void)
+{
+    g_autoptr(GString) nics = g_string_new(NICS);
+    const unsigned pa = 5, pb = 6;
+    static const unsigned lens[] = { 60, 62, 64 };
+    int sa[2], sb[2];
+    QTestState *qts;
+
+    g_assert_cmpint(socketpair(PF_UNIX, SOCK_STREAM, 0, sa), ==, 0);
+    g_assert_cmpint(socketpair(PF_UNIX, SOCK_STREAM, 0, sb), ==, 0);
+    for (int n = 1; n <= 4; n++) {
+        g_string_append_printf(nics, " -nic user,id=c9p%d", n);
+    }
+    g_string_append_printf(nics, " -nic socket,id=c9p5,fd=%d"
+                           " -nic socket,id=c9p6,fd=%d", sa[1], sb[1]);
+    qts = start(nics->str);
+    close(sa[1]);
+    close(sb[1]);
+    switch_setup(qts, pa, pb);
+    /* CPSW_CONTROL VLAN_AWARE (0x20004 bit 1): tags edited on egress */
+    wr(qts, CPSW9G, 0x20004, rd(qts, CPSW9G, 0x20004) | (1u << 1));
+
+    for (unsigned i = 0; i < ARRAY_SIZE(lens); i++) {
+        unsigned len = lens[i];
+        uint8_t f[4 + 64], g[4 + 1600], want[1600];
+        struct pollfd pfd = { .fd = sb[0], .events = POLLIN };
+        uint32_t crc, got;
+        unsigned end;
+
+        stl_be_p(f, len);
+        memset(f + 4, 0xff, 6);                 /* broadcast: flooded */
+        mac_of(f + 4 + 6, pa);
+        f[4 + 12] = 0x81;
+        f[4 + 13] = 0x00;
+        stw_be_p(f + 4 + 14, SW_VID);           /* priority 0, VID 1 */
+        f[4 + 16] = 0x08;
+        f[4 + 17] = 0x00;
+        for (unsigned k = 18; k < len; k++) {
+            f[4 + k] = 0x40 + k + i;
+        }
+        crc = eth_crc(f + 4, len);
+        g_assert_cmpint(write(sa[0], f, 4 + len), ==, 4 + len);
+
+        /* untagged length, bounded so the compiler sees no wrap */
+        end = MIN(MAX(len, 16u), 64u) - 4;
+        memcpy(want, f + 4, 12);
+        for (unsigned k = 12; k < end; k++) {
+            want[k] = f[4 + k + 4];         /* the tag's 4 bytes gone */
+        }
+        for (unsigned k = end; k < 60; k++) {
+            want[k] = crc >> (8 * (k - end));
+        }
+        g_assert_cmpint(poll(&pfd, 1, 5000), ==, 1);
+        g_assert_cmpint(read(sb[0], g, 4), ==, 4);
+        got = ldl_be_p(g);
+        g_assert_cmpuint(got, ==, MAX(len - 4, 60));
+        g_assert_cmpint(read(sb[0], g + 4, got), ==, got);
+        for (unsigned k = 0; k < got; k++) {
+            /* frame, offset and byte in one value, so a failure names them */
+            g_assert_cmphex(i << 24 | k << 8 | g[4 + k], ==,
+                            i << 24 | k << 8 | want[k]);
+        }
+    }
+
+    qtest_quit(qts);
+    close(sa[0]);
+    close(sb[0]);
+}
+
 static void test_switch(void)
 {
     g_autoptr(GString) nics = g_string_new(NICS);
@@ -2827,6 +2917,7 @@ static void test_est_onebuf(void)
  */
 #define LR_1G_NS            672
 #define LR_2G5_NS           268
+#define LR_TOP_DROP         0x8c    /* STAT_n RX top of FIFO drop */
 
 static uint32_t pace_prop(QTestState *qts, const char *name)
 {
@@ -2883,7 +2974,7 @@ static void test_line_rate(void)
         "-global ti-k3-cpsw.line-rate=on " NICS);
     int sv[4][2];
     QTestState *qts;
-    unsigned got, drops;
+    unsigned got, got6, got8, drops, top;
 
     for (int n = 1; n <= 4; n++) {
         g_string_append_printf(args, " -nic user,id=c9p%d", n);
@@ -2936,6 +3027,442 @@ static void test_line_rate(void)
     drops = pace_prop(qts, "x-pace-drops");
     g_assert_cmpuint(drops, >, 0);
     g_assert_cmpuint(got + drops, ==, 12);
+    /* statistics were off: TRM 12.2.1.2.6.18.1.17 counts nothing yet */
+    g_assert_cmpuint(rd(qts, CPSW9G, STATS(7) + LR_TOP_DROP), ==, 0);
+
+    /*
+     * RX top of FIFO drop (TRM SPRUJ52E 12.2.1.2.6.18.1.17): a frame with
+     * a SOF overrun on a destination port's egress counts on its ingress
+     * port, once per destination port that dropped it. Statistics on for
+     * all ports; 12 frames from port 7 to port 5 at 2500 into 1000 Mb/s.
+     */
+    wr(qts, CPSW9G, NU_STAT_PORT_EN, 0x1ff);
+    for (unsigned k = 0; k < 12; k++) {
+        sock_send_to(sv[2][0], 5, 7);
+    }
+    got = sock_count(sv[0][0], 5, 7, 2000);
+    for (unsigned k = 0; k < 60; k++) {
+        qtest_clock_step(qts, LR_2G5_NS);
+        got += sock_count(sv[0][0], 5, 7, 0);
+    }
+    qtest_clock_step(qts, 100000);
+    got += sock_count(sv[0][0], 5, 7, 200);
+    g_assert_cmpuint(got, <, 12);
+    g_assert_cmpuint(rd(qts, CPSW9G, STATS(7) + LR_TOP_DROP), ==, 12 - got);
+    g_assert_cmpuint(pace_prop(qts, "x-pace-drops"), ==, drops + 12 - got);
+    drops += 12 - got;
+    /* the egress port and the others count none */
+    g_assert_cmpuint(rd(qts, CPSW9G, STATS(5) + LR_TOP_DROP), ==, 0);
+    g_assert_cmpuint(rd(qts, CPSW9G, STATS(8) + LR_TOP_DROP), ==, 0);
+
+    top = rd(qts, CPSW9G, STATS(7) + LR_TOP_DROP);
+
+    /*
+     * 12 broadcasts from port 7: ports 5 and 6 (1000 Mb/s) both overrun,
+     * port 8 (2500) takes them all; each drop counts once on port 7.
+     */
+    for (unsigned k = 0; k < 12; k++) {
+        sock_send_to(sv[2][0], 0xff, 7);
+    }
+    got = sock_count(sv[0][0], 0xff, 7, 2000);
+    got6 = sock_count(sv[1][0], 0xff, 7, 2000);
+    got8 = sock_count(sv[3][0], 0xff, 7, 2000);
+    for (unsigned k = 0; k < 60; k++) {
+        qtest_clock_step(qts, LR_2G5_NS);
+        got += sock_count(sv[0][0], 0xff, 7, 0);
+        got6 += sock_count(sv[1][0], 0xff, 7, 0);
+        got8 += sock_count(sv[3][0], 0xff, 7, 0);
+    }
+    qtest_clock_step(qts, 100000);
+    got += sock_count(sv[0][0], 0xff, 7, 200);
+    got6 += sock_count(sv[1][0], 0xff, 7, 200);
+    got8 += sock_count(sv[3][0], 0xff, 7, 200);
+    g_assert_cmpuint(got8, ==, 12);
+    g_assert_cmpuint(got, <, 12);
+    g_assert_cmpuint(got6, <, 12);
+    g_assert_cmpuint(pace_prop(qts, "x-pace-drops"), ==,
+                     drops + (12 - got) + (12 - got6));
+    g_assert_cmpuint(rd(qts, CPSW9G, STATS(7) + LR_TOP_DROP), ==,
+                     top + (12 - got) + (12 - got6));
+
+    qtest_quit(qts);
+    for (int i = 0; i < 4; i++) {
+        close(sv[i][0]);
+    }
+}
+
+/*
+ * IET preemption on the wire ("line-rate" on, hw/net/ti-k3-cpsw.c
+ * cpsw_iet_preempt()): CPSW9G port 5 at 1000 Mb/s with IET_ENABLE,
+ * IET_PORT_EN, MAC_PENABLE, forced mode (MAC_DISABLEVERIFY) and
+ * priority 1 preemptable (MAC_PREMPT 02h). A 1500-byte frame from port 7
+ * (PORT_VLAN priority 1) takes 1524 byte times = 12192 ns; a 60-byte
+ * express frame from port 8 (priority 0) 2000 ns in goes out at once, and
+ * the preempted frame ends 672 + 192 ns (its fragment's mCRC, resuming
+ * preamble/SMD-C/frag count and gap: 24 bytes) later, at 13056 ns.
+ * IET_TX_FRAG of port 5 counts the preemption. With MAC_PENABLE clear
+ * the express frame waits for the whole preemptable frame.
+ */
+#define IET_BIG             1500
+#define PN_IET_CTL(n)       (0x22040 + 0x1000 * ((n) - 1))
+#define IET_BIG_NS          12192
+#define IET_EXTRA_NS        192
+#define STAT_IET_TX_FRAG(n) (0x3a154 + 0x200 * (n))
+#define STAT_RXGOOD(n)      (0x3a000 + 0x200 * (n))
+
+static void sock_send_big(int fd, unsigned dst, unsigned src, size_t len)
+{
+    g_autofree uint8_t *b = g_malloc0(4 + len);
+
+    stl_be_p(b, len);
+    mac_of(b + 4, dst);
+    mac_of(b + 4 + 6, src);
+    b[4 + 12] = 0x08;
+    g_assert_cmpint(write(fd, b, 4 + len), ==, 4 + len);
+}
+
+/* One preemptable frame 7 -> 5, an express frame 8 -> 5 @at ns in. */
+static void iet_round(QTestState *qts, int sv[4][2], bool penable)
+{
+    uint64_t b = CPSW9G;
+    uint32_t rx7 = rd(qts, b, STAT_RXGOOD(7));
+    uint32_t frag = rd(qts, b, STAT_IET_TX_FRAG(5));
+    int64_t end = penable ? IET_BIG_NS + LR_1G_NS + IET_EXTRA_NS
+                          : IET_BIG_NS;
+
+    wr(qts, b, PN_IET_CTL(5), 0x20004 | (penable ? 1 : 0));
+    sock_send_big(sv[2][0], 5, 7, IET_BIG);
+    wait_stat(qts, b, STAT_RXGOOD(7), rx7 + 1);
+    if (penable) {
+        /* on the wire, not yet whole at the link partner */
+        g_assert_false(sock_got(sv[0][0], 5, 7, 100));
+    } else {
+        g_assert_true(sock_got(sv[0][0], 5, 7, 2000));
+    }
+    qtest_clock_step(qts, 2000);
+    sock_send_to(sv[3][0], 5, 8);
+    if (penable) {
+        g_assert_true(sock_got(sv[0][0], 5, 8, 2000));
+        g_assert_cmpuint(rd(qts, b, STAT_IET_TX_FRAG(5)), ==, frag + 1);
+        qtest_clock_step(qts, end - 2000 - 1);
+        g_assert_false(sock_got(sv[0][0], 5, 7, 30));
+        qtest_clock_step(qts, 1);
+        g_assert_true(sock_got(sv[0][0], 5, 7, 2000));
+    } else {
+        g_assert_false(sock_got(sv[0][0], 5, 8, 100));
+        qtest_clock_step(qts, end - 2000 - 1);
+        g_assert_false(sock_got(sv[0][0], 5, 8, 30));
+        qtest_clock_step(qts, 1);
+        g_assert_true(sock_got(sv[0][0], 5, 8, 2000));
+        g_assert_cmpuint(rd(qts, b, STAT_IET_TX_FRAG(5)), ==, frag);
+    }
+    qtest_clock_step(qts, 100000);
+}
+
+static void test_iet_preempt(void)
+{
+    g_autoptr(GString) args = g_string_new("-machine j784s4-evm,"
+        T1_PHY(5, "rtl9010", 9, "0x0a0b1010", 1000)
+        T1_PHY(6, "rtl9010", 10, "0x0a0b1010", 1000)
+        T1_PHY(7, "mvq324x", 11, "0x0c0d2020", 2500)
+        T1_PHY(8, "mvq324x", 12, "0x0c0d2020", 2500)
+        "cpsw9g-port7-mode=2500base-x,cpsw9g-port8-mode=2500base-x,"
+        "cpsw9g-port1-phy=none,cpsw9g-port2-phy=none,"
+        "cpsw9g-port3-phy=none,cpsw9g-port4-phy=none "
+        "-global ti-k3-cpsw.line-rate=on " NICS);
+    uint64_t b = CPSW9G;
+    int sv[4][2];
+    QTestState *qts;
+
+    for (int n = 1; n <= 4; n++) {
+        g_string_append_printf(args, " -nic user,id=c9p%d", n);
+    }
+    for (int i = 0; i < 4; i++) {
+        g_assert_cmpint(socketpair(PF_UNIX, SOCK_STREAM, 0, sv[i]), ==, 0);
+        g_string_append_printf(args, " -nic socket,id=c9p%d,fd=%d",
+                               5 + i, sv[i][1]);
+    }
+    qts = qtest_init(args->str);
+    for (int i = 0; i < 4; i++) {
+        close(sv[i][1]);
+    }
+    switch_setup(qts, 5, 8);
+    for (int i = 0; i < 4; i++) {
+        sock_send_to(sv[i][0], 0xff, 5 + i);
+        qtest_clock_step(qts, 10000);
+        for (int j = 0; j < 4; j++) {
+            if (j != i) {
+                g_assert_cmpuint(sock_count(sv[j][0], 0xff, 5 + i, 2000),
+                                 ==, 1);
+            }
+        }
+    }
+    qtest_clock_step(qts, 100000);
+    wr(qts, b, NU_STAT_PORT_EN, (1u << 5) | (1u << 7));
+    /* port 7's frames priority 1, port 8's 0 */
+    wr(qts, b, PN_PORT_VLAN(7), (rd(qts, b, PN_PORT_VLAN(7)) & 0x1fff) |
+       (1u << 13));
+    wr(qts, b, PN_PORT_VLAN(8), rd(qts, b, PN_PORT_VLAN(8)) & 0x1fff);
+    /* IET on port 5: IET_PORT_EN, IET_ENABLE */
+    wr(qts, b, PN_CONTROL(5), rd(qts, b, PN_CONTROL(5)) | (1u << 16));
+    wr(qts, b, NU_CONTROL, rd(qts, b, NU_CONTROL) | (1u << 17));
+    g_assert_cmpuint(rd(qts, b, STAT_IET_TX_FRAG(5)), ==, 0);
+
+    iet_round(qts, sv, true);
+    iet_round(qts, sv, false);
+    /* IET_ENABLE clear: all express, MAC_PENABLE no effect */
+    wr(qts, b, NU_CONTROL, rd(qts, b, NU_CONTROL) & ~(1u << 17));
+    sock_send_big(sv[2][0], 5, 7, IET_BIG);
+    g_assert_true(sock_got(sv[0][0], 5, 7, 2000));
+    g_assert_cmpuint(rd(qts, b, STAT_IET_TX_FRAG(5)), ==, 1);
+
+    qtest_quit(qts);
+    for (int i = 0; i < 4; i++) {
+        close(sv[i][0]);
+    }
+}
+
+/*
+ * EST together with IET preemption (TRM SPRUJ52E 12.2.1.2.6.8.1: "EST
+ * can be used with or without premption"; MAC_PREMPT decides whether a
+ * priority is on the express or prempt queue, which "only effects the
+ * wire clear time"; 12.2.1.2.6.8.4: a transmission "may carry over into
+ * the next fetch count"). The ports of test_iet_preempt, and EST on
+ * port 5: fetch 0 allows priority 1 (preemptable) for 1000 byte times
+ * (8000 ns at 1 Gb/s), fetch 1 priority 0 (express) for 2000. The
+ * 1500-byte priority 1 frame starts at 0 and carries over into fetch 1;
+ * the express frame sent at 2000 ns waits for its gate until 8000 ns.
+ * With MAC_PENABLE it then preempts the frame on the wire and goes out at
+ * once, the preemptable frame ending at 13056 ns (12192 + 672 + 192);
+ * with MAC_PENABLE clear it waits for the wire, until 12192 ns.
+ */
+#define EI_OPEN_NS          8000
+
+static void est_iet_round(QTestState *qts, int sv[4][2], bool penable)
+{
+    uint64_t b = CPSW9G;
+    uint32_t rx7 = rd(qts, b, STAT_RXGOOD(7));
+    uint32_t frag = rd(qts, b, STAT_IET_TX_FRAG(5));
+    int64_t end = penable ? IET_BIG_NS + LR_1G_NS + IET_EXTRA_NS
+                          : IET_BIG_NS;
+
+    wr(qts, b, PN_IET_CTL(5), 0x20004 | (penable ? 1 : 0));
+    wr(qts, b, EST_FETCH(5, 0), (1000 << 8) | 0x02);
+    wr(qts, b, EST_FETCH(5, 1), (2000 << 8) | 0x01);
+    wr(qts, b, EST_FETCH(5, 2), 0);
+    wr(qts, b, PN_CONTROL(5), rd(qts, b, PN_CONTROL(5)) | PN_EST_PORT_EN);
+    /* the cycle starts here (no ESTF generator: the list's own length) */
+    wr(qts, b, NU_CONTROL, rd(qts, b, NU_CONTROL) | NU_CTL_EST_EN);
+    sock_send_big(sv[2][0], 5, 7, IET_BIG);
+    wait_stat(qts, b, STAT_RXGOOD(7), rx7 + 1);
+    if (penable) {
+        g_assert_false(sock_got(sv[0][0], 5, 7, 100));
+    } else {
+        g_assert_true(sock_got(sv[0][0], 5, 7, 2000));
+    }
+    qtest_clock_step(qts, 2000);
+    /* priority 0's gate is shut: held by EST */
+    sock_send_to(sv[3][0], 5, 8);
+    g_assert_false(sock_got(sv[0][0], 5, 8, 200));
+    g_assert_cmphex(rd(qts, b, PN_FIFO_STATUS(5)) & 0xff, ==, 0x01);
+    qtest_clock_step(qts, EI_OPEN_NS - 2000 - 1);
+    g_assert_false(sock_got(sv[0][0], 5, 8, 30));
+    qtest_clock_step(qts, 1);
+    if (penable) {
+        /* the gate opens on a preemptable frame: cut at once */
+        g_assert_true(sock_got(sv[0][0], 5, 8, 2000));
+        g_assert_cmpuint(rd(qts, b, STAT_IET_TX_FRAG(5)), ==, frag + 1);
+        qtest_clock_step(qts, end - EI_OPEN_NS - 1);
+        g_assert_false(sock_got(sv[0][0], 5, 7, 30));
+        qtest_clock_step(qts, 1);
+        g_assert_true(sock_got(sv[0][0], 5, 7, 2000));
+    } else {
+        /* an express frame on the wire: the gated frame waits for it */
+        g_assert_false(sock_got(sv[0][0], 5, 8, 100));
+        qtest_clock_step(qts, end - EI_OPEN_NS - 1);
+        g_assert_false(sock_got(sv[0][0], 5, 8, 30));
+        qtest_clock_step(qts, 1);
+        g_assert_true(sock_got(sv[0][0], 5, 8, 2000));
+        g_assert_cmpuint(rd(qts, b, STAT_IET_TX_FRAG(5)), ==, frag);
+    }
+    g_assert_cmphex(rd(qts, b, PN_FIFO_STATUS(5)) & 0xff, ==, 0);
+    wr(qts, b, NU_CONTROL, rd(qts, b, NU_CONTROL) & ~NU_CTL_EST_EN);
+    qtest_clock_step(qts, 100000);
+}
+
+static void test_est_iet(void)
+{
+    g_autoptr(GString) args = g_string_new("-machine j784s4-evm,"
+        T1_PHY(5, "rtl9010", 9, "0x0a0b1010", 1000)
+        T1_PHY(6, "rtl9010", 10, "0x0a0b1010", 1000)
+        T1_PHY(7, "mvq324x", 11, "0x0c0d2020", 2500)
+        T1_PHY(8, "mvq324x", 12, "0x0c0d2020", 2500)
+        "cpsw9g-port7-mode=2500base-x,cpsw9g-port8-mode=2500base-x,"
+        "cpsw9g-port1-phy=none,cpsw9g-port2-phy=none,"
+        "cpsw9g-port3-phy=none,cpsw9g-port4-phy=none "
+        "-global ti-k3-cpsw.line-rate=on " NICS);
+    uint64_t b = CPSW9G;
+    int sv[4][2];
+    QTestState *qts;
+
+    for (int n = 1; n <= 4; n++) {
+        g_string_append_printf(args, " -nic user,id=c9p%d", n);
+    }
+    for (int i = 0; i < 4; i++) {
+        g_assert_cmpint(socketpair(PF_UNIX, SOCK_STREAM, 0, sv[i]), ==, 0);
+        g_string_append_printf(args, " -nic socket,id=c9p%d,fd=%d",
+                               5 + i, sv[i][1]);
+    }
+    qts = qtest_init(args->str);
+    for (int i = 0; i < 4; i++) {
+        close(sv[i][1]);
+    }
+    switch_setup(qts, 5, 8);
+    for (int i = 0; i < 4; i++) {
+        sock_send_to(sv[i][0], 0xff, 5 + i);
+        qtest_clock_step(qts, 10000);
+        for (int j = 0; j < 4; j++) {
+            if (j != i) {
+                g_assert_cmpuint(sock_count(sv[j][0], 0xff, 5 + i, 2000),
+                                 ==, 1);
+            }
+        }
+    }
+    qtest_clock_step(qts, 100000);
+    wr(qts, b, NU_STAT_PORT_EN, (1u << 5) | (1u << 7));
+    wr(qts, b, PN_PORT_VLAN(7), (rd(qts, b, PN_PORT_VLAN(7)) & 0x1fff) |
+       (1u << 13));
+    wr(qts, b, PN_PORT_VLAN(8), rd(qts, b, PN_PORT_VLAN(8)) & 0x1fff);
+    wr(qts, b, PN_CONTROL(5), rd(qts, b, PN_CONTROL(5)) | (1u << 16));
+    wr(qts, b, NU_CONTROL, rd(qts, b, NU_CONTROL) | (1u << 17));
+
+    est_iet_round(qts, sv, true);
+    est_iet_round(qts, sv, false);
+
+    qtest_quit(qts);
+    for (int i = 0; i < 4; i++) {
+        close(sv[i][0]);
+    }
+}
+
+/* Frames of any address on @fd within @ms, then none more within 30 ms. */
+static unsigned sock_count_any(int fd, int ms)
+{
+    struct pollfd pfd = { .fd = fd, .events = POLLIN };
+    uint8_t b[1600];
+    unsigned n = 0;
+    uint32_t len;
+
+    while (poll(&pfd, 1, n ? 30 : ms) == 1) {
+        g_assert_cmpint(read(fd, b, 4), ==, 4);
+        len = ldl_be_p(b);
+        g_assert_cmpuint(len, >=, 60);
+        g_assert_cmpuint(len, <=, sizeof(b));
+        g_assert_cmpint(read(fd, b, len), ==, len);
+        n++;
+    }
+    return n;
+}
+
+/*
+ * TRM SPRUJ52E 12.2.2.3.6.1.14: several source ports may be mirrored at
+ * once (ALE_CONTROL MIRROR_SEN, PORTCTL MIRROR_SP on each), with the
+ * bandwidth of the mirror port (MIRROR_TOP) possibly suffering. With
+ * "line-rate" on, all ports at 1000 Mb/s: port 6 mirrored alone, port 5
+ * (MIRROR_TOP) carries every copy; ports 6 and 7 mirrored at once, each
+ * sending at its full line rate, port 5 gets two frames per wire time,
+ * sends one, and past its TX FIFO drops the rest, while the frames' own
+ * destinations get them all.
+ */
+static void test_mirror_bandwidth(void)
+{
+    g_autoptr(GString) args = g_string_new("-machine j784s4-evm,"
+        T1_PHY(5, "rtl9010", 9, "0x0a0b1010", 1000)
+        T1_PHY(6, "rtl9010", 10, "0x0a0b1010", 1000)
+        T1_PHY(7, "rtl9010", 11, "0x0a0b1010", 1000)
+        T1_PHY(8, "rtl9010", 12, "0x0a0b1010", 1000)
+        "cpsw9g-port1-phy=none,cpsw9g-port2-phy=none,"
+        "cpsw9g-port3-phy=none,cpsw9g-port4-phy=none "
+        "-global ti-k3-cpsw.line-rate=on " NICS);
+    const unsigned n = 12;
+    uint64_t b = CPSW9G;
+    int sv[4][2];
+    QTestState *qts;
+    unsigned got5, got6, got7, drops;
+
+    for (int p = 1; p <= 4; p++) {
+        g_string_append_printf(args, " -nic user,id=c9p%d", p);
+    }
+    for (int i = 0; i < 4; i++) {
+        g_assert_cmpint(socketpair(PF_UNIX, SOCK_STREAM, 0, sv[i]), ==, 0);
+        g_string_append_printf(args, " -nic socket,id=c9p%d,fd=%d",
+                               5 + i, sv[i][1]);
+    }
+    qts = qtest_init(args->str);
+    for (int i = 0; i < 4; i++) {
+        close(sv[i][1]);
+    }
+    switch_setup(qts, 5, 8);
+    for (int i = 0; i < 4; i++) {
+        sock_send_to(sv[i][0], 0xff, 5 + i);
+        qtest_clock_step(qts, 10000);
+        for (int j = 0; j < 4; j++) {
+            if (j != i) {
+                g_assert_cmpuint(sock_count(sv[j][0], 0xff, 5 + i, 2000),
+                                 ==, 1);
+            }
+        }
+    }
+    qtest_clock_step(qts, 100000);
+
+    /* MIRROR_SEN, MIRROR_TOP port 5; port 6 MIRROR_SP */
+    wr(qts, b, ALE_CONTROL, ALE_CTL_ENABLE | ALE_CTL_VLAN_AWARE |
+       (1u << 10) | (5u << 16));
+    wr(qts, b, ALE_PORTCTL(6), PORT_FWD | (1u << 7));
+
+    /* one source at its line rate: every copy on the mirror port */
+    for (unsigned k = 0; k < n; k++) {
+        sock_send_to(sv[1][0], 7, 6);
+    }
+    got7 = sock_count(sv[2][0], 7, 6, 2000);
+    got5 = sock_count_any(sv[0][0], 2000);
+    for (unsigned k = 0; k < 4 * n; k++) {
+        qtest_clock_step(qts, LR_1G_NS);
+        got7 += sock_count(sv[2][0], 7, 6, 0);
+        got5 += sock_count_any(sv[0][0], 0);
+    }
+    qtest_clock_step(qts, 100000);
+    got7 += sock_count(sv[2][0], 7, 6, 200);
+    got5 += sock_count_any(sv[0][0], 200);
+    g_assert_cmpuint(got7, ==, n);
+    g_assert_cmpuint(got5, ==, n);
+    g_assert_cmpuint(pace_prop(qts, "x-pace-drops"), ==, 0);
+
+    /* ports 6 and 7 mirrored at once, both at their line rate */
+    wr(qts, b, ALE_PORTCTL(7), PORT_FWD | (1u << 7));
+    for (unsigned k = 0; k < n; k++) {
+        sock_send_to(sv[1][0], 7, 6);
+        sock_send_to(sv[2][0], 6, 7);
+    }
+    got7 = sock_count(sv[2][0], 7, 6, 2000);
+    got6 = sock_count(sv[1][0], 6, 7, 2000);
+    got5 = sock_count_any(sv[0][0], 2000);
+    for (unsigned k = 0; k < 4 * n; k++) {
+        qtest_clock_step(qts, LR_1G_NS);
+        got7 += sock_count(sv[2][0], 7, 6, 0);
+        got6 += sock_count(sv[1][0], 6, 7, 0);
+        got5 += sock_count_any(sv[0][0], 0);
+    }
+    qtest_clock_step(qts, 100000);
+    got7 += sock_count(sv[2][0], 7, 6, 200);
+    got6 += sock_count(sv[1][0], 6, 7, 200);
+    got5 += sock_count_any(sv[0][0], 200);
+    drops = pace_prop(qts, "x-pace-drops");
+    g_assert_cmpuint(got7, ==, n);
+    g_assert_cmpuint(got6, ==, n);
+    g_assert_cmpuint(drops, >, 0);
+    g_assert_cmpuint(got5, <, 2 * n);
+    g_assert_cmpuint(got5 + drops, ==, 2 * n);
 
     qtest_quit(qts);
     for (int i = 0; i < 4; i++) {
@@ -2963,6 +3490,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ti-k3-cpsw/t1-board-mdio-scan", test_t1_board_mdio_scan);
     qtest_add_func("/ti-k3-cpsw/t1-board-link-irq", test_t1_board_link_irq);
     qtest_add_func("/ti-k3-cpsw/switch", test_switch);
+    qtest_add_func("/ti-k3-cpsw/untag-pad", test_untag_pad);
     qtest_add_func("/ti-k3-cpsw/est-gate", test_est_gate);
     qtest_add_func("/ti-k3-cpsw/tx-queue-order", test_tx_queue_order);
     qtest_add_func("/ti-k3-cpsw/est-fill", test_est_fill);
@@ -2984,5 +3512,8 @@ int main(int argc, char **argv)
 #endif
     qtest_add_func("/ti-k3-cpsw/no-backend", test_no_backend);
     qtest_add_func("/ti-k3-cpsw/line-rate", test_line_rate);
+    qtest_add_func("/ti-k3-cpsw/iet-preempt", test_iet_preempt);
+    qtest_add_func("/ti-k3-cpsw/est-preempt", test_est_iet);
+    qtest_add_func("/ti-k3-cpsw/mirror-bandwidth", test_mirror_bandwidth);
     return g_test_run();
 }

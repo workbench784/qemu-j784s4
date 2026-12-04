@@ -611,6 +611,87 @@ static void test_cc_boot_tisci(void)
 }
 
 /*
+ * The FFI timeout gaskets count (TRM 8.1.2.14.3 table, 8.1.2.14.3.1): with
+ * detection on and the interface hung ("ffi-hang", a test input) the
+ * sticky timed-out event reaches ESM0 after CPU_TIMEOUT_VAL's cycle count
+ * (0: 1024, 1: 4096, 7: 4194303; 1 ns a cycle), not a cycle earlier; no
+ * count without detection or without a hang; the hang ending or detection
+ * cleared stops it, and the next start counts from 0.
+ */
+#define CCB_SOC             "/machine/soc/dmsc-boot"
+
+static void ffi_hang(QTestState *qts, int line, int level)
+{
+    qtest_set_irq_in(qts, CCB_SOC, "ffi-hang", line, level);
+}
+
+static void test_cc_boot_ffi_timeout(void)
+{
+    QTestState *qts = qtest_init("-machine j784s4-evm");
+
+    /* hung, detection off: nothing counts */
+    ffi_hang(qts, 0, 1);
+    qtest_clock_step(qts, 5000);
+    g_assert_false(esm0_raw(qts, 253));
+    /* detection on, value 0: 1024 cycles from the enable */
+    qtest_writel(qts, CCB_PM_FFI(0), 0x1);
+    qtest_clock_step(qts, 1023);
+    g_assert_false(esm0_raw(qts, 253));
+    qtest_clock_step(qts, 1);
+    g_assert_true(esm0_raw(qts, 253));
+    /* sticky past the hang's end; detection off clears it */
+    ffi_hang(qts, 0, 0);
+    esm0_clear(qts, 253);
+    g_assert_true(esm0_raw(qts, 253));
+    qtest_writel(qts, CCB_PM_FFI(0), 0x0);
+    esm0_clear(qts, 253);
+    g_assert_false(esm0_raw(qts, 253));
+
+    /* detection on, no hang: nothing counts */
+    qtest_writel(qts, CCB_PM_FFI(0), 0x5);          /* value 1: 4096 */
+    qtest_clock_step(qts, 10000);
+    g_assert_false(esm0_raw(qts, 253));
+    /* the hang ending first stops the count; the next counts from 0 */
+    ffi_hang(qts, 0, 1);
+    qtest_clock_step(qts, 4000);
+    ffi_hang(qts, 0, 0);
+    qtest_clock_step(qts, 1000);
+    g_assert_false(esm0_raw(qts, 253));
+    ffi_hang(qts, 0, 1);
+    qtest_clock_step(qts, 4095);
+    g_assert_false(esm0_raw(qts, 253));
+    qtest_clock_step(qts, 1);
+    g_assert_true(esm0_raw(qts, 253));
+    qtest_writel(qts, CCB_PM_FFI(0), 0x0);
+    ffi_hang(qts, 0, 0);
+    esm0_clear(qts, 253);
+
+    /* port 4: detection cleared mid count stops it */
+    ffi_hang(qts, 4, 1);
+    qtest_writel(qts, CCB_PM_FFI(4), 0x1);
+    qtest_clock_step(qts, 1000);
+    qtest_writel(qts, CCB_PM_FFI(4), 0x0);
+    qtest_clock_step(qts, 1000);
+    g_assert_false(esm0_raw(qts, 257));
+    qtest_writel(qts, CCB_PM_FFI(4), 0x1);
+    qtest_clock_step(qts, 1023);
+    g_assert_false(esm0_raw(qts, 257));
+    qtest_clock_step(qts, 1);
+    g_assert_true(esm0_raw(qts, 257));
+    g_assert_false(esm0_raw(qts, 253));             /* only its own line */
+
+    /* DRU0 (line 8), value 7: 4194303 cycles */
+    ffi_hang(qts, 8, 1);
+    qtest_writel(qts, CCB_PM_FFI_DRU(0), 0x1d);
+    qtest_clock_step(qts, 4194302);
+    g_assert_false(esm0_raw(qts, 261));
+    qtest_clock_step(qts, 1);
+    g_assert_true(esm0_raw(qts, 261));
+    g_assert_cmphex(qtest_readl(qts, CCB_PM_FFI_DRU(0)), ==, 0x1d);
+    qtest_quit(qts);
+}
+
+/*
  * The compute cluster's Priv-ID and debug configuration registers (sheet
  * 61 region CC): TI's resets (the A72 CPU Priv IDs as system firmware
  * leaves them, 1), and a LOCK that freezes its Priv ID and itself. Before,
@@ -1359,6 +1440,8 @@ int main(int argc, char **argv)
         qtest_add_func("/j784s4-evm/cc-boot/follows-cores",
                        test_cc_boot_follows_cores);
         qtest_add_func("/j784s4-evm/cc-boot/tisci", test_cc_boot_tisci);
+        qtest_add_func("/j784s4-evm/cc-boot/ffi-timeout",
+                       test_cc_boot_ffi_timeout);
         qtest_add_func("/j784s4-evm/cc-boot/rvbar-latch", test_rvbar_latch);
         qtest_add_func("/j784s4-evm/cc-boot/rvbar-40bit", test_rvbar_40bit);
     }

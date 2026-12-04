@@ -190,7 +190,8 @@
  *   while none runs, the fetch list's own length from EST on. Two
  *   buffers: EST_BUFSEL is taken at a cycle start (FIFO_STATUS
  *   EST_BUFACT). IET: MAC_PREMPT stored, TX_E_MAC_ALLOW its complement;
- *   frames are never fragmented (the IET statistics stay 0); the verify
+ *   with "line-rate" on, express frames preempt a preemptable frame on
+ *   the wire (cpsw_iet_preempt(), IET_TX_FRAG counted); the verify
  *   handshake answers as cpsw_iet_status() says (property iet-partner).
  *   Since 2026-12-01 (TRM SPRUJ52E 12.2.2.3.6.5, 12.2.2.3.6.8.5): held
  *   frames leave in strict priority order (7 first, arrival order within
@@ -414,6 +415,8 @@
 #define ST_RXMULTICAST          (0x08 / 4)
 #define ST_RXOVERSIZED          (0x18 / 4)
 #define ST_RXUNDERSIZED         (0x20 / 4)
+#define ST_RXCRCERRORS          (0x10 / 4)
+#define ST_RXFRAGMENTS          (0x24 / 4)
 #define ST_ALE_DROP             (0x28 / 4)
 #define ST_PORTMASK_DROP        (0x88 / 4)
 #define ST_ALE_POL_MATCH        (0xc0 / 4)  /* sheet 69 STAT_n_ALE_POL_MATCH */
@@ -426,6 +429,7 @@
 #define ST_TXOCTETS             (0x64 / 4)
 #define ST_FRAMES64             (0x68 / 4)
 #define ST_NETOCTETS            (0x80 / 4)
+#define ST_RX_TOP_DROP          (0x8c / 4)
 /* per switch priority k (sheets 69/70 ENET_PN_TX_PRI*, 12.2.2.3.6.19.8.13) */
 #define ST_TX_PRI(k)            (0x180 / 4 + (k))
 #define ST_TX_PRI_BCNT(k)       (0x1a0 / 4 + (k))
@@ -1783,7 +1787,7 @@ static void cpsw_check_mode(TIK3CpswState *s, unsigned port, uint32_t ctl)
  * while non-zero and the port's statistics are on), no ECC_PULSE_INTR.
  * ERROR_ONCE: one frame.
  */
-/* HW-VERIFY(cpsw): a header-RAM injection (FORCE_SEC/FORCE_DED via the CPSW ECC aggregator, ECC_CRC_MODE 0, P0 RX_ECC_ERR_EN or TX_ECC_ERR_EN set) is reported at once with ECC_ERR_STAT2 = ECC_ROW and ECC_ERR_STAT1 ECC_BIT1 = ECC_BIT1 (0 for 208-255), none without an ECC_ERR_EN bit; with ECC_CRC_MODE 1 the next frame to any egress port (any header RAM) has a protect CRC error, counted in that port's TX_MEMORY_PROTECT_ERROR (8 bits, wrapping); TI: 12.2.2.3.6.12.1/.2 give the fields and effects, not which RAM ID serves which port and direction, when the forced row is read, nor what the 8-bit count does at FFh; check: on the EVM, CPSW0 aggregator 0x02A21000: ECC_VECTOR 0x08 = 1, ECC_ERR_CTRL1 0x18 = 0, ECC_ERR_CTRL2 0x1C = 5, P0_CONTROL 0x0C021004 |= 8000h, ECC_CTRL 0x14 = 4Fh (FORCE_SEC|ONCE|CHECK|ENABLE): SEC_STATUS_REG0 0x40 bit 1 at once (or only after traffic) and ECC_ERR_STAT1 bits 31-16 = 5; then CPSW_CONTROL 0x0C020004 bit 31 = 1, ECC_CTRL = 4Fh again, ping out of port 1: STAT_1 0x0C03A37C or STAT_0 0x0C03A17C counts 1 */
+/* HW-VERIFY(cpsw): a header-RAM injection (FORCE_SEC/FORCE_DED via the CPSW ECC aggregator, ECC_CRC_MODE 0, P0 RX_ECC_ERR_EN or TX_ECC_ERR_EN set) is reported at once with ECC_ERR_STAT2 = ECC_ROW and ECC_ERR_STAT1 ECC_BIT1 = ECC_BIT1 (0 for 208-255), none without an ECC_ERR_EN bit; with ECC_CRC_MODE 1 the next frame to any egress port (any header RAM) has a protect CRC error, counted in that port's TX_MEMORY_PROTECT_ERROR (8 bits, stopping at FFh); TI: 12.2.2.3.6.12.1/.2 give the fields and effects, not which RAM ID serves which port and direction, nor when the forced row is read; check: on the EVM, CPSW0 aggregator 0x02A21000: ECC_VECTOR 0x08 = 1, ECC_ERR_CTRL1 0x18 = 0, ECC_ERR_CTRL2 0x1C = 5, P0_CONTROL 0x0C021004 |= 8000h, ECC_CTRL 0x14 = 4Fh (FORCE_SEC|ONCE|CHECK|ENABLE): SEC_STATUS_REG0 0x40 bit 1 at once (or only after traffic) and ECC_ERR_STAT1 bits 31-16 = 5; then CPSW_CONTROL 0x0C020004 bit 31 = 1, ECC_CTRL = 4Fh again, ping out of port 1: STAT_1 0x0C03A37C or STAT_0 0x0C03A17C counts 1 */
 #define NU_CTL_ECC_CRC_MODE     (1u << 31)
 #define P0_CTL_ECC_ERR_EN       (3u << 14)  /* RX_ECC_ERR_EN, TX_ECC_ERR_EN */
 #define CPSW_ECC_RAMS           20          /* appendix sheet 9 */
@@ -1835,8 +1839,10 @@ static bool cpsw_ecc_protect(TIK3CpswState *s, unsigned port)
              ECC_W_FORCE)) {
             ti_k3_ecc_aggr_wrap_error(s->ecc_aggr, ram, 0, -1, false);
             if (cpsw_stat_enabled(s, port)) {
-                s->stats[port][ST_TX_MEM_PROTECT] =
-                    (s->stats[port][ST_TX_MEM_PROTECT] + 1) & 0xff;
+                /* 8 bits, stops at FFh (TRM 12.2.2.3.6.19.8.15 note 2) */
+                if (s->stats[port][ST_TX_MEM_PROTECT] < 0xff) {
+                    s->stats[port][ST_TX_MEM_PROTECT]++;
+                }
                 cpsw_stat_changed(s, port, ST_TX_MEM_PROTECT);
             }
             return true;
@@ -2052,6 +2058,7 @@ typedef struct CpswTxMeta {
     unsigned pri;               /* switch priority (cpsw_port_send) */
     bool bad_crc;               /* host: an error CRC passed (PASS_CRC) */
     uint8_t in_crc[4];          /* the CRC the frame came in with */
+    unsigned host_pri;          /* host: its thread priority (RX_PKTS_PRI) */
 } CpswTxMeta;
 
 typedef struct CpswHeldFrame {
@@ -2667,6 +2674,48 @@ static bool cpsw_host_blks_ok(TIK3CpswState *s, unsigned t)
     for (unsigned p = 1; p <= s->num_ports; p++) {
         if (cpsw_tx_blks_free(s, p) <
             ((cpsw_pn(s, p)[PN_PRI_CTL_REG / 4] >> 12) & 0xf)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/*
+ * Packets per priority (TRM SPRUJ52E 12.2.1.2.6.8.7; sheets 69/70
+ * CPSW_P0_RX_PKTS_PRI_REG, CPSW_P0_RX_GAP_REG): a non-zero 4-bit
+ * RX_PKTS_PRI field PRIn caps the host frames of priority n (the CPPI
+ * thread's priority, cpsw_host_thread_pri()) one transmit FIFO holds;
+ * a host frame that would pass the cap of a port's FIFO waits in the
+ * UDMAP until one leaves (est_run's and the pace timer's kicks). With
+ * RX_GAP_EN bit n set the cap is exact; with it clear TI allows "one or
+ * two more", the model one. RX_GAP_CNT is kept only (no wire time).
+ */
+/* HW-VERIFY(cpsw): RX_PKTS_PRI PRIn counts the host frames of CPPI thread priority n waiting in each port's transmit FIFO (a frame being sent not counted), a host frame waiting in the UDMAP while any port's FIFO holds PRIn such frames with P0_RX_GAP RX_GAP_EN bit n set, or PRIn + 1 with it clear; TI: 12.2.1.2.6.8.7 says the value selects the packets allowed in a transmit FIFO priority and that without the receive gap "one or two more" may enter, not which priority (thread or switch queue) is meant, how many more exactly, nor whether the frames wait or drop; check: CPSW0 port 1 priority 0 at 0.5 Mbit/s (PRI_CIR_0 0x0C022140 = 82), P0 RX_PKTS_PRI (0x0C02103C) = 3, RX_GAP (0x0C02104C) = 0x01000001: queue 12 host frames of 60 bytes to port 1 on thread 0, read P0 RXGOODFRAMES (0x0C03A000): 4 taken (one sending, three waiting) means the model is right; with RX_GAP 0x01000000 count how many more go in */
+#define P0_RX_PKTS_PRI          0x03c
+#define P0_RX_GAP               0x04c
+
+static bool cpsw_host_pkts_ok(TIK3CpswState *s, unsigned pri)
+{
+    unsigned cap = (s->p0[P0_RX_PKTS_PRI / 4] >> (4 * (pri & 7))) & 0xf;
+
+    if (!cap) {
+        return true;
+    }
+    if (!(s->p0[P0_RX_GAP / 4] & (1u << (pri & 7)))) {
+        cap++;                          /* no receive gap: one more */
+    }
+    for (unsigned p = 1; p <= s->num_ports; p++) {
+        GQueue *qs[2] = { &s->est_held[p - 1], &s->pace_fifo[p - 1] };
+        unsigned n = 0;
+
+        for (unsigned k = 0; k < 2; k++) {
+            for (GList *l = qs[k]->head; l; l = l->next) {
+                const CpswHeldFrame *f = l->data;
+
+                n += f->meta.src == 0 && f->meta.host_pri == (pri & 7);
+            }
+        }
+        if (n >= cap) {
             return false;
         }
     }
@@ -3307,6 +3356,8 @@ static void cpsw_port_send(TIK3CpswState *s, unsigned port,
         return;
     }
     if (g_queue_get_length(q) >= CPSW_EST_HELD_MAX) {
+        /* a SOF overrun at this egress: the ingress port's top of FIFO drop */
+        cpsw_stat_add(s, m.src, ST_RX_TOP_DROP, 1);
         trace_ti_k3_cpsw_drop(cpsw_name(s), port, "tx: EST queue full");
         return;
     }
@@ -3336,13 +3387,28 @@ static void cpsw_est_flush_all(TIK3CpswState *s)
  * + 4 pri, reset 0x7e8), dropped and counted in TX_PRI_DROP[pri] and its
  * byte count (12.2.2.3.6.19.8.14). FIFO overruns do not happen here.
  */
+/*
+ * TRM SPRUJ52E 12.2.1.2.6.17 (MAC Command IDLE): "any complete or partial
+ * frame in the TX cell FIFO will be transmitted". A frame already in the
+ * port's TX FIFO (@fifo: the line-rate FIFO, cpsw_pace_timer()) still
+ * leaves while CMD_IDLE is set; one reaching the port after it does not.
+ */
+static bool cpsw_port_drains(TIK3CpswState *s, unsigned port)
+{
+    uint32_t ctl = cpsw_pn(s, port)[PN_MAC_CONTROL / 4];
+
+    return (ctl & MAC_CTL_GMII_EN) &&
+           !cpsw_emu_susp(s, cpsw_pn(s, port)[0x3a0 / 4]) &&
+           cpsw_phy_link_is_up(&s->port[port - 1]);
+}
+
 static void cpsw_port_wire(TIK3CpswState *s, unsigned port,
                            const uint8_t *buf, size_t len,
-                           const CpswTxMeta *m)
+                           const CpswTxMeta *m, bool fifo)
 {
     size_t wire = len + ETH_FCS_LEN;
 
-    if (!cpsw_port_up(s, port)) {
+    if (!cpsw_port_up(s, port) && !(fifo && cpsw_port_drains(s, port))) {
         trace_ti_k3_cpsw_drop(cpsw_name(s), port, "tx: port down");
         return;
     }
@@ -3418,27 +3484,148 @@ static int64_t cpsw_wire_ns(TIK3CpswState *s, unsigned port, size_t len)
                     8000, speed ? speed : 1000);
 }
 
+/*
+ * IET preemption (TRM SPRUJ52E 12.2.2.3.6.7: "IET allows premptable
+ * traffic on selected transmit priorities to be prempted by express
+ * traffic"; 12.2.2.3.6.7.1 step 4: MAC_PENABLE "enables premptable
+ * packets to be prempted by express traffic", no effect until
+ * IET_ENABLE). Line rates only: without "line-rate" frames take no wire
+ * time, so there is nothing to interrupt. A frame of a priority set in
+ * MAC_PREMPT is preemptable while CPSW_CONTROL IET_ENABLE, the port's
+ * IET_PORT_EN and MAC_PENABLE are set and preemption is verified
+ * (MAC_VERIFIED) or forced (MAC_DISABLEVERIFY). Such a frame goes on the
+ * netdev when its last fragment ends (the link partner reassembles it);
+ * an express frame arriving while it is on the wire goes out at once,
+ * and the preempted frame ends later by the express frame's wire time
+ * and the 24 bytes a fragment adds (mCRC, the resuming mPacket's
+ * preamble, SMD-C and frag count, inter-packet gap). Each preemption
+ * counts one in the port's IET_TX_FRAG.
+ */
+#define ST_IET_TX_FRAG      (0x154 / 4)
+#define CPSW_IET_FRAG_EXTRA (4 + 8 + 12)
+
+static bool cpsw_iet_pre(TIK3CpswState *s, unsigned port, unsigned pri)
+{
+    uint32_t *r = cpsw_pn(s, port);
+    uint32_t ctl = r[PN_IET_CONTROL / 4];
+
+    if (!(s->nu[NU_CONTROL / 4] & NU_CTL_IET_EN) ||
+        !(r[PN_CONTROL / 4] & PN_CTL_IET_PORT_EN) || !(ctl & 1) ||
+        !(ctl & (1u << (16 + (pri & 7))))) {
+        return false;
+    }
+    return (ctl & IET_CTL_DISABLEVERIFY) ||
+           (cpsw_iet_status(s, port) & IET_ST_VERIFIED);
+}
+
+/*
+ * An express frame of @len bytes (no FCS) on @port: preempt the
+ * preemptable frame on the wire if one is and may be cut now.
+ */
+static bool cpsw_iet_preempt(TIK3CpswState *s, unsigned port, size_t len,
+                             int64_t now)
+{
+    unsigned i = port - 1, speed, afs;
+    CpswHeldFrame *pf = s->pace_pf[i];
+    int64_t end = s->pace_tx_free[i];
+    uint64_t total, left, extra;
+    bool full;
+
+    if (!pf || end <= now || now < s->pace_pf_xp[i]) {
+        return false;
+    }
+    for (GList *l = s->pace_fifo[i].head; l; l = l->next) {
+        if (!cpsw_iet_pre(s, port, ((CpswHeldFrame *)l->data)->pri)) {
+            return false;           /* an express frame waits ahead */
+        }
+    }
+    /* HW-VERIFY(cpsw): a preemptable frame is cut only once at least 64 x (1 + MAC_ADDFRAGSIZE) bytes of it have gone (preamble not counted) and at least 64 bytes with its FCS are left, and an express frame that comes while another express frame interrupts it waits for the preempted frame's end; TI: TRM 12.2.2.3.6.7 names IET P802.3br/D2.0 and sheet 70 the field (IET MAC Fragment Size) without these rules (802.3br: minimum fragment 64 x (1 + addFragSize) bytes with mCRC); check: CPSW0 port 1 at 1G, IET forced with priority 1 preemptable, send a 1500-byte priority 1 frame then 60-byte priority 0 frames at chosen offsets and read STAT_1 IET_TX_FRAG (0x0C03A354) after each */
+    cpsw_phy_inband(&s->port[i], &speed, &full);
+    speed = speed ? speed : 1000;
+    total = MAX(pf->len + ETH_FCS_LEN, ETH_MIN_FRAME + ETH_FCS_LEN) +
+            CPSW_WIRE_EXTRA;
+    left = muldiv64(end - now, speed, 8000);
+    if (left >= total) {
+        return false;
+    }
+    afs = (cpsw_pn(s, port)[PN_IET_CONTROL / 4] >> 8) & 7;
+    if (total - left < 8 + 64 * (1 + afs) || left < 12 + 64) {
+        return false;
+    }
+    extra = muldiv64(CPSW_IET_FRAG_EXTRA, 8000, speed);
+    s->pace_pf_xp[i] = now + extra + cpsw_wire_ns(s, port, len + ETH_FCS_LEN);
+    s->pace_tx_free[i] = end + (s->pace_pf_xp[i] - now);
+    cpsw_stat_add(s, port, ST_IET_TX_FRAG, 1);
+    cpsw_pace_arm(s);
+    return true;
+}
+
+/* A preemptable frame takes the wire; it reaches the netdev at its end. */
+static void cpsw_iet_start(TIK3CpswState *s, unsigned port,
+                           CpswHeldFrame *f)
+{
+    s->pace_pf[port - 1] = f;
+    s->pace_pf_xp[port - 1] = 0;
+}
+
+static void cpsw_iet_done(TIK3CpswState *s, unsigned port)
+{
+    CpswHeldFrame *f = s->pace_pf[port - 1];
+
+    s->pace_pf[port - 1] = NULL;
+    cpsw_port_wire(s, port, f->data, f->len, &f->meta, true);
+    g_free(f);
+}
+
 static void cpsw_port_xmit(TIK3CpswState *s, unsigned port,
                            const uint8_t *buf, size_t len,
                            const CpswTxMeta *m)
 {
+    bool pre;
     GQueue *q = &s->pace_fifo[port - 1];
     CpswHeldFrame *f;
     int64_t now;
 
     if (!s->line_rate) {
-        cpsw_port_wire(s, port, buf, len, m);
+        cpsw_port_wire(s, port, buf, len, m, false);
+        return;
+    }
+    if (!cpsw_port_up(s, port)) {
+        /* idle or down: not taken into the TX FIFO (12.2.1.2.6.17) */
+        cpsw_port_wire(s, port, buf, len, m, false);
         return;
     }
     now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    if (g_queue_is_empty(q) && s->pace_tx_free[port - 1] <= now) {
+    pre = cpsw_iet_pre(s, port, m->pri);
+    if (!pre && cpsw_iet_preempt(s, port, len, now)) {
+        cpsw_port_wire(s, port, buf, len, m, false);
+        return;
+    }
+    if (g_queue_is_empty(q) && s->pace_tx_free[port - 1] <= now &&
+        !s->pace_pf[port - 1]) {
         s->pace_tx_free[port - 1] = now + cpsw_wire_ns(s, port,
                                                        len + ETH_FCS_LEN);
-        cpsw_port_wire(s, port, buf, len, m);
+        if (pre) {
+            f = g_malloc(sizeof(*f) + len);
+            f->pri = m->pri;
+            f->meta = *m;
+            f->len = len;
+            memcpy(f->data, buf, len);
+            cpsw_iet_start(s, port, f);
+            cpsw_pace_arm(s);
+            return;
+        }
+        cpsw_port_wire(s, port, buf, len, m, false);
         return;
     }
     if (g_queue_get_length(q) >= CPSW_PACE_FIFO) {
         s->pace_drops++;
+        /*
+         * TRM SPRUJ52E 12.2.1.2.6.18.1.17: a frame with a SOF overrun on a
+         * destination port's egress counts in the ingress port's RX top
+         * of FIFO drop (0x8c), once per destination port that drops it.
+         */
+        cpsw_stat_add(s, m->src, ST_RX_TOP_DROP, 1);
         trace_ti_k3_cpsw_drop(cpsw_name(s), port, "tx: FIFO full (line rate)");
         return;
     }
@@ -3447,20 +3634,73 @@ static void cpsw_port_xmit(TIK3CpswState *s, unsigned port,
     f->meta = *m;
     f->len = len;
     memcpy(f->data, buf, len);
-    g_queue_push_tail(q, f);
+    if (!pre) {
+        /* express frames go before the preemptable ones (own queue) */
+        GList *l = q->head;
+
+        while (l && !cpsw_iet_pre(s, port, ((CpswHeldFrame *)l->data)->pri)) {
+            l = l->next;
+        }
+        if (l) {
+            g_queue_insert_before(q, l, f);
+        } else {
+            g_queue_push_tail(q, f);
+        }
+    } else {
+        g_queue_push_tail(q, f);
+    }
     s->pace_tx_queued++;
     cpsw_pace_arm(s);
 }
 
+#define P0_RX_PKTS_PRI          0x03c
+
+/*
+ * Port @port's TX FIFO is full for a host frame of header priority
+ * @hdr: all CPSW_PACE_FIFO frames, or as many host frames of its TX FIFO
+ * priority (cpsw_port_send()) as the nonzero PRIn nibble of
+ * CPSW_P0_RX_PKTS_PRI_REG allows (TRM SPRUJ52E 12.2.1.2.6.8.7, packets
+ * per priority).
+ */
+static bool cpsw_pace_port_full(TIK3CpswState *s, unsigned port,
+                                unsigned hdr)
+{
+    GQueue *q = &s->pace_fifo[port - 1];
+    unsigned pri = (cpsw_pn(s, port)[PN_TX_PRI_MAP / 4] >> (4 * hdr)) & 7;
+    unsigned cap = (s->p0[P0_RX_PKTS_PRI / 4] >> (4 * pri)) & 0xf;
+    unsigned n = 0;
+
+    if (g_queue_get_length(q) >= CPSW_PACE_FIFO) {
+        return true;
+    }
+    if (!cap) {
+        return false;
+    }
+    /*
+     * HW-VERIFY(cpsw-pkts-pri): the cap holds exactly whatever
+     * P0_RX_GAP RX_GAP_EN; TI: without the receive gap one or two
+     * packets more than the cap might enter; check: on a board, PRIn 1
+     * with RX_GAP_EN clear, a burst of host frames to a slow port, and
+     * count the frames that complete at once.
+     */
+    for (GList *l = q->head; l; l = l->next) {
+        CpswHeldFrame *f = l->data;
+
+        if (f->meta.src == 0 && f->pri == pri) {
+            n++;
+        }
+    }
+    return n >= cap;
+}
+
 /* A host frame for @dst_tag (0: the ALE routes it) must wait. */
-static bool cpsw_pace_full(TIK3CpswState *s, unsigned dst_tag)
+static bool cpsw_pace_full(TIK3CpswState *s, unsigned dst_tag, unsigned hdr)
 {
     if (dst_tag >= 1 && dst_tag <= s->num_ports) {
-        return g_queue_get_length(&s->pace_fifo[dst_tag - 1]) >=
-               CPSW_PACE_FIFO;
+        return cpsw_pace_port_full(s, dst_tag, hdr);
     }
-    for (unsigned i = 0; i < s->num_ports; i++) {
-        if (g_queue_get_length(&s->pace_fifo[i]) >= CPSW_PACE_FIFO) {
+    for (unsigned i = 1; i <= s->num_ports; i++) {
+        if (cpsw_pace_port_full(s, i, hdr)) {
             return true;
         }
     }
@@ -3472,7 +3712,7 @@ static void cpsw_pace_arm(TIK3CpswState *s)
     int64_t next = INT64_MAX;
 
     for (unsigned i = 0; i < s->num_ports; i++) {
-        if (!g_queue_is_empty(&s->pace_fifo[i])) {
+        if (!g_queue_is_empty(&s->pace_fifo[i]) || s->pace_pf[i]) {
             next = MIN(next, s->pace_tx_free[i]);
         }
         if (s->pace_rx_wait & (1u << i)) {
@@ -3496,6 +3736,10 @@ static void cpsw_pace_timer(void *opaque)
     for (unsigned i = 0; i < s->num_ports; i++) {
         GQueue *q = &s->pace_fifo[i];
 
+        if (s->pace_pf[i] && s->pace_tx_free[i] <= now) {
+            cpsw_iet_done(s, i + 1);
+            kick = true;
+        }
         while (!g_queue_is_empty(q) && s->pace_tx_free[i] <= now) {
             CpswHeldFrame *f = g_queue_pop_head(q);
             int64_t w = cpsw_wire_ns(s, i + 1, f->len + ETH_FCS_LEN);
@@ -3508,9 +3752,17 @@ static void cpsw_pace_timer(void *opaque)
              */
             s->pace_tx_free[i] = MAX(s->pace_tx_free[i],
                                      now - CPSW_PACE_CATCHUP * w) + w;
-            cpsw_port_wire(s, i + 1, f->data, f->len, &f->meta);
-            g_free(f);
             kick = true;
+            if (cpsw_iet_pre(s, i + 1, f->pri)) {
+                cpsw_iet_start(s, i + 1, f);
+                if (s->pace_tx_free[i] > now) {
+                    break;
+                }
+                cpsw_iet_done(s, i + 1);
+                continue;
+            }
+            cpsw_port_wire(s, i + 1, f->data, f->len, &f->meta, true);
+            g_free(f);
         }
         if ((s->pace_rx_wait & (1u << i)) && s->pace_rx_free[i] <= now) {
             s->pace_rx_wait &= ~(1u << i);
@@ -3537,7 +3789,10 @@ static void cpsw_pace_reset(TIK3CpswState *s)
     }
     for (unsigned i = 0; i < TI_K3_CPSW_MAX_PORTS; i++) {
         g_queue_clear_full(&s->pace_fifo[i], g_free);
+        g_free(s->pace_pf[i]);
+        s->pace_pf[i] = NULL;
     }
+    memset(s->pace_pf_xp, 0, sizeof(s->pace_pf_xp));
     memset(s->pace_tx_free, 0, sizeof(s->pace_tx_free));
     memset(s->pace_rx_free, 0, sizeof(s->pace_rx_free));
     s->pace_rx_wait = 0;
@@ -3772,7 +4027,9 @@ static bool cpsw_psil_receive(void *opaque, uint32_t thread,
         /* held by the UDMAP until SOFT_IDLE is cleared (cpsw_bh()) */
         return false;
     }
-    if (s->line_rate && cpsw_pace_full(s, pkt->dst_tag)) {
+    if (s->line_rate &&
+        cpsw_pace_full(s, pkt->dst_tag,
+                       cpsw_hdr_pri(s, 0, pkt->data, len))) {
         /* held by the UDMAP until a frame leaves (cpsw_pace_timer()) */
         s->pace_tx_stalls++;
         return false;
@@ -3787,6 +4044,12 @@ static bool cpsw_psil_receive(void *opaque, uint32_t thread,
         }
         /* bulk threads wait for TX_HOST_BLKS_REM free blocks */
         if (!cpsw_host_blks_ok(s, thread - s->psil_tx_base)) {
+            return false;               /* kicked when frames leave */
+        }
+        /* RX_PKTS_PRI: the thread priority's cap per transmit FIFO */
+        m.host_pri = cpsw_host_thread_pri(s, pkt->data, len,
+                                          thread - s->psil_tx_base);
+        if (!cpsw_host_pkts_ok(s, m.host_pri)) {
             return false;               /* kicked when frames leave */
         }
     }
@@ -3969,6 +4232,9 @@ static bool cpsw_can_receive(NetClientState *nc)
 {
     TIK3CpswPort *p = qemu_get_nic_opaque(nc);
 
+    if (p->cpsw->rom_rx) {
+        return true;                /* the boot ROM stand-in takes all */
+    }
     return !p->cpsw->rx_blocked && !p->cpsw->fwd_held &&
            !cpsw_soft_idle(p->cpsw) &&
            !(p->cpsw->pace_rx_wait & (1u << (p->num - 1)));
@@ -4602,7 +4868,11 @@ static ssize_t cpsw_receive_frame(NetClientState *nc, const uint8_t *data,
     bool fcs;
     bool trunc = false;
     bool err = false;
+    /* an FCS error, only with "rx-with-fcs" (cpsw_receive) */
+    bool crc = s->rx_bad_fcs;
+    uint32_t crc_got = s->rx_fcs;
 
+    s->rx_bad_fcs = false;
     if (!cpsw_port_up(s, p->num)) {
         trace_ti_k3_cpsw_drop(cpsw_name(s), p->num, "rx: port down");
         return size;
@@ -4624,7 +4894,28 @@ static ssize_t cpsw_receive_frame(NetClientState *nc, const uint8_t *data,
         trunc = true;
         err = true;
     }
-    if (shrt) {
+    if (crc && !trunc) {
+        /*
+         * A frame whose FCS is wrong (TRM SPRUJ52E 12.2.2.3.6.1.17,
+         * 12.2.2.3.6.1.1): an errored frame, dropped by the ALE with no
+         * learning, no table update and no touch, unless MAC_CONTROL
+         * RX_CEF_EN passes it, a CRC error frame or, under 64 bytes, a
+         * fragment, to the host only with a normal end of packet and its
+         * own FCS. Counted in RX CRC errors or RX fragments (sheet 72
+         * statistics 0x10, 0x24) whether passed or not.
+         */
+        /* HW-VERIFY(cpsw): a CRC errored frame counts in RX CRC errors (a fragment, under 64 bytes, in RX fragments) whether RX_CEF_EN passes it or not, in no good-frame statistic, and a passed one reaches the host with the FCS it came with when P0_TX_CRC_REMOVE is clear; TI: 12.2.2.3.6.1.17 and 12.2.2.3.6.1.1 say errored frames are dropped or, with RX_CEF_EN, sent to the host, and name no statistic or FCS; check: on the EVM, CPSW9G port 1 from a link partner able to send a bad FCS (a packet generator), RX_CEF_EN (bit 22 of MAC_CONTROL 0x0C022330) clear then set: port 1 RX CRC errors (0x0C03A010) 1 then 2, the second frame in Linux with its bad FCS (P0_TX_CRC_REMOVE clear) */
+        if (shrt) {
+            wire = size + ETH_FCS_LEN;
+        }
+        if (!(cpsw_pn(s, p->num)[PN_MAC_CONTROL / 4] & MAC_CTL_RX_CEF_EN)) {
+            cpsw_stat_add(s, p->num, shrt ? ST_RXFRAGMENTS : ST_RXCRCERRORS,
+                          1);
+            trace_ti_k3_cpsw_drop(cpsw_name(s), p->num, "rx: FCS error");
+            return size;
+        }
+        err = true;
+    } else if (shrt) {
         /*
          * An undersized frame, 33-63 bytes with its FCS (TRM SPRUJ52E
          * 12.2.1.2.6.10.10, 12.2.2.3.6.10.10): dropped unless MAC_CONTROL
@@ -4665,7 +4956,8 @@ static ssize_t cpsw_receive_frame(NetClientState *nc, const uint8_t *data,
             return size;
         }
         /* a MAC control frame MAC_CONTROL RX_CMF_EN passed on */
-        err = shrt || (size >= 18 && lduw_be_p(data + 12) == 0x8808);
+        err = shrt || crc ||
+              (size >= 18 && lduw_be_p(data + 12) == 0x8808);
     }
     /*
      * An error frame (a long frame RX_CEF_EN passed) or a passed MAC
@@ -4683,7 +4975,7 @@ static ssize_t cpsw_receive_frame(NetClientState *nc, const uint8_t *data,
     if (err) {
         r.mask &= 1u;
     }
-    if (trunc) {
+    if (trunc || crc) {
         /*
          * an error frame goes to the host only, with no VLAN untagging
          * (12.2.1.2.6.1.1) and no egress operation
@@ -4692,9 +4984,10 @@ static ssize_t cpsw_receive_frame(NetClientState *nc, const uint8_t *data,
         r.vlan_aware = false;
         r.egress_op = 0;
         if (!r.mask) {
-            cpsw_stat_add(s, p->num, ST_RXOVERSIZED, 1);
+            cpsw_stat_add(s, p->num, trunc ? ST_RXOVERSIZED :
+                          shrt ? ST_RXFRAGMENTS : ST_RXCRCERRORS, 1);
             trace_ti_k3_cpsw_drop(cpsw_name(s), p->num,
-                                  "rx: long frame, host port off");
+                                  "rx: error frame, host port off");
             return size;
         }
     }
@@ -4799,7 +5092,8 @@ static ssize_t cpsw_receive_frame(NetClientState *nc, const uint8_t *data,
         memset(b + hsize, 0, padded - hsize);
         len = padded;
         if (fcs) {
-            stl_le_p(b + len, cpsw_host_fcs(s, p->num, b, len));
+            stl_le_p(b + len, crc ? crc_got :
+                     cpsw_host_fcs(s, p->num, b, len));
             len += ETH_FCS_LEN;
         }
         frame = b;
@@ -4848,6 +5142,8 @@ static ssize_t cpsw_receive_frame(NetClientState *nc, const uint8_t *data,
     cpsw_rx_fc_release(s, p->num);
     if (trunc) {
         cpsw_stat_add(s, p->num, ST_RXOVERSIZED, 1);
+    } else if (crc) {
+        cpsw_stat_add(s, p->num, shrt ? ST_RXFRAGMENTS : ST_RXCRCERRORS, 1);
     } else if (shrt) {
         cpsw_stat_add(s, p->num, ST_RXUNDERSIZED, 1);
     } else {
@@ -4875,7 +5171,38 @@ static ssize_t cpsw_receive(NetClientState *nc, const uint8_t *data,
     int64_t now;
     ssize_t r;
     uint8_t pad[ETH_MIN_FRAME];
+    bool bad = false;
+    uint32_t got = 0;
 
+    if (s->rx_with_fcs) {
+        /*
+         * "rx-with-fcs": a netdev frame ends in its 4-byte FCS, as on the
+         * wire; a wrong one makes it a CRC errored frame
+         * (cpsw_receive_frame()). A frame that is all FCS is dropped.
+         */
+        if (size <= ETH_FCS_LEN) {
+            return size;
+        }
+        size -= ETH_FCS_LEN;
+        got = ldl_le_p(data + size);
+        /*
+         * TRM SPRUJ52E 12.2.2.3.6.4.2: the receiving port checks the
+         * Ethernet CRC or the Castagnoli CRC, as its MAC_CONTROL CRC_TYPE
+         * selects (cpsw_host_fcs()).
+         */
+        /* HW-VERIFY(cpsw): with CRC_TYPE set a frame is good when its FCS is the CRC-32C of the rest (initial value FFFFFFFFh, inverted, least significant byte first, as the Ethernet FCS), and a frame with a good Ethernet FCS is then a CRC errored frame; TI: 12.2.2.3.6.4.2 "check either Ethernet CRC or Castagnoli CRC as determined by the CRC_TYPE bit" names neither the Castagnoli preset, inversion nor byte order; check: on the EVM, CPSW9G port 1 MAC_CONTROL (0x0C022330) bit 12 set, from a link partner able to send a CRC-32C FCS: port 1 RX good frames (0x0C03A000) counts it, a frame with an Ethernet FCS counts in RX CRC errors (0x0C03A010) */
+        bad = got != cpsw_host_fcs(s, p->num, data, size);
+    }
+    if (s->rom_rx) {
+        /*
+         * The boot ROM stand-in gets the frame without its FCS; a CRC
+         * errored one is dropped by the MAC before it.
+         */
+        if (!bad) {
+            s->rom_rx(s->rom_rx_opaque, p->num, data, size);
+        }
+        return size;
+    }
     if (size + ETH_FCS_LEN < CPSW_RX_MIN_WIRE) {
         /*
          * TRM SPRUJ52E 12.2.1.2.6.10.10, 12.2.2.3.6.10.10: "Ethernet port
@@ -4887,7 +5214,7 @@ static ssize_t cpsw_receive(NetClientState *nc, const uint8_t *data,
         trace_ti_k3_cpsw_drop(cpsw_name(s), p->num, "rx: under 33 bytes");
         return size;
     }
-    if (size < ETH_MIN_FRAME && !s->rx_short_frames) {
+    if (size < ETH_MIN_FRAME && !s->rx_short_frames && !s->rx_with_fcs) {
         /*
          * The port asks QEMU's net layer not to pad (do_not_pad, so a
          * runt can be told apart above); a shorter frame from a netdev
@@ -4901,6 +5228,8 @@ static ssize_t cpsw_receive(NetClientState *nc, const uint8_t *data,
         size = ETH_MIN_FRAME;
     }
 
+    s->rx_bad_fcs = bad;
+    s->rx_fcs = got;
     if (!s->line_rate) {
         r = cpsw_receive_frame(nc, data, size);
         if (r) {
@@ -4927,6 +5256,34 @@ static ssize_t cpsw_receive(NetClientState *nc, const uint8_t *data,
         p->rx_held_flow = -1;           /* taken: no frame held any more */
     }
     return r;
+}
+
+/*
+ * The boot ROM stand-in's use of the ports (a machine's Ethernet boot):
+ * @cb takes every received frame while set, and frames go out of a
+ * port's wire as they are, past the switch, its DMA and its registers.
+ */
+void ti_k3_cpsw_set_rom_rx(DeviceState *dev, TIK3CpswRomRx cb, void *opaque)
+{
+    TIK3CpswState *s = TI_K3_CPSW(dev);
+
+    s->rom_rx = cb;
+    s->rom_rx_opaque = opaque;
+    for (unsigned i = 0; i < s->num_ports; i++) {
+        if (s->port[i].nic) {
+            qemu_flush_queued_packets(qemu_get_queue(s->port[i].nic));
+        }
+    }
+}
+
+void ti_k3_cpsw_rom_send(DeviceState *dev, unsigned port,
+                         const uint8_t *buf, size_t size)
+{
+    TIK3CpswState *s = TI_K3_CPSW(dev);
+
+    if (port >= 1 && port <= s->num_ports && s->port[port - 1].nic) {
+        qemu_send_packet(qemu_get_queue(s->port[port - 1].nic), buf, size);
+    }
 }
 
 static NetClientInfo cpsw_net_info = {
@@ -5597,6 +5954,12 @@ static void cpsw_write(void *opaque, hwaddr addr, uint64_t val64,
     } else if (addr >= CPSW_P0_BASE && addr < CPSW_P0_BASE + 0x1000) {
         ok = cpsw_table_write(s->p0, cpsw_p0_regs, ARRAY_SIZE(cpsw_p0_regs),
                               addr - CPSW_P0_BASE, val);
+        if ((addr - CPSW_P0_BASE == P0_RX_PKTS_PRI ||
+             addr - CPSW_P0_BASE == P0_RX_GAP) && s->udmap) {
+            /* host threads waiting for RX_PKTS_PRI may go now */
+            timer_mod_anticipate(s->rate_timer,
+                                 qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+        }
     } else if (addr >= CPSW_EST_FETCH_BASE &&
                addr < CPSW_EST_FETCH_BASE + 0x200 * (hwaddr)s->num_ports) {
         hwaddr o = addr - CPSW_EST_FETCH_BASE;
@@ -6564,6 +6927,13 @@ static const Property ti_k3_cpsw_properties[] = {
      */
     DEFINE_PROP_BOOL("rx-short-frames", TIK3CpswState, rx_short_frames,
                      false),
+    /*
+     * On: every frame from a netdev ends in its FCS, which the port
+     * checks, so a test can send CRC errored frames and fragments (TRM
+     * 12.2.2.3.6.1.17); its frames are not padded ("rx-short-frames").
+     * Off, the default: netdev frames come without an FCS.
+     */
+    DEFINE_PROP_BOOL("rx-with-fcs", TIK3CpswState, rx_with_fcs, false),
 };
 
 static void ti_k3_cpsw_class_init(ObjectClass *oc, const void *data)

@@ -6113,6 +6113,27 @@ static void ti_dmsc_fwl_reset(TIDmscState *s)
     ti_dmsc_fwl_notify(s, -1);
 }
 
+/*
+ * The module reset of the subsystem that holds firewalls @lo..@hi (IDs):
+ * each back to the workbook's resets with no owner, as
+ * ti_dmsc_fwl_reset_one() leaves it; system firmware's boot configuration
+ * is not put back (no firmware runs at a module reset).
+ */
+void ti_dmsc_fwl_module_reset(TIDmscState *s, uint16_t lo, uint16_t hi)
+{
+    if (!s->fwl_regs) {
+        return;
+    }
+    for (uint32_t f = 0; f < s->soc_data->num_fwls; f++) {
+        uint16_t id = s->soc_data->fwls[f].id;
+
+        if (id >= lo && id <= hi) {
+            ti_dmsc_fwl_reset_one(s, f);
+            ti_dmsc_fwl_notify(s, f);
+        }
+    }
+}
+
 /* TISCI: only the owner, or anyone when the region has none. */
 /* HW-VERIFY(tisci): FWL_SET, FWL_GET and FWL_CHANGE_OWNER (0x9000-0x9002) are accepted from any host for a region with no owner (RM-owned on the J784S4 firewalls page, or a firewall of the TRM appendix the page leaves out) and otherwise only from its owner (TIFS or HSM per the page, or the host a CHANGE_OWNER named); a firewall ID not in the TRM appendix is NAKed; TI: security/firewall_api: "Only a owner of a firewall can Configure ... Query ... Transfer"; who may take a firewall that no one owns, and what an unlisted id does, is the model's reading; check: from host 12 FWL_GET (0x9001) of firewall 104 region 0 (TIFS's: the model NAKs) and of a firewall id the page does not list that U-Boot programs (e.g. 1196, OP-TEE's): ACK or NAK */
 static bool ti_dmsc_fwl_owner_ok(TIDmscState *s, int idx, uint8_t host)

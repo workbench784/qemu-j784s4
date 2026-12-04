@@ -559,6 +559,13 @@ struct TIJ784S4State {
      */
     uint8_t usart_div[TI_J784S4_MAIN_UART_NUM];
     uint32_t usart_div_ld;
+    /*
+     * MCU_OBSCLK_CTRL (sheet 76, WKUP_CTRL_MMR0 8000h): the output divider
+     * in use (CLK_DIV, bits 11:8, loaded by a 0 -> 1 write of CLK_DIV_LD,
+     * bit 16) and the CLK_DIV_LD value last written.
+     */
+    uint8_t mcu_obsclk_div;
+    bool mcu_obsclk_ld;
 #define TI_J784S4_GLDTC_NUM 7
     uint32_t gldtc_cmp;
     int64_t pgd_avg[TI_J784S4_GLDTC_NUM];

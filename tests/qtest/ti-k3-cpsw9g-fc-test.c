@@ -748,6 +748,79 @@ static void test_eee(void)
 }
 
 /*
+ * The EEE clock stop handshake on the 9G (TRM 12.2.2.3.6.15; sheet 69
+ * SUBSSYSTEM_STATUS EEE_CLKSTOP_ACK): with the LPSC's EEE_CLKSTOP_REQ
+ * (GPIO in "eee-clkstop-req") high, ACK is set only once the host port and
+ * all eight Ethernet ports are in LPI, and stays set while REQ is high.
+ * With ACK set, a PHY ending its receive LPI (GPIO in "phy-rx-lpi")
+ * asserts EEE_CLKSTOP_WAKEUP (GPIO out "eee-clkstop-wakeup"). REQ falling
+ * clears ACK on the next read, WAKEUP drops with it, and each port counts
+ * LPI2WAKE (TX_WAKE) before it may transmit. Counts of 500 ns as in
+ * test_eee.
+ */
+#define SS_STATUS       0x0001C
+#define CPSW9G_PATH     "/machine/soc/main_cpsw0"
+#define PNX(n, off)     (0x22000 + 0x1000 * ((n) - 1) + (off))
+
+static void test_eee_clkstop(void)
+{
+    H h;
+
+    h_up(&h, 4, false);
+    qtest_irq_intercept_out_named(h.qts, CPSW9G_PATH, "eee-clkstop-wakeup");
+    g_assert_cmphex(crd(&h, SS_STATUS), ==, 0);
+    cwr(&h, NU_EEE_PRESCALE, 100);
+    cwr(&h, P0(PN_IDLE2LPI), 1000);
+    cwr(&h, P0(PN_LPI2WAKE), 4000);
+    for (int n = 1; n <= 8; n++) {
+        cwr(&h, PNX(n, PN_IDLE2LPI), n == 8 ? 0 : 1000);   /* 8: no LPI */
+        cwr(&h, PNX(n, PN_LPI2WAKE), 2000);
+    }
+    cwr(&h, SS_CONTROL, 1);                         /* EEE_EN */
+    qtest_set_irq_in(h.qts, CPSW9G_PATH, "eee-clkstop-req", 0, 1);
+    qtest_clock_step(h.qts, 600000);
+    for (int n = 1; n <= 7; n++) {
+        g_assert_cmphex(crd(&h, PNX(n, PN_EEE_STATUS)) & 4, ==, 4);
+    }
+    g_assert_cmphex(crd(&h, P0(PN_EEE_STATUS)) & 4, ==, 4);
+    g_assert_cmphex(crd(&h, PNX(8, PN_EEE_STATUS)) & 4, ==, 0);
+    g_assert_cmphex(crd(&h, SS_STATUS), ==, 0);     /* port 8 not in LPI */
+
+    /* port 8 in LPI too: every port in LPI, ACK */
+    cwr(&h, PNX(8, PN_IDLE2LPI), 1000);
+    qtest_clock_step(h.qts, 600000);
+    g_assert_cmphex(crd(&h, PNX(8, PN_EEE_STATUS)) & 4, ==, 4);
+    g_assert_cmphex(crd(&h, SS_STATUS), ==, 1);
+    qtest_clock_step(h.qts, 1000000);               /* held while REQ high */
+    g_assert_cmphex(crd(&h, SS_STATUS), ==, 1);
+    g_assert_false(qtest_get_irq(h.qts, 0));
+
+    /* port 3's PHY ends its receive LPI: WAKEUP */
+    qtest_set_irq_in(h.qts, CPSW9G_PATH, "phy-rx-lpi", 2, 0);
+    g_assert_true(qtest_get_irq(h.qts, 0));
+    g_assert_cmphex(crd(&h, SS_STATUS), ==, 1);
+
+    /* REQ falls: ACK and WAKEUP drop, the ports count LPI2WAKE */
+    qtest_set_irq_in(h.qts, CPSW9G_PATH, "eee-clkstop-req", 0, 0);
+    g_assert_cmphex(crd(&h, SS_STATUS), ==, 0);
+    g_assert_false(qtest_get_irq(h.qts, 0));
+    for (int n = 1; n <= 8; n++) {
+        g_assert_cmphex(crd(&h, PNX(n, PN_EEE_STATUS)) & 8, ==, 8);
+    }
+    g_assert_cmphex(crd(&h, P0(PN_EEE_STATUS)) & 8, ==, 8);
+
+    /* REQ high again: port 3's PHY not in receive LPI, no ACK */
+    qtest_clock_step(h.qts, 3000000);
+    qtest_set_irq_in(h.qts, CPSW9G_PATH, "eee-clkstop-req", 0, 1);
+    qtest_clock_step(h.qts, 600000);
+    g_assert_cmphex(crd(&h, SS_STATUS), ==, 0);
+    qtest_set_irq_in(h.qts, CPSW9G_PATH, "phy-rx-lpi", 2, 1);
+    g_assert_cmphex(crd(&h, SS_STATUS), ==, 1);
+    qtest_set_irq_in(h.qts, CPSW9G_PATH, "eee-clkstop-req", 0, 0);
+    h_end(&h);
+}
+
+/*
  * Pause frames sent by software are not counted in TXPAUSEFRAMES (TRM
  * 12.2.2.3.6.19.8.4): a host frame directed to port 1 that is an 802.3x
  * pause frame (01-80-C2-00-00-01, 8808h, opcode 1) goes out as data,
@@ -1028,6 +1101,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ti-k3-cpsw9g-fc/rx-pfc", test_rx_pfc);
     qtest_add_func("/ti-k3-cpsw9g-fc/rx-flow-ports", test_rx_flow_ports);
     qtest_add_func("/ti-k3-cpsw9g-fc/eee", test_eee);
+    qtest_add_func("/ti-k3-cpsw9g-fc/eee-clkstop", test_eee_clkstop);
     qtest_add_func("/ti-k3-cpsw9g-fc/host-pause", test_host_pause);
     qtest_add_func("/ti-k3-cpsw9g-fc/ecc-header", test_ecc_header);
     qtest_add_func("/ti-k3-cpsw9g-fc/ecc-protect", test_ecc_protect);

@@ -1026,6 +1026,62 @@ static void test_tx_annex_f_ltype2(void)
     h_end(&h);
 }
 
+/*
+ * Transmit, forwarded frames (12.2.2.3.7.13.5.2: every frame sent on an
+ * Ethernet port is parsed, and "the packet was sent by host port 0" is
+ * one of each annex's criteria): an Annex F Sync from the host out of
+ * port 1 makes a type 5 event; the same frame into port 1 forwarded by
+ * the ALE out of port 2, with port 2's time sync set the same way, is
+ * transmitted (port 2 TXGOODFRAMES) and makes no event.
+ */
+#define STAT2_TXGOOD    (0x3A000 + 0x200 * 2 + 0x34)
+
+static void test_tx_forwarded(void)
+{
+    static const uint8_t fwd_mac[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x62 };
+    const uint32_t ctl = MSG03 | TS_TX_ANNEX_F;
+    gint64 end = g_get_monotonic_time() + WAIT_S * G_TIME_SPAN_SECOND;
+    unsigned mt, seq;
+    uint32_t be;
+    Frame f;
+    H h;
+
+    host_up(&h, ctl, LT2_ALL);
+    cwr(&h, PN(2, PN_MAC_CONTROL), MAC_UP);
+    cwr(&h, ALE(ALE_PORTCTL(2)), PORTSTATE_FORWARD);
+    cwr(&h, PN(2, PN_TS_SEQ_LTYPE), (30u << 16) | 0x88f7);
+    cwr(&h, PN(2, PN_TS_VLAN_LTYPE), (0x8100u << 16) | 0x88a8);
+    cwr(&h, PN(2, PN_TS_CTL2), (4u << 16) | (1u << 2));
+    cwr(&h, PN(2, PN_TS_CTL_LTYPE2), LT2_ALL);
+    cwr(&h, PN(2, PN_TS_CTL), ctl);
+    /* a unicast entry: fwd_mac on port 2 (port number, bits 69:66) */
+    cwr(&h, ALE(ALE_TBLW0), ldl_be_p(fwd_mac + 2));
+    cwr(&h, ALE(ALE_TBLW1), lduw_be_p(fwd_mac) | (1u << 28));
+    cwr(&h, ALE(ALE_TBLW2), 2u << 2);
+    cwr(&h, ALE(ALE_TBLCTL), TBLCTL_WRITE | 11);
+    run(&h, 10);
+
+    frame_f(&f, false, 0, 0, 0x88f7, 0, 0x700);
+    memcpy(f.b, fwd_mac, 6);
+    frame_ptp(&f, &mt, &seq);
+    /* from the host: an event */
+    host_send(&h, f.b, f.len);
+    expect_event(&h, true, EV_TX, mt, seq, frame_dom(&f), NULL);
+
+    /* forwarded from port 1 to port 2: sent, no event */
+    g_assert_cmpuint(crd(&h, STAT2_TXGOOD), ==, 0);
+    be = cpu_to_be32(f.len);
+    g_assert_cmpint(send(h.fd, &be, 4, 0), ==, 4);
+    g_assert_cmpint(send(h.fd, f.b, f.len, 0), ==, (ssize_t)f.len);
+    run(&h, 20);
+    for (int k = 0; crd(&h, STAT2_TXGOOD) == 0; k++) {
+        g_assert_true(wait_poll(&h, k, end));
+    }
+    g_assert_cmpuint(crd(&h, STAT2_TXGOOD), ==, 1);
+    expect_event(&h, false, EV_TX, mt, seq, frame_dom(&f), NULL);
+    h_end(&h);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -1040,5 +1096,6 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-cpsw0-ptp/tx-annex-e", test_tx_annex_e);
     qtest_add_func("/j784s4-cpsw0-ptp/tx-annex-f-ltype2",
                    test_tx_annex_f_ltype2);
+    qtest_add_func("/j784s4-cpsw0-ptp/tx-forwarded", test_tx_forwarded);
     return g_test_run();
 }

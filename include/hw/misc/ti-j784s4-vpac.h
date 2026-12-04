@@ -92,6 +92,7 @@ struct TIJ784S4VpacState {
     int64_t pipe_left_ns[TI_VPAC_NUM_PIPES];    /* their time still to run */
     qemu_irq dbg_out[TI_VPAC_NUM_DBG_OUT];
     uint32_t spare_pend;        /* SPARE_PEND_0/1 input levels */
+    uint32_t link_n[16];        /* HWA12-27: CHANNEL_LINK_EN task dones taken */
     qemu_irq spare_start[TI_VPAC_NUM_SPARE_PEND];
     /* NF clock stop handshake with the VPAC's LPSC (ti-j784s4-vpac-nf.c.inc) */
     qemu_irq nf_cs_ack_out;

@@ -878,6 +878,55 @@ static void test_p0_host_blks(gconstpointer data)
 }
 
 /*
+ * Packets per priority (TRM SPRUJ52E 12.2.1.2.6.8.7): port 1's priority 0
+ * at 0.5 Mbit/s holds host frames in its transmit FIFO as in
+ * p0-host-blks. P0 RX_PKTS_PRI PRI0 3 with RX_GAP RX_GAP_EN bit 0 lets
+ * three thread 0 frames wait there: of 12 the host port takes 4 (one
+ * sent, three held), the rest wait in the UDMAP. RX_GAP_EN clear lets
+ * one more in ("one or two more"); a frame leaving lets the next in;
+ * RX_PKTS_PRI 0 leaves only TX_HOST_BLKS_REM: eight held.
+ */
+#define P0_RX_PKTS_PRI  0x03c
+#define P0_RX_GAP       0x04c
+
+static void test_p0_pkts_pri(gconstpointer data)
+{
+    const Inst *in = data;
+    H h;
+    uint8_t f[100];
+    uint32_t good;
+
+    host_up(&h, in, 0, 0);
+    g_assert_cmphex(crd(&h, P0(P0_RX_PKTS_PRI)), ==, 0);
+    g_assert_cmphex(crd(&h, P0(P0_RX_GAP)), ==, 0x01000000);
+    cwr(&h, P0(P0_RX_PKTS_PRI), 0x87654323);
+    g_assert_cmphex(crd(&h, P0(P0_RX_PKTS_PRI)), ==, 0x87654323);
+    cwr(&h, P0(P0_RX_GAP), 0xffffffff);
+    g_assert_cmphex(crd(&h, P0(P0_RX_GAP)), ==, 0x03ff00ff);
+    cwr(&h, P0(P0_RX_GAP), 0x01000001);
+    good = crd(&h, STATS(0) + ST_RXGOOD);
+    frame(f, bcast, 2, 0x88b5, 60);
+    cwr(&h, PN(1, PN_PRI_CIR(0)), 82);
+    rate_queue(&h, f, 60, 12);
+    qtest_clock_step(h.qts, 300000);
+    g_assert_cmpuint(crd(&h, STATS(0) + ST_RXGOOD), ==, good + 4);
+    g_assert_cmpint(rate_count(&h), ==, 1);
+    cwr(&h, P0(P0_RX_GAP), 0x01000000);         /* gap off: one more */
+    run(&h, 2);
+    g_assert_cmpuint(crd(&h, STATS(0) + ST_RXGOOD), ==, good + 5);
+    run(&h, 2);
+    g_assert_cmpuint(crd(&h, STATS(0) + ST_RXGOOD), ==, good + 5);
+    qtest_clock_step(h.qts, 1000000);           /* 1700 us: one left */
+    g_assert_cmpuint(crd(&h, STATS(0) + ST_RXGOOD), ==, good + 6);
+    g_assert_cmpint(rate_count(&h), ==, 1);
+    cwr(&h, P0(P0_RX_PKTS_PRI), 0);             /* no cap: 8 held */
+    run(&h, 2);
+    g_assert_cmpuint(crd(&h, STATS(0) + ST_RXGOOD), ==, good + 10);
+    g_assert_cmpint(rate_count(&h), ==, 0);
+    h_end(&h);
+}
+
+/*
  * P0 TX_PRI_MAP and FLOW_ID_OFFSET (TRM 12.2.2.3.8.1, Figure 12-113;
  * the ALE default thread off): a frame from port n to the host goes to
  * flow FLOW_ID_OFFSET + {n - 1, switch priority}, the switch priority
@@ -1013,6 +1062,7 @@ int main(int argc, char **argv)
         { "p0-vlan-unaware-egress", test_p0_vlan_unaware_egress },
         { "p0-pn-rate", test_p0_pn_rate },
         { "p0-host-blks", test_p0_host_blks },
+        { "p0-pkts-pri", test_p0_pkts_pri },
         { "p0-rx-maxlen", test_p0_rx_maxlen },
         { "p0-port-vlan", test_p0_port_vlan },
         { "p0-control-remap", test_p0_control_remap },

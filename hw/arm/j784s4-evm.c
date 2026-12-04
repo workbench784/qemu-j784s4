@@ -2105,6 +2105,7 @@ static const struct {
  * @mac: the fused MAC address (the Ethernet table's). False when Table
  * 4-59 gives the mode no id (xSPI): no table.
  */
+/* HW-VERIFY(boot): in Fast-xSPI boot the ROM's boot parameter table (id 160) holds Table 4-68 with port 0, mode on 0, instruction, address and data widths 8, address size 24, mode 0, CSEL 0, read command 0xEE, mode byte 0, 20 dummy cycles, clkRecovery 0, dqsEnable 0, ddrEnable 1, module frequency 0, bus frequency 100000 kHz, delay 0x08080808, SFDP 1, tap delay 0xFFFFFFFF, internal clock 0, indac 0, read addresses 0 and 0x400000; TI: TRM SPRUJ52E 4.4.6 Table 4-68 gives the defaults and marks mode on, the widths, CSEL, read command, dummy cycles, clkRecovery, ddrEnable, bus frequency, SFDP, internal clock and indac "From Pins", while 4.3.9 gives Fast-xSPI no pins (Tables 4-32/4-33 all don't care) and says only 8D-8D-8D, SFDP, 100 MHz with the PHY tuned and 20 dummy cycles; 0xEE pairs with 20 dummy cycles in 4.3.8; TI is silent on the table after a fall-back to non-PHY xSPI and on the tap delay the ROM writes back after its scan (left 0xFFFFFFFF); check: on the EVM with Fast-xSPI pins (MCU_BOOTMODE 018h, BOOTMODE 01h) and TI's OSPI NOR image with the tuning data in its last sector, halt MCU R5 core 0 at 0x41C00000 in CCS and read 0x41CFDC00..0x41CFDD32 */
 static bool j784s4_evm_rom_param_table(uint8_t *t, const char *mode,
                                        uint32_t pins, bool backup,
                                        const uint8_t *mac)
@@ -2167,6 +2168,25 @@ static bool j784s4_evm_rom_param_table(uint8_t *t, const char *mode,
         stl_le_p(t + 284, 1);                   /* internal clock */
         stl_le_p(t + 300, spi ? 0x4000 : 0x400000); /* read addr 1 */
         len = 312;
+    } else if (!strcmp(mode, "fast-xspi")) {
+        /*
+         * Table 4-68; 4.3.9: Fast-xSPI's pins are all don't care, its
+         * "From Pins" fields are the 8D-8D-8D SFDP boot 4.3.9 describes
+         * (read 0xEE, 20 dummy cycles, 100 MHz once the PHY is tuned).
+         */
+        t[258] = 8;                             /* instruction width */
+        t[259] = 8;                             /* address width */
+        t[260] = 8;                             /* data width */
+        t[261] = 24;                            /* address size */
+        t[264] = 0xee;                          /* read command */
+        t[266] = 20;                            /* dummy cycles */
+        t[269] = 1;                             /* ddrEnable */
+        stl_le_p(t + 272, 100000);              /* bus kHz */
+        stl_le_p(t + 276, 0x08080808);          /* delay (not 0x03) */
+        t[280] = 1;                             /* SFDP parser */
+        stl_le_p(t + 282, 0xffffffff);          /* tap delay: scan */
+        stl_le_p(t + 302, 0x400000);            /* read addr 1 */
+        len = 306;
     } else if (!strcmp(mode, "uart")) {
         /* Table 4-72; pins: 4.3.16 Table 4-50 (BOOTMODE 4, 7 as backup) */
         t[256] = 0x49;                          /* magic */
@@ -2295,7 +2315,8 @@ static void j784s4_evm_rom_put(const char *name, const void *data,
 
 /*
  * The active read address (0 or 1) in @mode's parameter table: Table
- * 4-67 Read Index (byte 292), Table 4-71 RawIndex (byte 416).
+ * 4-67 Read Index (byte 292), Table 4-68 (byte 294), Table 4-71
+ * RawIndex (byte 416).
  */
 static void j784s4_evm_rom_read_index(uint8_t *t, const char *mode,
                                       uint32_t read)
@@ -2305,6 +2326,8 @@ static void j784s4_evm_rom_read_index(uint8_t *t, const char *mode,
     } else if (!strcmp(mode, "ospi") || !strcmp(mode, "qspi") ||
                !strcmp(mode, "spi")) {
         stl_le_p(t + 292, read);
+    } else if (!strcmp(mode, "fast-xspi")) {
+        stl_le_p(t + 294, read);
     }
 }
 
@@ -3490,19 +3513,50 @@ static uint8_t *j784s4_evm_rom_read_medium(J784S4EvmMachineState *s,
                               j784s4_evm_ospi_drive_index(port, cs));
         }
     } else if (!strcmp(mode, "emmc")) {
+        /*
+         * 4.4.9 Table 4-71, the eMMC table's bootAck 1 and bootAlt 1: the
+         * ROM starts the card's boot operation (alternative boot, CMD0
+         * argument 0xFFFFFFFA) and expects the boot acknowledge. The card
+         * streams the partition EXT_CSD PARTITION_CONFIG [5:3]
+         * BOOT_PARTITION_ENABLE names (1 boot partition 1, 2 boot
+         * partition 2, 7 the user area) and sends the acknowledge only
+         * with BOOT_ACK [6] set; no partition enabled or no acknowledge
+         * fails the boot operation. With no image from it the ROM goes on
+         * to the file system on the user area (4.1.2 Table 4-1).
+         */
+        /* HW-VERIFY(boot): the ROM's eMMC boot reads the partition EXT_CSD PARTITION_CONFIG BOOT_PARTITION_ENABLE enables (boot partition 1 or 2, or the user area from 0), and needs BOOT_ACK set: with BOOT_ACK 0 or BOOT_PARTITION_ENABLE 0 the boot operation fails and the ROM reads the file system on the user area; TI: TRM SPRUJ52E 4.4.9 Table 4-71 gives bootAck ("boot ack expected") and bootAlt (alternative boot via CMD0 0xFFFFFFFA) set for eMMC boot and 4.1.2 Table 4-1 "boot partition with auto-fall back to file system", silent on PARTITION_CONFIG and on a missing acknowledge (JEDEC JESD84-B51 6.3 gives both); check: on the EVM write tiboot3.bin to boot partition 2 only (mmc dev 0 2; mmc write), run mmc partconf 0 1 2 0 and power on with the eMMC boot pins: the R5 SPL banner on the MCU UART means boot partition 2 is read; then mmc partconf 0 0 2 0 (no BOOT_ACK) and power on: no banner (with no tiboot3.bin on the user area's FAT) means the ROM needs the acknowledge */
+        BusState *bus = qdev_get_child_bus(s->soc.sdhci[0], "sd-bus");
+        BusChild *kid = bus ? QTAILQ_FIRST(&bus->children) : NULL;
+        Object *card = kid ? object_dynamic_cast(OBJECT(kid->child),
+                                                 TYPE_EMMC) : NULL;
+        uint64_t bsize = card ? object_property_get_uint(card,
+                                    "boot-partition-size", NULL) : 0;
+        uint8_t cfg = card ? object_property_get_uint(card, "boot-config",
+                                                      NULL) : 0;
+        unsigned en = (cfg >> 3) & 7;
+        bool bootop = (cfg & BIT(6)) &&
+                      ((en == 1 || en == 2) ? bsize : en == 7);
         uint8_t first = 0;
 
         dinfo = drive_get(IF_SD, 0, 0);
         blk = dinfo ? blk_by_legacy_dinfo(dinfo) : NULL;
-        if (blk && blk_getlength(blk) > 2 * J784S4_EVM_EMMC_BOOT_PART_SIZE &&
-            blk_pread(blk, 0, 1, &first, 0) >= 0 && first != 0x30) {
-            /* 4.1.2 Table 4-1: no image in the boot partition: the FS */
+        off = en == 7 ? 2 * bsize : (en - 1) * bsize;
+        if (blk && blk_getlength(blk) > 2 * bsize &&
+            (!bootop || (blk_pread(blk, off, 1, &first, 0) >= 0 &&
+                         first != 0x30))) {
+            /* 4.1.2 Table 4-1: no image from the boot operation: the FS */
             *what = g_strdup("emmc: MMCSD0 file system");
-            return j784s4_evm_rom_read_fat(blk,
-                                           2 * J784S4_EVM_EMMC_BOOT_PART_SIZE,
-                                           size, *what);
+            return j784s4_evm_rom_read_fat(blk, 2 * bsize, size, *what);
         }
-        *what = g_strdup("emmc: MMCSD0 boot partition 1");
+        if (!bootop) {
+            warn_report("j784s4-evm: tiboot3=medium: emmc: the boot "
+                        "operation fails (EXT_CSD PARTITION_CONFIG 0x%02x)",
+                        cfg);
+            return NULL;
+        }
+        *what = en == 7 ? g_strdup("emmc: MMCSD0 user area") :
+                          g_strdup_printf("emmc: MMCSD0 boot partition %u",
+                                          en);
     } else if (!strcmp(mode, "mmc-sd")) {
         /*
          * Table 4-37: port 0 MMCSD0 (the eMMC, its user area behind the
@@ -3549,6 +3603,22 @@ static uint8_t *j784s4_evm_rom_read_medium(J784S4EvmMachineState *s,
         }
         *size = s->rom_uart.img->len;
         return g_memdup2(s->rom_uart.img->data, s->rom_uart.img->len);
+    } else if (!strncmp(mode, "ethernet", 8)) {
+        /* 4.6.6, Table 4-69 port enable 01h: MCU_CPSW0 port 1 */
+        *what = g_strdup_printf("%s: MCU_CPSW0 port 1 (BOOTP/TFTP)", mode);
+        if (!s->rom_eth.img) {
+            /* at machine init: the image comes over TFTP after reset */
+            s->rom_eth.img = g_byte_array_new();
+            s->rom_eth.mode = mode;
+            return NULL;
+        }
+        if (!s->rom_eth.img->len || s->rom_eth.img->data[0] != 0x30) {
+            warn_report("j784s4-evm: tiboot3=medium: %s: the TFTP image "
+                        "is no boot image", *what);
+            return NULL;
+        }
+        *size = s->rom_eth.img->len;
+        return g_memdup2(s->rom_eth.img->data, s->rom_eth.img->len);
     } else {
         *what = g_strdup(mode);
         warn_report("j784s4-evm: tiboot3=medium: the ROM stand-in reads no "
@@ -3759,8 +3829,9 @@ static uint32_t j784s4_evm_rom_boot_from(J784S4EvmMachineState *s,
             }
             entry = j784s4_evm_rom_try_one(s, mode[backup], backup, read);
         }
-        if (!strcmp(mode[backup], "uart")) {
-            /* the image comes over XMODEM after reset */
+        if (!strcmp(mode[backup], "uart") ||
+            !strncmp(mode[backup], "ethernet", 8)) {
+            /* the image comes over XMODEM or TFTP after reset */
             j784s4_rom_try.uart_backup = backup;
             wait = true;
             break;
@@ -4077,6 +4148,309 @@ static void j784s4_evm_rom_uart_reset(J784S4EvmMachineState *s)
               qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + J784S4_XM_POLL_NS);
 }
 
+/*
+ * Ethernet boot (TRM SPRUJ52E 4.6.6, 4.4.7 Table 4-69): after each reset
+ * the ROM stand-in runs TI's BOOTP and TFTP client on MCU_CPSW0 port 1's
+ * wire, from its own boot parameter table: a BOOTP request (4.6.6.2.1.2:
+ * broadcast from the fused MAC, IPv4 ID 1, TTL 10h, 0.0.0.0 to
+ * 255.255.255.255, UDP 68 to 67, op 1, xid 1, chaddr the MAC, options 60
+ * vendor class and 61 client ID) every BOOTP timeout up to the table's
+ * retries; on the reply (op 2, xid 1, our chaddr) a TFTP read request for
+ * the reply's boot file to its server address (RFC 1350, octet), each
+ * DATA block ACKed and taken in order, the last (under 512 bytes) ending
+ * the transfer: the image is then booted as tiboot3= would (4.6.6.3).
+ * Only Ethernet II IPv4 UDP frames are taken: 802.3 (SNAP/LLC) frames,
+ * VLAN-tagged frames and IP fragments are dropped (4.6.6.2.1,
+ * 4.6.6.2.1.1). No reply within the retries, a TFTP error or an image
+ * over the 768 KB the ROM loads into fails the boot: the backup mode is
+ * tried (j784s4_evm_rom_uart_done()).
+ */
+/* HW-VERIFY(boot): the Ethernet boot stand-in sends and takes frames on MCU_CPSW0 port 1's wire directly, without programming MCU_CPSW0, NAVSS (UDMA, ring accelerator) or the PHY as TI's ROM does, so none of their registers show the ROM's set-up at SPL entry; it sends one BOOTP request and then one per BOOTP timeout (4000 ms) up to the table's 10 retries, each with IPv4 ID 1 and no UDP checksum, uses UDP port 1024 for TFTP, sends its TFTP frames with TTL 10h and IPv4 IDs counting on from 2, sends a TFTP request or ACK again per TFTP timeout (1000 ms) up to the table's 10 retries, ignores frames whose IPv4 header checksum is wrong only as far as their fields are read (it does not check it), and takes at most 768 KB (MCU MSRAM 0x41C00000-0x41CBFFFF, Table 4-84); TI: TRM SPRUJ52E 4.6.6.1 says the ROM configures the PHY, NAVSS and CPSW, 4.6.6.2.1.2.1-4.6.6.2.1.2.4 give the BOOTP frame's fields but not the retry schedule, UDP checksum or TFTP port, 4.6.6.2.1.2.5 says TFTP has no ROM-specific settings, Table 4-69 gives the timeouts and retries; check: on the EVM with the RGMII Ethernet boot pins (MCU_BOOTMODE[5:3] = 100) and no BOOTP server, capture MCU_CPSW0 port 1's wire (a PC on the RJ45, tcpdump -e -vv udp): the BOOTP requests' times, IP IDs and UDP checksum; then a BOOTP/TFTP server (dnsmasq --dhcp-boot=tiboot3.bin --enable-tftp): the TFTP request's source port and IP IDs */
+#define J784S4_EN_POLL_NS   (1 * SCALE_MS)
+#define J784S4_EN_PORT      1024        /* the ROM's TFTP port */
+#define J784S4_EN_MAX_IMG   0xc0000     /* 4.7.3 Table 4-84: 768 KB */
+
+enum {
+    J784S4_EN_OFF,      /* no Ethernet boot, done or aborted */
+    J784S4_EN_SETUP,    /* set up, first BOOTP request at the first poll */
+    J784S4_EN_BOOTP,    /* waiting for the BOOTP reply */
+    J784S4_EN_TFTP,     /* the TFTP transfer under way */
+};
+
+static const uint8_t j784s4_en_bcast[6] = {
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff
+};
+
+static uint16_t j784s4_en_csum(const uint8_t *p, size_t n)
+{
+    uint32_t sum = 0;
+
+    for (size_t i = 0; i + 1 < n; i += 2) {
+        sum += lduw_be_p(p + i);
+    }
+    while (sum >> 16) {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    return ~sum;
+}
+
+/* An Ethernet II IPv4 UDP frame from the ROM, kept to be sent again */
+static void j784s4_en_send(J784S4EvmMachineState *s, const uint8_t *dmac,
+                           uint32_t src, uint32_t dst, uint16_t sport,
+                           uint16_t dport, const uint8_t *data, size_t len)
+{
+    uint8_t *f = s->rom_eth.last, *ip = f + 14, *u = ip + 20;
+    size_t n = 14 + 20 + 8 + len;
+
+    assert(n <= sizeof(s->rom_eth.last));
+    memset(f, 0, sizeof(s->rom_eth.last));
+    memcpy(f, dmac, 6);
+    memcpy(f + 6, s->rom_eth.mac, 6);
+    stw_be_p(f + 12, 0x0800);
+    ip[0] = 0x45;
+    stw_be_p(ip + 2, 20 + 8 + len);
+    stw_be_p(ip + 4, s->rom_eth.ip_id++);
+    ip[8] = 0x10;                               /* TTL, 4.6.6.2.1.2.2 */
+    ip[9] = 17;                                 /* UDP */
+    stl_be_p(ip + 12, src);
+    stl_be_p(ip + 16, dst);
+    stw_be_p(ip + 10, j784s4_en_csum(ip, 20));
+    stw_be_p(u, sport);
+    stw_be_p(u + 2, dport);
+    stw_be_p(u + 4, 8 + len);
+    memcpy(u + 8, data, len);
+    s->rom_eth.last_len = MAX(n, 60);
+    ti_k3_cpsw_rom_send(s->soc.mcu_cpsw, 1, f, s->rom_eth.last_len);
+}
+
+/* 4.6.6.2.1.2.1-4.6.6.2.1.2.4: the BOOTP request, IPv4 ID 1 each time */
+static void j784s4_evm_rom_eth_bootp(J784S4EvmMachineState *s)
+{
+    const uint8_t *t = s->rom_eth.table;
+    uint8_t b[300] = { 0 }, *o = b + 240;
+    size_t vl = strnlen((const char *)t + 300, 20), cl = MIN(t[329], 9);
+
+    b[0] = 1;                                   /* op: request */
+    b[1] = 1;                                   /* htype: Ethernet */
+    b[2] = 6;                                   /* hlen */
+    stl_be_p(b + 4, 1);                         /* xid */
+    memcpy(b + 28, s->rom_eth.mac, 6);          /* chaddr */
+    stl_be_p(b + 236, 0x63825363);              /* RFC 1497 magic cookie */
+    *o++ = 60;                                  /* vendor class */
+    *o++ = vl;
+    memcpy(o, t + 300, vl);
+    o += vl;
+    *o++ = 61;                                  /* client ID */
+    *o++ = cl;
+    memcpy(o, t + 320, cl);
+    o += cl;
+    *o = 255;
+    s->rom_eth.ip_id = 1;
+    j784s4_en_send(s, j784s4_en_bcast, 0, 0xffffffff, 68, 67, b, sizeof(b));
+    s->rom_eth.state = J784S4_EN_BOOTP;
+    s->rom_eth.deadline = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                          (int64_t)lduw_le_p(t + 270) * SCALE_MS;
+}
+
+/* The Ethernet boot ended with @entry (UINT32_MAX: failed) */
+static void j784s4_evm_rom_eth_done(J784S4EvmMachineState *s, uint32_t entry)
+{
+    s->rom_eth.state = J784S4_EN_OFF;
+    timer_del(s->rom_eth.timer);
+    ti_k3_cpsw_set_rom_rx(s->soc.mcu_cpsw, NULL, NULL);
+    j784s4_evm_rom_uart_done(s, entry);
+}
+
+static void j784s4_evm_rom_eth_fail(J784S4EvmMachineState *s, const char *why)
+{
+    warn_report("j784s4-evm: tiboot3=medium: the Ethernet boot failed: %s",
+                why);
+    j784s4_evm_rom_eth_done(s, UINT32_MAX);
+}
+
+/* The last TFTP block: boot the image as tiboot3= (4.6.6.3) */
+static void j784s4_evm_rom_eth_boot(J784S4EvmMachineState *s)
+{
+    uint32_t entry;
+
+    s->rom_eth.state = J784S4_EN_OFF;
+    ti_k3_cpsw_set_rom_rx(s->soc.mcu_cpsw, NULL, NULL);
+    j784s4_rom_try.soft = true;
+    entry = j784s4_evm_rom_try_one(s, s->rom_eth.mode,
+                                   j784s4_rom_try.uart_backup, 0);
+    j784s4_rom_try.soft = false;
+    j784s4_evm_rom_eth_done(s, entry);
+}
+
+static void j784s4_en_tftp_send(J784S4EvmMachineState *s, uint16_t dport,
+                                const uint8_t *d, size_t len)
+{
+    j784s4_en_send(s, s->rom_eth.server_mac, s->rom_eth.ip,
+                   s->rom_eth.server_ip, J784S4_EN_PORT, dport, d, len);
+    s->rom_eth.deadline = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                          (int64_t)lduw_le_p(s->rom_eth.table + 272) * SCALE_MS;
+}
+
+static void j784s4_en_ack(J784S4EvmMachineState *s, uint16_t blk)
+{
+    uint8_t a[4];
+
+    stw_be_p(a, 4);                             /* ACK */
+    stw_be_p(a + 2, blk);
+    j784s4_en_tftp_send(s, s->rom_eth.tid, a, sizeof(a));
+}
+
+/* A frame from MCU_CPSW0 port 1's wire */
+static void j784s4_evm_rom_eth_rx(void *opaque, unsigned port,
+                                  const uint8_t *f, size_t n)
+{
+    J784S4EvmMachineState *s = opaque;
+    const uint8_t *ip = f + 14, *u, *d;
+    size_t ihl, tot, ulen, dl;
+    uint16_t op, blk;
+
+    if (port != 1 || n < 14 + 20 + 8 ||
+        (s->rom_eth.state != J784S4_EN_BOOTP &&
+         s->rom_eth.state != J784S4_EN_TFTP)) {
+        return;
+    }
+    /*
+     * 4.6.6.2.1, 4.6.6.2.1.1: IPv4 in Ethernet II (DIX) frames only: an
+     * 802.3 length, a VLAN tag (8100h) or another type is dropped, as is
+     * an IP fragment (MF set or a fragment offset).
+     */
+    if (lduw_be_p(f + 12) != 0x0800 ||
+        (memcmp(f, s->rom_eth.mac, 6) && memcmp(f, j784s4_en_bcast, 6))) {
+        return;
+    }
+    ihl = (ip[0] & 15) * 4;
+    tot = lduw_be_p(ip + 2);
+    if ((ip[0] >> 4) != 4 || ihl < 20 || ip[9] != 17 ||
+        (lduw_be_p(ip + 6) & 0x3fff) || tot < ihl + 8 || 14 + tot > n) {
+        return;
+    }
+    u = ip + ihl;
+    ulen = lduw_be_p(u + 4);
+    if (ulen < 8 || ulen > tot - ihl) {
+        return;
+    }
+    d = u + 8;
+    dl = ulen - 8;
+    if (s->rom_eth.state == J784S4_EN_BOOTP) {
+        uint8_t rrq[128 + 7];
+        size_t fl;
+
+        /* RFC 951: a reply (op 2) to our xid 1 and chaddr, to port 68 */
+        if (lduw_be_p(u + 2) != 68 || dl < 236 || d[0] != 2 ||
+            ldl_be_p(d + 4) != 1 || memcmp(d + 28, s->rom_eth.mac, 6)) {
+            return;
+        }
+        s->rom_eth.ip = ldl_be_p(d + 16);       /* yiaddr */
+        s->rom_eth.server_ip = ldl_be_p(d + 20);        /* siaddr */
+        memcpy(s->rom_eth.server_mac, f + 6, 6);
+        memcpy(s->rom_eth.file, d + 108, 128);
+        s->rom_eth.file[128] = 0;
+        fl = strlen(s->rom_eth.file);
+        s->rom_eth.state = J784S4_EN_TFTP;
+        s->rom_eth.retries = 0;
+        s->rom_eth.blk = 1;
+        s->rom_eth.tid = 0;
+        g_byte_array_set_size(s->rom_eth.img, 0);
+        stw_be_p(rrq, 1);                       /* RRQ */
+        memcpy(rrq + 2, s->rom_eth.file, fl + 1);
+        memcpy(rrq + 3 + fl, "octet", 6);
+        j784s4_en_tftp_send(s, 69, rrq, fl + 9);
+        return;
+    }
+    /* TFTP: from the server's address, its first port the transfer's */
+    if (ldl_be_p(ip + 12) != s->rom_eth.server_ip ||
+        lduw_be_p(u + 2) != J784S4_EN_PORT || dl < 4 ||
+        (s->rom_eth.tid && lduw_be_p(u) != s->rom_eth.tid)) {
+        return;
+    }
+    op = lduw_be_p(d);
+    if (op == 5) {
+        j784s4_evm_rom_eth_fail(s, "a TFTP error from the server");
+        return;
+    }
+    if (op != 3) {
+        return;
+    }
+    s->rom_eth.tid = lduw_be_p(u);
+    blk = lduw_be_p(d + 2);
+    if (blk == (uint16_t)(s->rom_eth.blk - 1)) {
+        j784s4_en_ack(s, blk);                  /* our ACK was lost */
+        return;
+    }
+    if (blk != s->rom_eth.blk) {
+        return;
+    }
+    if (s->rom_eth.img->len + dl - 4 > J784S4_EN_MAX_IMG) {
+        j784s4_evm_rom_eth_fail(s, "the image is over 768 KB");
+        return;
+    }
+    g_byte_array_append(s->rom_eth.img, d + 4, dl - 4);
+    j784s4_en_ack(s, blk);
+    s->rom_eth.blk++;
+    s->rom_eth.retries = 0;
+    if (dl - 4 < 512) {
+        j784s4_evm_rom_eth_boot(s);
+    }
+}
+
+static void j784s4_evm_rom_eth_poll(void *opaque)
+{
+    J784S4EvmMachineState *s = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    const uint8_t *t = s->rom_eth.table;
+
+    if (s->rom_eth.state == J784S4_EN_SETUP) {
+        uint8_t mac[6];
+
+        /* Table 4-69 as the stand-in wrote it */
+        memset(s->rom_eth.table, 0, sizeof(s->rom_eth.table));
+        ti_j784s4_efuse_mac(&s->soc, mac);
+        j784s4_evm_rom_param_table(s->rom_eth.table, s->rom_eth.mode,
+                                   s->soc.main_bootmode,
+                                   j784s4_rom_try.uart_backup, mac);
+        memcpy(s->rom_eth.mac, t + 280, 6);
+        ti_k3_cpsw_set_rom_rx(s->soc.mcu_cpsw, j784s4_evm_rom_eth_rx, s);
+        j784s4_evm_rom_eth_bootp(s);
+    } else if (s->rom_eth.state == J784S4_EN_BOOTP &&
+               now >= s->rom_eth.deadline) {
+        if (++s->rom_eth.retries > lduw_le_p(t + 274)) {
+            j784s4_evm_rom_eth_fail(s, "no BOOTP reply");
+            return;
+        }
+        j784s4_evm_rom_eth_bootp(s);
+    } else if (s->rom_eth.state == J784S4_EN_TFTP &&
+               now >= s->rom_eth.deadline) {
+        if (++s->rom_eth.retries > lduw_le_p(t + 276)) {
+            j784s4_evm_rom_eth_fail(s, "the TFTP transfer timed out");
+            return;
+        }
+        ti_k3_cpsw_rom_send(s->soc.mcu_cpsw, 1, s->rom_eth.last,
+                            s->rom_eth.last_len);
+        s->rom_eth.deadline = now + (int64_t)lduw_le_p(t + 272) * SCALE_MS;
+    }
+    if (s->rom_eth.state != J784S4_EN_OFF) {
+        timer_mod(s->rom_eth.timer, now + J784S4_EN_POLL_NS);
+    }
+}
+
+/* Each reset: the R5 in reset and the client from the start */
+static void j784s4_evm_rom_eth_reset(J784S4EvmMachineState *s)
+{
+    s->r5f_entry = UINT32_MAX;
+    s->rom_backup_booted = false;
+    g_byte_array_set_size(s->rom_eth.img, 0);
+    s->rom_eth.state = J784S4_EN_SETUP;
+    s->rom_eth.retries = 0;
+    ti_k3_cpsw_set_rom_rx(s->soc.mcu_cpsw, NULL, NULL);
+    timer_mod(s->rom_eth.timer,
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + J784S4_EN_POLL_NS);
+}
+
 static void j784s4_evm_r5f_reset(void *opaque)
 {
     J784S4EvmMachineState *s = opaque;
@@ -4084,6 +4458,9 @@ static void j784s4_evm_r5f_reset(void *opaque)
 
     if (s->rom_uart.timer) {
         j784s4_evm_rom_uart_reset(s);
+    }
+    if (s->rom_eth.timer) {
+        j784s4_evm_rom_eth_reset(s);
     }
     j784s4_evm_reset_cpu_state(cs);
     if (s->r5f_entry != UINT32_MAX) {
@@ -4603,6 +4980,11 @@ static void j784s4_evm_init(MachineState *machine)
             /* UART boot: the image comes after each reset */
             s->rom_uart.timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
                                              j784s4_evm_rom_uart_poll, s);
+        }
+        if (s->rom_eth.img) {
+            /* Ethernet boot: the image comes after each reset */
+            s->rom_eth.timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                            j784s4_evm_rom_eth_poll, s);
         }
         qemu_register_reset(j784s4_evm_r5f_reset, s);
         j784s4_evm_register_r5_reset(s, 1);

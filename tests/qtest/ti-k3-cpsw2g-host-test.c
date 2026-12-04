@@ -86,6 +86,7 @@
 #define   ALE_ENABLE            (1u << 31)
 #define   ALE_CLEAR_TABLE       (1u << 30)
 #define   ALE_VLAN_AWARE        (1u << 2)
+#define   ALE_EN_VID0_MODE      (1u << 6)
 #define ALE_TBLCTL      0x20
 #define   TBLCTL_WRITE          (1u << 31)
 #define ALE_TBLW2       0x34
@@ -887,6 +888,7 @@ static void test_eee_clkstop_wakeup(void)
 #define E1_ERR_STAT1    0x20
 #define E1_ERR_STAT2    0x24
 #define E1_CTRL_SEC     0x1cf           /* 0x187 | FORCE_SEC | ERROR_ONCE */
+#define E1_CTRL_ONCE    0x40            /* ERROR_ONCE */
 #define ESM0_RAW_38     0x00700420ULL   /* event 38: MAIN_CPSW1 ECC SEC */
 #define NU_ECC_CRC_MODE (1u << 31)
 #define P0_ECC_ERR_EN_RX (1u << 15)
@@ -982,6 +984,19 @@ static void test_ecc_protect(void)
     host_send(&h, f, bcast(f, 0x88b5, 60), 1);
     g_assert_cmpint(sock_recv(&h, b, sizeof(b)), ==, 60);
     g_assert_cmphex(rd(&h, CPSW1 + STATS(1) + ST_TX_MEM_PROT), ==, 1);
+
+    /* the 8-bit count stops at FFh, no rollover (TRM 12.2.1.2.6.18.8.15) */
+    wr(&h, CPSW1 + P0 + PN_CONTROL, P0_ECC_ERR_EN_RX);
+    e1wr(h.qts, 1, E1_CTRL, E1_CTRL_SEC & ~E1_CTRL_ONCE);
+    for (int i = 0; i < 257; i++) {
+        sock_send(&h, f, bcast(f, 0x88b5, 60));
+        run(&h, 1);
+    }
+    run(&h, 20);
+    g_assert_cmpuint(ring_occ(&h, R_RX), ==, 1);
+    g_assert_cmphex(rd(&h, CPSW1 + STATS(0) + ST_TX_MEM_PROT), ==, 0xff);
+    wr(&h, CPSW1 + STATS(0) + ST_TX_MEM_PROT, 1);
+    g_assert_cmphex(rd(&h, CPSW1 + STATS(0) + ST_TX_MEM_PROT), ==, 0xfe);
     h_end(&h);
 }
 
@@ -1647,7 +1662,10 @@ static void test_vlan_entry(void)
  * PORT_VLAN's VID and its header priority; a priority-tagged one (VID 0,
  * EN_VID0_MODE clear) the VID and the priority replaced; a VLAN-tagged
  * one the priority replaced by the header priority (P0 RX_PRI_MAP of its
- * PCP). In VLAN-unaware mode (12.2.1.2.6.1.14) frames leave unchanged.
+ * PCP). With ALE_CONTROL ENABLE_VID0_MODE set a VID-0 frame is a VLAN
+ * tagged one (12.2.1.2.6.4.1.2 note, 12.2.1.2.6.4.1.3): looked up in VLAN
+ * 0, it leaves with VID 0 kept and only its priority replaced. In
+ * VLAN-unaware mode (12.2.1.2.6.1.14) frames leave unchanged.
  */
 static void test_vlan_egress(void)
 {
@@ -1678,6 +1696,22 @@ static void test_vlan_egress(void)
     host_send(&h, f, eth(f, BCAST, hm, 100, 2, 0x88b5, 64), 0);
     g_assert_cmpint(sock_recv(&h, b, sizeof(b)), ==, 64);
     g_assert_cmphex(lduw_be_p(b + 14), ==, (6u << 13) | 100);
+
+    /* ENABLE_VID0_MODE: VID 0 is a VLAN of its own, only PRI replaced */
+    ale_vlan(&h, 62, 0, 0x3, 0, 0, 0, false, 0);
+    wr(&h, CPSW1 + ALE + ALE_CONTROL,
+       ALE_ENABLE | ALE_VLAN_AWARE | ALE_EN_VID0_MODE);
+    host_send(&h, f, eth(f, BCAST, hm, 0, 2, 0x88b5, 64), 0);
+    g_assert_cmpint(sock_recv(&h, b, sizeof(b)), ==, 64);
+    g_assert_cmphex(lduw_be_p(b + 12), ==, 0x8100);
+    g_assert_cmphex(lduw_be_p(b + 14), ==, (6u << 13) | 0);
+    g_assert_cmphex(lduw_be_p(b + 16), ==, 0x88b5);
+    /* with it clear again the same frame takes PORT_VLAN's VID 100 */
+    wr(&h, CPSW1 + ALE + ALE_CONTROL, ALE_ENABLE | ALE_VLAN_AWARE);
+    host_send(&h, f, eth(f, BCAST, hm, 0, 2, 0x88b5, 64), 0);
+    g_assert_cmpint(sock_recv(&h, b, sizeof(b)), ==, 64);
+    g_assert_cmphex(lduw_be_p(b + 14), ==, (6u << 13) | 100);
+    ale_vlan(&h, 62, 0, 0, 0, 0, 0, false, 0);
 
     /* VLAN unaware: the tagged frame and an untagged one unchanged */
     wr(&h, CPSW1 + NU + NU_CONTROL, NU_P0_ENABLE | NU_P0_RX_PAD |

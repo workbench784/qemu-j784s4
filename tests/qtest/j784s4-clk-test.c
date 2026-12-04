@@ -534,6 +534,47 @@ static void test_usart_clk_div_ld(void)
     qtest_quit(qts);
 }
 
+/*
+ * MCU_OBSCLK_CTRL (sheet 76, WKUP_CTRL_MMR0 8000h): the MCU_OBSCLK output
+ * divider divides by CLK_DIV (bits 11:8) + 1, loaded by a 1 written to
+ * CLK_DIV_LD (bit 16); TISCI's MCU_OBSCLK_DIV_OUT0 (157/192, 200 MHz at
+ * CLK_DIV 0) and the pin mux MCU_OBSCLK0_IN (157/191, OUT_MUX_SEL 0)
+ * follow the loaded divider only.
+ */
+static void test_mcu_obsclk_div_ld(void)
+{
+    QTestState *qts = qtest_init("-machine j784s4-evm,ctrlmmr-lock=off");
+    const uint64_t r = 0x43008000ULL;  /* WKUP_CTRL_MMR0 MCU_OBSCLK_CTRL */
+
+    g_assert_cmphex(qtest_readl(qts, r), ==, 3);
+    g_assert_cmpuint(tisci_get(qts, TISCI_GET_FREQ, 157, 191), ==, 200000000);
+    /* CLK_DIV alone: stored, no new rate */
+    qtest_writel(qts, r, 0x303);
+    g_assert_cmphex(qtest_readl(qts, r), ==, 0x303);
+    g_assert_cmpuint(tisci_get(qts, TISCI_GET_FREQ, 157, 191), ==, 200000000);
+    /* CLK_DIV_LD 0 -> 1: /4 loaded */
+    qtest_writel(qts, r, 0x10303);
+    g_assert_cmpuint(tisci_get(qts, TISCI_GET_FREQ, 157, 192), ==, 50000000);
+    g_assert_cmpuint(tisci_get(qts, TISCI_GET_FREQ, 157, 191), ==, 50000000);
+    /* a new CLK_DIV with CLK_DIV_LD already 1: no load pulse */
+    qtest_writel(qts, r, 0x10103);
+    g_assert_cmpuint(tisci_get(qts, TISCI_GET_FREQ, 157, 191), ==, 50000000);
+    /* cleared, then set: /2 loaded */
+    qtest_writel(qts, r, 0x103);
+    qtest_writel(qts, r, 0x10103);
+    g_assert_cmpuint(tisci_get(qts, TISCI_GET_FREQ, 157, 191), ==, 100000000);
+    /* the HFOSC0 path (OUT_MUX_SEL 1) bypasses the divider */
+    qtest_writel(qts, r, 0x01010101);
+    g_assert_cmpuint(tisci_get(qts, TISCI_GET_FREQ, 157, 191), ==, 19200000);
+    qtest_writel(qts, r, 0x10103);
+    g_assert_cmpuint(tisci_get(qts, TISCI_GET_FREQ, 157, 191), ==, 100000000);
+    /* a machine reset: register 3h, the divider /1 */
+    qtest_system_reset(qts);
+    g_assert_cmphex(qtest_readl(qts, r), ==, 3);
+    g_assert_cmpuint(tisci_get(qts, TISCI_GET_FREQ, 157, 191), ==, 200000000);
+    qtest_quit(qts);
+}
+
 static void test_engine_vmstate(void)
 {
     g_autofree char *dir = g_dir_make_tmp("j784s4-clk-XXXXXX", NULL);
@@ -661,6 +702,44 @@ static void test_pllctrl_sysclk(void)
     g_assert_cmpuint(tisci_get(qts, TISCI_GET_FREQ, 169, 0), ==, 31250000);
     /* and the WKUP side is untouched by it */
     g_assert_cmpuint(tisci_get(qts, TISCI_GET_FREQ, 63, 0), ==, 166666666);
+    qtest_quit(qts);
+}
+
+/*
+ * PLLCTRL ALNCTL (TRM SPRUJ52E Table 5-55: ALNCTL = 3, then GOSET): the
+ * ALNn bits align the SYSCLK dividers' phases at a GO and gate no ratio
+ * change: an ALNCTL write alone changes no rate and keeps DCHANGE, and a
+ * GOSET applies the held PLLDIV1 with ALNCTL 3 as with ALNCTL 0.
+ */
+#define ALNCTL          0x140
+#define DCHANGE         0x144
+
+static void test_pllctrl_alnctl(void)
+{
+    QTestState *qts = qtest_init("-machine j784s4-evm,ctrlmmr-lock=off");
+
+    /* ALNCTL 3, PLLDIV1 / 2: held, an ALNCTL write does not apply it */
+    qtest_writel(qts, WKUP_PLLCTRL0 + ALNCTL, 3);
+    qtest_writel(qts, WKUP_PLLCTRL0 + PLLDIV1, 0x8001);
+    g_assert_cmphex(qtest_readl(qts, WKUP_PLLCTRL0 + DCHANGE), ==, 0x1);
+    qtest_writel(qts, WKUP_PLLCTRL0 + ALNCTL, 0);
+    qtest_writel(qts, WKUP_PLLCTRL0 + ALNCTL, 3);
+    g_assert_cmphex(qtest_readl(qts, WKUP_PLLCTRL0 + ALNCTL), ==, 3);
+    g_assert_cmphex(qtest_readl(qts, WKUP_PLLCTRL0 + DCHANGE), ==, 0x1);
+    g_assert_cmpuint(tisci_get(qts, TISCI_GET_FREQ, 63, 0), ==, 333333333);
+    /* Table 5-55's GO with ALNCTL 3: applied */
+    qtest_writel(qts, WKUP_PLLCTRL0 + PLLCMD, 1);
+    g_assert_cmphex(qtest_readl(qts, WKUP_PLLCTRL0 + DCHANGE), ==, 0);
+    g_assert_cmpuint(tisci_get(qts, TISCI_GET_FREQ, 63, 0), ==, 166666666);
+
+    /* ALNCTL 0: the next GO applies PLLDIV1 / 4 too */
+    qtest_writel(qts, WKUP_PLLCTRL0 + ALNCTL, 0);
+    qtest_writel(qts, WKUP_PLLCTRL0 + PLLCMD, 0);
+    qtest_writel(qts, WKUP_PLLCTRL0 + PLLDIV1, 0x8003);
+    g_assert_cmpuint(tisci_get(qts, TISCI_GET_FREQ, 63, 0), ==, 166666666);
+    qtest_writel(qts, WKUP_PLLCTRL0 + PLLCMD, 1);
+    g_assert_cmphex(qtest_readl(qts, WKUP_PLLCTRL0 + DCHANGE), ==, 0);
+    g_assert_cmpuint(tisci_get(qts, TISCI_GET_FREQ, 63, 0), ==, 83333333);
     qtest_quit(qts);
 }
 
@@ -1123,9 +1202,11 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-clk/clk-reg-stubs", test_clk_reg_stubs);
     qtest_add_func("/j784s4-clk/engine-vmstate", test_engine_vmstate);
     qtest_add_func("/j784s4-clk/usart-clk-div-ld", test_usart_clk_div_ld);
+    qtest_add_func("/j784s4-clk/mcu-obsclk-div-ld", test_mcu_obsclk_div_ld);
     qtest_add_func("/j784s4-clk/gtc-tisci", test_gtc_tisci);
     qtest_add_func("/j784s4-clk/mcu-timer-sysclk4", test_mcu_timer_sysclk4);
     qtest_add_func("/j784s4-clk/pllctrl-sysclk", test_pllctrl_sysclk);
+    qtest_add_func("/j784s4-clk/pllctrl-alnctl", test_pllctrl_alnctl);
     qtest_add_func("/j784s4-clk/mux-selects", test_mux_selects);
     qtest_add_func("/j784s4-clk/clksel-links", test_clksel_links);
     qtest_add_func("/j784s4-clk/pllctrl-main-reset", test_pllctrl_main_reset);

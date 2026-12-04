@@ -147,6 +147,14 @@ typedef struct TIK3PsilEndpointOps {
      * pairing through it). False: the UDMAP's reset clears them.
      */
     bool own_thread_regs;
+    /*
+     * True: the endpoint answers a teardown packet on destination thread
+     * @thread with a completion message of its own, later, by
+     * ti_k3_udmap_psil_tdown_done(); a tchan with TX_TDTYPE 1 completes
+     * its teardown only then. NULL or false: taking the teardown packet is
+     * the message. May be NULL.
+     */
+    bool (*tdown_ack)(void *opaque, uint32_t thread);
 } TIK3PsilEndpointOps;
 
 /* Endpoint ranges a UDMAP takes at most. */
@@ -229,6 +237,8 @@ bool ti_k3_udmap_psil_peer(TIK3UdmapState *s, uint32_t src_thread,
                            uint32_t idx, uint32_t *val);
 /* Endpoint destination thread @dst_thread can take packets again. */
 void ti_k3_udmap_psil_kick(TIK3UdmapState *s, uint32_t dst_thread);
+/* Endpoint destination thread @dst_thread's teardown completion message. */
+void ti_k3_udmap_psil_tdown_done(TIK3UdmapState *s, uint32_t dst_thread);
 
 /*
  * A UTC (TRM 10.1.1.8, 10.1.3.21) on PSI-L: its channels' destination

@@ -59,8 +59,12 @@
  * CPU_ENABLE_TIMEOUT_DETECT set raises the gasket's sticky timed-out
  * output, GPIO "ffi-timed-out" (the SoC wires ports 0, 1, 4-7 and DRU0,
  * DRU4-7 to ESM0 as the appendix gives); clearing
- * CPU_ENABLE_TIMEOUT_DETECT clears it. No master ever stops answering in
- * QEMU, so no real timeout happens: CPU_TIMEOUT_VAL is stored.
+ * CPU_ENABLE_TIMEOUT_DETECT clears it. The gasket's counter (TRM 8.1.2.14.3
+ * table: CPU_TIMEOUT_VAL 0-7 = 1024, 4096, 16384, 65536, 262144, 1048576,
+ * 2097152, 4194303 cycles) runs while detection is on and the interface's
+ * "ffi-hang" input is high, from the later of the two; at its expiry the
+ * same sticky output rises. The input dropping, or detection cleared, first
+ * stops it; it restarts from 0 the next time both hold.
  *
  * Not modelled (stored only): CP_CONFIG ENDIAN, CP15DISABLE, CONFIGTE and
  * the A72 ports' L2 latencies (no QEMU counterpart; written: LOG_UNIMP
@@ -75,6 +79,7 @@
 #include "hw/core/irq.h"
 #include "hw/core/sysbus.h"
 #include "migration/vmstate.h"
+#include "qemu/timer.h"
 #include "hw/core/cpu.h"
 #include "hw/core/qdev-properties.h"
 #include "target/arm/arm-powerctl.h"
@@ -160,6 +165,15 @@ static const TIJ7CcBootReg ti_j7_cc_boot_port[TI_J7_CC_BOOT_NPORT] = {
 #define CP_CONFIG_L2ACC_SHIFT    25
 #define FFI_ENABLE_DETECT        (1u << 0)
 #define FFI_FORCE_TIMEOUT        (1u << 1)
+#define FFI_TIMEOUT_VAL_SHIFT    2
+/*
+ * HW-VERIFY(a72): the FFI timeout gaskets count at 1 GHz (1 ns per cycle of TI's timeout_val table), from the write that enables detection or the start of the hang, whichever is later, and a CPU_TIMEOUT_VAL change while counting keeps the running count; TI: TRM SPRUJ52E 8.1.2.14.3 gives the cycle counts per timeout_val but not the gasket's clock nor when the count starts or restarts; check: on the EVM from the MCU R5 hold an A72 port in a state that never answers snoops (TI's SDL FFI test), write 0x45A01034 = 0x1 and time ESM0 event 253 against the MCU timer (1024 cycles expected)
+ */
+#define FFI_CLOCK_HZ             1000000000ull
+
+static const uint32_t ffi_timeout_cycles[8] = {
+    1024, 4096, 16384, 65536, 262144, 1048576, 2097152, 4194303,
+};
 
 /* the DMSC core index of core @c of A72 port @n, -1 if none */
 static int ti_j7_cc_boot_core(TIJ7CcBootState *s, unsigned n, unsigned c)
@@ -291,17 +305,83 @@ static void ti_j7_cc_boot_cp_config_write(TIJ7CcBootState *s, unsigned n,
  * The FFI timeout gasket on @line after its config @cfg was written.
  * HW-VERIFY(a72): PM_FFI_CONFIGn / PM_FFI_DRUk_CONFIG CPU_FORCE_TIMEOUT (bit 1) written 1 while CPU_ENABLE_TIMEOUT_DETECT (bit 0) is 1 raises the gasket's timed-out output (ESM0 level event 253/254/257-260 for ports 0/1/4-7, 261 for DRU0, 360-363 for DRU4-7) at once, it stays up when FORCE is cleared (sticky) and drops when ENABLE_TIMEOUT_DETECT is cleared; TI: TRM SPRUJ52E 8.1.2.14.3.1 says the gasket's timed-out interrupt needs enable_timeout_detect and a timeout value, "is sticky and needs to be cleared during recovery", and that SoC registers drive these tie-offs; the workbook gives the field names only (what FORCE does, the clearing step, the delay are not stated); check: on the EVM from the MCU R5 (CCS) write 0x45A01034 = 0x3, read ESM0 raw status 0x007004E0 bit 29 (event 253); write 0x45A01034 = 0x1: bit 29 still 1 if sticky; write 0x45A01034 = 0 and clear the ESM raw bit: it stays 0
  */
+static void ti_j7_cc_boot_ffi_rearm(TIJ7CcBootState *s)
+{
+    int64_t next = -1;
+
+    for (unsigned i = 0; i < TI_J7_CC_BOOT_NFFI; i++) {
+        if (s->ffi_deadline[i] >= 0 &&
+            (next < 0 || s->ffi_deadline[i] < next)) {
+            next = s->ffi_deadline[i];
+        }
+    }
+    if (next < 0) {
+        timer_del(s->ffi_timer);
+    } else {
+        timer_mod(s->ffi_timer, next);
+    }
+}
+
+static uint32_t ti_j7_cc_boot_ffi_cfg(TIJ7CcBootState *s, unsigned line)
+{
+    if (line >= TI_J7_CC_BOOT_FFI_DRU0) {
+        return s->common[CCB_COMMON_FFI_DRU0 + line - TI_J7_CC_BOOT_FFI_DRU0];
+    }
+    return s->port[line][CCB_PM_FFI_CONFIG];
+}
+
 static void ti_j7_cc_boot_ffi(TIJ7CcBootState *s, unsigned line,
                               uint32_t cfg)
 {
     uint32_t bit = 1u << line;
+    int64_t dl = -1;
 
     if (!(cfg & FFI_ENABLE_DETECT)) {
         s->ffi_timed_out &= ~bit;
     } else if (cfg & FFI_FORCE_TIMEOUT) {
         s->ffi_timed_out |= bit;
     }
+    if ((cfg & FFI_ENABLE_DETECT) && (s->ffi_hang & bit) &&
+        !(s->ffi_timed_out & bit)) {
+        dl = s->ffi_deadline[line];
+        if (dl < 0) {
+            uint32_t cyc = ffi_timeout_cycles[extract32(cfg,
+                                              FFI_TIMEOUT_VAL_SHIFT, 3)];
+
+            dl = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                 muldiv64(cyc, NANOSECONDS_PER_SECOND, FFI_CLOCK_HZ);
+        }
+    }
+    if (dl != s->ffi_deadline[line]) {
+        s->ffi_deadline[line] = dl;
+        ti_j7_cc_boot_ffi_rearm(s);
+    }
     qemu_set_irq(s->ffi_out[line], !!(s->ffi_timed_out & bit));
+}
+
+/* a gasket's counter expired: its sticky timed-out output rises */
+static void ti_j7_cc_boot_ffi_expire(void *opaque)
+{
+    TIJ7CcBootState *s = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    for (unsigned i = 0; i < TI_J7_CC_BOOT_NFFI; i++) {
+        if (s->ffi_deadline[i] >= 0 && s->ffi_deadline[i] <= now) {
+            s->ffi_deadline[i] = -1;
+            s->ffi_timed_out |= 1u << i;
+            qemu_set_irq(s->ffi_out[i], 1);
+        }
+    }
+    ti_j7_cc_boot_ffi_rearm(s);
+}
+
+/* "ffi-hang" @n: the far side of gasket @n's interface stops answering */
+static void ti_j7_cc_boot_ffi_hang(void *opaque, int n, int level)
+{
+    TIJ7CcBootState *s = opaque;
+
+    s->ffi_hang = deposit32(s->ffi_hang, n, 1, level != 0);
+    ti_j7_cc_boot_ffi(s, n, ti_j7_cc_boot_ffi_cfg(s, n));
 }
 
 /*
@@ -517,6 +597,10 @@ static void ti_j7_cc_boot_reset(DeviceState *dev)
         }
     }
     s->ffi_timed_out = 0;
+    for (unsigned i = 0; i < TI_J7_CC_BOOT_NFFI; i++) {
+        s->ffi_deadline[i] = -1;
+    }
+    timer_del(s->ffi_timer);
 }
 
 static void ti_j7_cc_boot_init(Object *obj)
@@ -528,7 +612,35 @@ static void ti_j7_cc_boot_init(Object *obj)
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     qdev_init_gpio_out_named(DEVICE(obj), s->ffi_out, "ffi-timed-out",
                              TI_J7_CC_BOOT_NFFI);
+    qdev_init_gpio_in_named(DEVICE(obj), ti_j7_cc_boot_ffi_hang, "ffi-hang",
+                            TI_J7_CC_BOOT_NFFI);
+    s->ffi_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ti_j7_cc_boot_ffi_expire,
+                                s);
+    for (unsigned i = 0; i < TI_J7_CC_BOOT_NFFI; i++) {
+        s->ffi_deadline[i] = -1;
+    }
 }
+
+static bool ti_j7_cc_boot_ffi_needed(void *opaque)
+{
+    TIJ7CcBootState *s = opaque;
+
+    return s->ffi_hang || timer_pending(s->ffi_timer);
+}
+
+static const VMStateDescription vmstate_ti_j7_cc_boot_ffi = {
+    .name = TYPE_TI_J7_CC_BOOT "/ffi-counter",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ti_j7_cc_boot_ffi_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(ffi_hang, TIJ7CcBootState),
+        VMSTATE_INT64_ARRAY(ffi_deadline, TIJ7CcBootState,
+                            TI_J7_CC_BOOT_NFFI),
+        VMSTATE_TIMER_PTR(ffi_timer, TIJ7CcBootState),
+        VMSTATE_END_OF_LIST()
+    },
+};
 
 static const VMStateDescription vmstate_ti_j7_cc_boot = {
     .name = TYPE_TI_J7_CC_BOOT,
@@ -540,6 +652,10 @@ static const VMStateDescription vmstate_ti_j7_cc_boot = {
                                TI_J7_CC_BOOT_NPORT),
         VMSTATE_UINT32_V(ffi_timed_out, TIJ7CcBootState, 2),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_ti_j7_cc_boot_ffi,
+        NULL
     },
 };
 

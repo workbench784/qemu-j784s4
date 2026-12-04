@@ -13,7 +13,10 @@
  * (12.2.2.3.9.1, the frames on MDIO_MANUAL_IF as TI Linux's
  * davinci_mdio.c drives them); host packets with PASS_CRC and the host
  * egress CRC_TYPE (12.2.2.3.8.2, 12.2.2.3.6.4) and the host ingress
- * switch priority remaps (12.2.2.3.6.3), as on the CPSW2G
+ * switch priority remaps (12.2.2.3.6.3); MAC control frames to the host
+ * only with RX_CMF_EN (12.2.2.3.6.13.3, 12.2.2.3.6.1.17) and a waiting
+ * frame keeping its thread when the ALE thread map changes
+ * (12.2.2.3.6.1.13.2, 12.2.2.3.6.1.13.3.1), as on the CPSW2G
  * (ti-k3-cpsw2g-host-test.c).
  *
  * Copyright (c) 2026 Vectorfield
@@ -198,7 +201,11 @@ static void run(H *h, int n)
     }
 }
 
+/* more command line for the next h_start() */
+static const char *h_extra = "";
+
 /* Sockets on the instance's MAC ports, hub ports elsewhere. */
+
 static void h_start(H *h, const Inst *in)
 {
     g_autoptr(GString) cmd = g_string_new("-machine j784s4-evm"
@@ -220,6 +227,7 @@ static void h_start(H *h, const Inst *in)
                                    60 + i);
         }
     }
+    g_string_append(cmd, h_extra);
     h->qts = qtest_init(cmd->str);
     for (int i = 0; i < NSLOT; i++) {
         if (h->fd[i] >= 0) {
@@ -1884,6 +1892,170 @@ static void test_ip6_ext_nxt_hdr(void)
     h_end(&h);
 }
 
+/*
+ * Errored frames (TRM SPRUJ52E 12.2.2.3.6.1.17, 12.2.2.3.6.1.1), with
+ * the port's "rx-with-fcs" on so a frame from the socket carries its
+ * FCS: a wrong FCS is dropped by the ALE without
+ * learning its source and counted in RX CRC errors (under 64 bytes in RX
+ * fragments); with MAC_CONTROL RX_CEF_EN it reaches the host, with its
+ * own FCS while P0_TX_CRC_REMOVE is clear, and still learns nothing; a
+ * good FCS is taken as usual and learnt. Port 2, without RX_CEF_EN,
+ * still drops one.
+ */
+#define ST_RXCRC        0x010
+#define ST_RXFRAG       0x024
+#define ALE_OAM_LB_CTRL 0x0bc
+
+static bool ale_has(H *h, const uint8_t *mac)
+{
+    for (unsigned i = 0; i < 1024; i++) {
+        uint32_t w1;
+
+        cwr(h, ALE(ALE_TBLCTL), i);
+        w1 = crd(h, ALE(ALE_TBLW1));
+        if (((w1 >> 28) & 3) == 1 && (w1 & 0xffff) == lduw_be_p(mac) &&
+            crd(h, ALE(ALE_TBLW0)) == ldl_be_p(mac + 2)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void test_rx_crc(void)
+{
+    H h;
+    uint8_t g[68], b[68], s[52], q[68];
+    Rx *rx = g_new0(Rx, 1);
+
+    h_extra = " -global ti-k3-cpsw.rx-with-fcs=on";
+    up(&h);
+    h_extra = "";
+    frame(b, hm, 0x31, 0x88b5, 60);
+    stl_le_p(b + 60, eth_fcs(b, 60) ^ 0x80);
+    frame(s, hm, 0x32, 0x88b5, 48);
+    stl_le_p(s + 48, eth_fcs(s, 48) ^ 1);
+    frame(g, hm, 0x33, 0x88b5, 60);
+    stl_le_p(g + 60, eth_fcs(g, 60));
+
+    /* RX_CEF_EN clear: dropped, counted, not learnt; the good one after */
+    sock_send(&h, slot(&h, 1), b, 64);
+    sock_send(&h, slot(&h, 1), s, 52);
+    sock_send(&h, slot(&h, 1), g, 64);
+    g_assert_true(host_rx(&h, rx, true));
+    g_assert_cmpuint(rx->len, ==, 60);
+    g_assert_cmpmem(rx->data, 60, g, 60);
+    fdq_give(&h, rx->desc);
+    g_assert_false(host_rx(&h, rx, false));
+    g_assert_cmpuint(crd(&h, STATS(1) + ST_RXCRC), ==, 1);
+    g_assert_cmpuint(crd(&h, STATS(1) + ST_RXFRAG), ==, 1);
+    g_assert_cmpuint(crd(&h, STATS(1) + ST_RXGOOD), ==, 1);
+    g_assert_true(ale_has(&h, g + 6));
+    g_assert_false(ale_has(&h, b + 6));
+    g_assert_false(ale_has(&h, s + 6));
+
+    /* RX_CEF_EN set: to the host with its bad FCS, still not learnt */
+    cwr(&h, PN(1, PN_MAC_CONTROL), MAC_UP | MAC_RX_CEF_EN);
+    cwr(&h, NU_CONTROL, NU_CTL_P0_ENABLE);
+    sock_send(&h, slot(&h, 1), b, 64);
+    g_assert_true(host_rx(&h, rx, true));
+    g_assert_cmpuint(rx->len, ==, 64);
+    g_assert_cmpmem(rx->data, 64, b, 64);
+    fdq_give(&h, rx->desc);
+    sock_send(&h, slot(&h, 1), s, 52);
+    g_assert_true(host_rx(&h, rx, true));
+    g_assert_cmpuint(rx->len, ==, 52);
+    g_assert_cmpmem(rx->data, 52, s, 52);
+    fdq_give(&h, rx->desc);
+    g_assert_cmpuint(crd(&h, STATS(1) + ST_RXCRC), ==, 2);
+    g_assert_cmpuint(crd(&h, STATS(1) + ST_RXFRAG), ==, 2);
+    g_assert_cmpuint(crd(&h, STATS(1) + ST_RXGOOD), ==, 1);
+    g_assert_false(ale_has(&h, b + 6));
+    g_assert_false(ale_has(&h, s + 6));
+    /* sent to the host only: nothing on port 2 */
+    g_assert_cmpint(sock_peek(&h, slot(&h, 2), q, sizeof(q)), <=, 0);
+
+    /*
+     * Port 1 in OAM loopback (12.2.2.3.6.1.7.2): an errored frame is
+     * handled as if the port were not, to the host only and not sent back
+     */
+    cwr(&h, ALE(ALE_OAM_LB_CTRL), 1u << 1);
+    sock_send(&h, slot(&h, 1), b, 64);
+    g_assert_true(host_rx(&h, rx, true));
+    g_assert_cmpuint(rx->len, ==, 64);
+    g_assert_cmpmem(rx->data, 64, b, 64);
+    fdq_give(&h, rx->desc);
+    g_assert_cmpint(sock_peek(&h, slot(&h, 1), q, sizeof(q)), <=, 0);
+    g_assert_cmpuint(crd(&h, STATS(1) + ST_RXCRC), ==, 3);
+    cwr(&h, ALE(ALE_OAM_LB_CTRL), 0);
+
+    /* port 2 without RX_CEF_EN drops it */
+    sock_send(&h, slot(&h, 2), b, 64);
+    sock_send(&h, slot(&h, 2), g, 64);
+    g_assert_true(host_rx(&h, rx, true));
+    g_assert_cmpuint(rx->len, ==, 64);
+    g_assert_cmpmem(rx->data, 60, g, 60);
+    fdq_give(&h, rx->desc);
+    g_assert_cmpuint(crd(&h, STATS(2) + ST_RXCRC), ==, 1);
+    g_free(rx);
+    h_end(&h);
+}
+
+/*
+ * C223 (TRM SPRUJ52E 12.2.2.3.6.4.2): with "rx-with-fcs" the receiving
+ * port checks the CRC its MAC_CONTROL CRC_TYPE selects: at 0 the
+ * Ethernet CRC, at 1 the Castagnoli CRC (CRC-32C), so a frame with an
+ * Ethernet FCS is then a CRC errored frame and one with a CRC-32C FCS a
+ * good one (HW-VERIFY in ti-k3-cpsw.c). Port 2 keeps the Ethernet CRC.
+ */
+static void test_rx_crc_type(void)
+{
+    H h;
+    uint8_t e[68], c[68];
+    Rx *rx = g_new0(Rx, 1);
+
+    h_extra = " -global ti-k3-cpsw.rx-with-fcs=on";
+    up(&h);
+    h_extra = "";
+    frame(e, hm, 0x41, 0x88b5, 60);
+    stl_le_p(e + 60, eth_fcs(e, 60));
+    frame(c, hm, 0x42, 0x88b5, 60);
+    stl_le_p(c + 60, crc32c_fcs(c, 60));
+    g_assert_cmphex(crc32c_fcs(c, 60), !=, eth_fcs(c, 60));
+
+    /* CRC_TYPE 0: the Ethernet FCS is good, the CRC-32C one an error */
+    sock_send(&h, slot(&h, 1), c, 64);
+    sock_send(&h, slot(&h, 1), e, 64);
+    g_assert_true(host_rx(&h, rx, true));
+    g_assert_cmpuint(rx->len, ==, 60);
+    g_assert_cmpmem(rx->data, 60, e, 60);
+    fdq_give(&h, rx->desc);
+    g_assert_false(host_rx(&h, rx, false));
+    g_assert_cmpuint(crd(&h, STATS(1) + ST_RXCRC), ==, 1);
+    g_assert_cmpuint(crd(&h, STATS(1) + ST_RXGOOD), ==, 1);
+
+    /* CRC_TYPE 1: the other way round */
+    cwr(&h, PN(1, PN_MAC_CONTROL), MAC_UP | MAC_CRC_TYPE);
+    sock_send(&h, slot(&h, 1), e, 64);
+    sock_send(&h, slot(&h, 1), c, 64);
+    g_assert_true(host_rx(&h, rx, true));
+    g_assert_cmpuint(rx->len, ==, 60);
+    g_assert_cmpmem(rx->data, 60, c, 60);
+    fdq_give(&h, rx->desc);
+    g_assert_false(host_rx(&h, rx, false));
+    g_assert_cmpuint(crd(&h, STATS(1) + ST_RXCRC), ==, 2);
+    g_assert_cmpuint(crd(&h, STATS(1) + ST_RXGOOD), ==, 2);
+
+    /* port 2 (CRC_TYPE 0) still takes the Ethernet FCS only */
+    sock_send(&h, slot(&h, 2), c, 64);
+    sock_send(&h, slot(&h, 2), e, 64);
+    g_assert_true(host_rx(&h, rx, true));
+    g_assert_cmpmem(rx->data, 60, e, 60);
+    fdq_give(&h, rx->desc);
+    g_assert_cmpuint(crd(&h, STATS(2) + ST_RXCRC), ==, 1);
+    g_free(rx);
+    h_end(&h);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -1908,5 +2080,7 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-cpsw0-host/untag-crc-pad", test_untag_crc_pad);
     qtest_add_func("/j784s4-cpsw0-host/ip6-ext-nxt-hdr",
                    test_ip6_ext_nxt_hdr);
+    qtest_add_func("/j784s4-cpsw0-host/rx-crc", test_rx_crc);
+    qtest_add_func("/j784s4-cpsw0-host/rx-crc-type", test_rx_crc_type);
     return g_test_run();
 }

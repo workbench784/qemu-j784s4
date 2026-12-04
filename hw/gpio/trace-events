@@ -58,6 +58,13 @@ allwinner_gpio_read(const char *reg, uint32_t value) "[%s] -> 0x%" PRIx32
 allwinner_gpio_write(const char *reg, uint32_t value) "[%s] <- 0x%" PRIx32
 allwinner_gpio_out_pin(const char *reg, uint32_t pin, uint32_t value) "[%s.%d] <- 0x%" PRIx32
 
+# cd1030.c
+cd1030_command(uint32_t word) "command 0x%08x"
+cd1030_answer(uint32_t word) "answer 0x%08x"
+cd1030_inputs(uint32_t sg, uint32_t sp) "inputs SG 0x%06x SP 0x%03x"
+cd1030_int_b(bool level) "INT_B %d"
+cd1030_lpm(bool on) "low-power mode %d"
+
 # mc33978.c
 mc33978_command(uint32_t word) "command 0x%08x"
 mc33978_answer(uint32_t word) "answer 0x%08x"

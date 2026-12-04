@@ -22,9 +22,11 @@ to put them on a board of your own.
 | [tca6416](tca6416.md) | TI TCA6416 16-bit and TCA6408 8-bit I/O expanders | `tca6416`, `tca6408` | I2C |
 | [pca9543](pca9543.md) | PCA9543 two-channel I2C switch | `pca9543` | I2C |
 | [ov5640](ov5640.md) | OmniVision OV5640 camera sensor (register stub) | `ov5640` | I2C |
-| [mc33978](mc33978.md) | NXP MC33978 22-input switch detection interface | `mc33978` | SPI |
+| [mc33978](mc33978.md) | NXP MC33978 / MC34978 22-input switch detection interface | `mc33978`, `mc34978` | SPI |
 | [mc33972](mc33972.md) | NXP MC33972 22-input switch detection interface with suppressed wake-up | `mc33972` | SPI |
 | [mc33975](mc33972.md#mc33975) | NXP MC33975 22-input switch detection interface, 32 mA wetting | `mc33975` | SPI |
+| [mc33978](mc33978.md) | NXP CD1020 22-input switch detection interface (an MC33978 variant) | `mc33cd1020` | SPI |
+| [cd1030](cd1030.md) | NXP CD1030 33-input switch detection interface | `cd1030` | SPI |
 | [rx6110](rx6110.md) | Epson RX6110 real-time clock | `rx6110` | I2C |
 | [rx8130](rx8130.md) | Epson RX8130 real-time clock | `rx8130` | I2C |
 | [ra8000ce](ra8000ce.md) | Epson RA8000CE real-time clock | `ra8000ce` | I2C |

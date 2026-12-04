@@ -397,7 +397,7 @@ static int64_t vpac_top_resume_ns(TIJ784S4VpacState *s, int p)
         s->pipe_frozen &= ~BIT(p);
         return s->pipe_left_ns[p];
     }
-    return s->frame_ns;
+    return vpac_frame_span_ns(s, p);
 }
 
 /*

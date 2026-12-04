@@ -904,6 +904,52 @@ static void test_bad_mci(void)
 }
 
 /*
+ * An engine disabled in ENGINE_ENABLE_CONTROL: the packet comes back
+ * unworked with packet error 1 (the model's reading, HW-VERIFY in
+ * ti-sa2ul.c). data = the enable bit cleared from Linux's 0xa8b.
+ */
+static void test_engine_disabled(const void *data)
+{
+    uint32_t off = GPOINTER_TO_UINT(data);
+    QTestState *qts = start_sa2ul(false);
+    uint8_t sc[SC_LEN], out[64];
+    Req r = { 0 };
+    uint32_t len;
+
+    qtest_writel(qts, SA_ENABLE_CONTROL, SA_ENABLE_LINUX & ~off);
+    g_assert_cmphex(qtest_readl(qts, SA_ENGINE_STATUS), ==,
+                    SA_ENABLE_LINUX & ~off);
+    if (off == 0x2) {                   /* AUTHSS: sha256 of "abc" */
+        sc_init(sc, 0x65, 3);
+        sc[129] = 0x54;
+        sc_write(qts, sc);
+        r.swinfo0 = SW0_AM1 | 3;
+        r.egress = 32;
+        r.psdata[0] = 0x14080000 | 3;
+        r.psdata[1] = 0;
+        r.npsw = 3;
+        r.data = (const uint8_t *)"abc";
+        r.len = len = 3;
+    } else {                            /* ENCSS, CTXCACH: cbc(aes) */
+        sc_init(sc, 0x8d, 1);
+        memcpy(&sc[65], mci_cbc_enc128, sizeof(mci_cbc_enc128));
+        memcpy(&sc[96], aes_key, sizeof(aes_key));
+        sc_write(qts, sc);
+        aes_cbc_req(&r, aes_pt, sizeof(aes_pt));
+        len = sizeof(aes_pt);
+    }
+    req_post(qts, &r, true);
+    wait_occ(qts, RXR, 1);
+    wait_occ(qts, CQ, 1);
+    g_assert_cmphex(qtest_readl(qts, RXD + 4) >> 28, ==, 1);
+    g_assert_cmphex(qtest_readl(qts, RXD) & 0x3fffff, ==, len);
+    qtest_memread(qts, RXBUF, out, len);
+    g_assert_cmpint(memcmp(out, off == 0x2 ? (const uint8_t *)"abc" : aes_pt,
+                           len), ==, 0);
+    qtest_quit(qts);
+}
+
+/*
  * The context fetch as a bus master: SA2_UL0 CTXCACH_EXT_DMA, Route ID
  * 300 (appendix 008), through its ISC in CBASS_HC2_0 at 0x4589BC00
  * (appendix 003: 4 regions, default Priv-ID 152 = 0x98). TRM SPRUJ52E
@@ -1067,6 +1113,12 @@ int main(int argc, char **argv)
     qtest_add_func("/ti-sa2ul/des3", test_des3);
     qtest_add_func("/ti-sa2ul/psil-threads", test_psil_threads);
     qtest_add_func("/ti-sa2ul/bad-mci", test_bad_mci);
+    qtest_add_data_func("/ti-sa2ul/engine-disabled/encss",
+                        GUINT_TO_POINTER(0x1), test_engine_disabled);
+    qtest_add_data_func("/ti-sa2ul/engine-disabled/authss",
+                        GUINT_TO_POINTER(0x2), test_engine_disabled);
+    qtest_add_data_func("/ti-sa2ul/engine-disabled/ctxcach",
+                        GUINT_TO_POINTER(0x80), test_engine_disabled);
     qtest_add_func("/ti-sa2ul/isc-hole", test_isc_hole);
     qtest_add_func("/ti-sa2ul/isc-region", test_isc_region);
     qtest_add_func("/ti-sa2ul/isc-fw", test_isc_fw);

@@ -1333,6 +1333,35 @@ bool ti_bcdma_csi_ch_cfg(TIJ784S4BcdmaCsiState *s, bool rx, uint32_t ch,
     return true;
 }
 
+/*
+ * Inbound trigger event @index of the BCDMA's trigger range (TISCI
+ * NAVSS0 BCDMA TRIGGER 50176-50271, TRM Table 5-70 "BCDMA Triggers"):
+ * event 2n + g is global trigger g of channel n, the Rx channels after
+ * the Tx channels, as the UDMAP's (Table 10-114, ti_k3_udmap_trigger_event()).
+ * It counts as a TCHANRT/RCHANRT_SWTRIG write does for global trigger 0
+ * and is taken by the next TR waiting on that trigger.
+ * HW-VERIFY(dma): BCDMA trigger event 50176 + 2n + g is global trigger g of tchan n (n < 16) and of rchan n - 16 (n 16-47), and one for a channel past those present is lost; TI: Table 5-70 gives the BCDMA Triggers range at 50176 (1024 wide), TISCI J784S4 resources NAVSS0 BCDMA TRIGGER 96 events from 50176, the order of the events within the range is not given (the UDMAP's Table 10-114 order, Tx then Rx, is the model's reading); check: tchan 4 with a type 1 TR whose TRIGGER0 is global trigger 0 (flags 0xd01), peer enabled; steer main UDMAP block copy channel c's TR event (RCHAN_ROES, 0x30C00020 + c*0x100) to 50184 and run one TR on it: ROCC of the tchan's ring (0x35E09018) then reads 1, and 0 when steered to 50185 instead
+ */
+bool ti_bcdma_csi_trigger_event(TIJ784S4BcdmaCsiState *s, uint32_t index)
+{
+    uint32_t g = index & 1, ch = index >> 1;
+    uint32_t *cnt;
+
+    if (ch >= NT + NR) {
+        qemu_log_mask(LOG_GUEST_ERROR, "ti-j784s4-bcdma-csi: trigger event "
+                      "%u: no channel %u\n", index, ch);
+        return false;
+    }
+    cnt = ch < NT ? &s->tx[ch].trig_cnt[g] : &s->rx[ch - NT].trig_cnt[g];
+    if (*cnt != UINT32_MAX) {
+        (*cnt)++;
+    }
+    if (ch < NT) {
+        bc_tx_kick(s);
+    }
+    return true;
+}
+
 int ti_bcdma_csi_event_slot(uint32_t index, bool *rx, uint32_t *ch)
 {
     static const struct {
@@ -1542,6 +1571,9 @@ static bool bc_rx_pop(TIJ784S4BcdmaCsiState *s, int ch)
     rc->reload = (le32_to_cpu(info[0]) >> 20) & 0x1ff;
     rc->reload_idx = (le32_to_cpu(info[0]) >> 14) & 0x3f;
     rc->tr_idx = 0;
+    rc->tr_done = 0;
+    rc->tr_allow[0] = rc->tr_allow[1] = 0;
+    rc->tr_resp = 0;
     rc->busy = true;
     return true;
 }
@@ -1569,29 +1601,6 @@ static void bc_rx_tr_error(TIJ784S4BcdmaCsiState *s, int ch, uint32_t i,
     }
     qemu_log_mask(LOG_GUEST_ERROR, "ti-j784s4-bcdma-csi: rchan%d TR %u: %s\n",
                   ch, i, what);
-}
-
-/*
- * Take one pending event of each trigger @flags' TRIGGER0/1 select
- * (global 0, global 1, local): false, none taken, if one has none.
- */
-static bool bc_rx_take_triggers(TIBcdmaRxChan *rc, uint32_t flags)
-{
-    for (unsigned k = 0; k < 2; k++) {
-        unsigned sel = (flags >> (8 + 4 * k)) & 3;
-
-        if (sel && !rc->trig_cnt[sel - 1]) {
-            return false;
-        }
-    }
-    for (unsigned k = 0; k < 2; k++) {
-        unsigned sel = (flags >> (8 + 4 * k)) & 3;
-
-        if (sel) {
-            rc->trig_cnt[sel - 1]--;
-        }
-    }
-    return true;
 }
 
 bool ti_bcdma_csi_frame(TIJ784S4BcdmaCsiState *s, uint32_t thread,
@@ -1636,9 +1645,10 @@ bool ti_bcdma_csi_frame(TIJ784S4BcdmaCsiState *s, uint32_t thread,
     while (rc->tr_idx < rc->ntr) {
         uint32_t i = rc->tr_idx++;
         uint8_t rec[32] = { 0 };
-        uint32_t resp = 0;
+        uint32_t resp = rc->tr_resp;
         unsigned adv, evsz;
-        uint64_t n_total, unit = 0, k = 0, nev = 0;
+        uint64_t n_total, unit = 0, k = rc->tr_done, nev = 0;
+        bool has_trig;
         TIK3TrRecord t;
 
         if (dma_memory_read(as, rc->desc + (uint64_t)rc->recsz * (i + 1),
@@ -1655,12 +1665,15 @@ bool ti_bcdma_csi_frame(TIJ784S4BcdmaCsiState *s, uint32_t thread,
             goto respond;
         }
         ti_k3_tr_split_parse(&t, rec);
-        if (((t.flags >> 8) & 0x33) && !pkt_end &&
-            !bc_rx_take_triggers(rc, t.flags)) {
+        has_trig = ((t.flags >> 8) & 0x33) && !pkt_end;
+        if (has_trig && k >= ti_k3_tr_trig_allowed(t.flags, rc->tr_allow,
+                                                    ti_k3_tr_total(t.icnt)) &&
+            !ti_k3_tr_take_trigger(t.flags, t.icnt, k, rc->tr_allow,
+                                   rc->trig_cnt, ti_k3_tr_total(t.icnt))) {
             /*
              * The TR waits for its trigger (TRM Table 10-52 TRIGGER0/1,
              * 10.1.2.3.2.1 "while (!TR_TRIG0)"): it stays the next TR.
-             * HW-VERIFY(dma): a BCDMA CSI rchan TR whose TRIGGER0/1 selects a trigger takes no data until an event of each selected trigger is pending (RCHANRT_SWTRIG TRIGGER: global trigger 0), then takes one of each and runs in full whatever its TRIGGERn_TYPE; a packet that reaches a waiting TR at its start is not taken, the rest of one already begun is dropped (the CSI_RX_IF frame source has no back-pressure here); TI: Table 10-52 gates the TR per ICNT1/2/3 decrement for types 0-2 and the whole TR for type 3, sheet 165 RCHANRT_SWTRIG TRIGGER "global trigger 0", what the PSI-L port does with data while a TR waits is not said; check: capture into one type 1 TR (ICNT0 64) with flags 0xd01 (TRIGGER0 global 0, type 3): after a frame ROCC (0x35E21018 for rchan 0) reads 0 and the buffer is untouched; write 1 to RCHANRT_SWTRIG (0x35D00008): after the next frame ROCC reads 1
+             * HW-VERIFY(dma): a BCDMA CSI rchan TR whose TRIGGER0/1 selects a trigger takes no data until an event of each selected trigger is pending (RCHANRT_SWTRIG TRIGGER: global trigger 0), then takes one of each; TRIGGERn_TYPE 3 lets the whole TR run, types 0-2 one ICNT1, ICNT2 or ICNT3 iteration per event (ICNT0, ICNT0 x ICNT1, ICNT0 x ICNT1 x ICNT2 bytes), after which the TR stops for the next event; a packet that reaches a waiting TR at its start (or mid-TR) is not taken, the rest of one already begun is dropped and the TR, held, goes on with the next packet's first bytes after its next event (the CSI_RX_IF frame source has no back-pressure here); TI: Table 10-52 gates the TR per ICNT1/2/3 decrement for types 0-2 and the whole TR for type 3, sheet 165 RCHANRT_SWTRIG TRIGGER "global trigger 0", what the PSI-L port does with data while a TR waits is not said; check: capture into one type 1 TR (ICNT0 64, ICNT1 2, DIM1 100h) with flags 0x80000101 (TRIGGER0 global 0, type 0, EOP), write 1 to RCHANRT_SWTRIG (0x35D00008): after a frame RCHANRT_BCNT (0x35D00408) reads 40h, ROCC (0x35E21018 for rchan 0) 0 and row 1 untouched; write 1 again: after the next frame BCNT 80h, ROCC 1, row 1 holds that frame's first 64 bytes
              */
             rc->tr_idx = i;
             if (!total && !i_taken) {
@@ -1711,7 +1724,22 @@ bool ti_bcdma_csi_frame(TIJ784S4BcdmaCsiState *s, uint32_t thread,
                 resp = resp ? resp : RESP_SHORT_PACKET;
                 break;
             }
+            if (has_trig &&
+                k >= ti_k3_tr_trig_allowed(t.flags, rc->tr_allow, n_total) &&
+                !ti_k3_tr_take_trigger(t.flags, t.icnt, k, rc->tr_allow,
+                                       rc->trig_cnt, n_total)) {
+                /*
+                 * TRIGGERn_TYPE 0-2: the iteration's events used up, the
+                 * TR stops here, held, the rest of the packet dropped
+                 * (HW-VERIFY above).
+                 */
+                break;
+            }
             n = MIN(MIN(run, n_total - k), MIN(eol - pos, sizeof(buf)));
+            if (has_trig) {
+                n = MIN(n, ti_k3_tr_trig_allowed(t.flags, rc->tr_allow,
+                                                 n_total) - k);
+            }
             fill(opaque, buf, n, pos);
             dma_memory_write(as, da, buf, n, MEMTXATTRS_UNSPECIFIED);
             pos += n;
@@ -1731,6 +1759,13 @@ bool ti_bcdma_csi_frame(TIJ784S4BcdmaCsiState *s, uint32_t thread,
                 resp = resp ? resp : RESP_LONG_LINE;
             }
         }
+        if (k < n_total && pos < pkt) {
+            /* stopped for its next trigger: held, the packet dropped */
+            rc->tr_idx = i;
+            rc->tr_done = k;
+            rc->tr_resp = resp;
+            break;
+        }
         if (pos >= pkt) {
             pkt_end = true;
         } else if ((t.flags & TR_FLAG_EOP) &&
@@ -1742,6 +1777,9 @@ bool ti_bcdma_csi_frame(TIJ784S4BcdmaCsiState *s, uint32_t thread,
         }
 respond:
         i_taken = true;
+        rc->tr_done = 0;
+        rc->tr_allow[0] = rc->tr_allow[1] = 0;
+        rc->tr_resp = 0;
         resp = cpu_to_le32(resp);
         dma_memory_write(as, rc->desc + (uint64_t)rc->recsz * (rc->ntr + 1) +
                          4 * i, &resp, 4, MEMTXATTRS_UNSPECIFIED);
@@ -1896,8 +1934,8 @@ static const VMStateDescription vmstate_bc_tx = {
 
 static const VMStateDescription vmstate_bc_rx = {
     .name = TYPE_TI_J784S4_BCDMA_CSI "/rx",
-    .version_id = 3,
-    .minimum_version_id = 3,
+    .version_id = 4,
+    .minimum_version_id = 4,
     .fields = (const VMStateField[]) {
         VMSTATE_BOOL(busy, TIBcdmaRxChan),
         VMSTATE_UINT64(desc, TIBcdmaRxChan),
@@ -1907,6 +1945,9 @@ static const VMStateDescription vmstate_bc_rx = {
         VMSTATE_UINT32(reload, TIBcdmaRxChan),
         VMSTATE_UINT32(reload_idx, TIBcdmaRxChan),
         VMSTATE_UINT32_ARRAY(trig_cnt, TIBcdmaRxChan, 3),
+        VMSTATE_UINT64(tr_done, TIBcdmaRxChan),
+        VMSTATE_UINT64_ARRAY(tr_allow, TIBcdmaRxChan, 2),
+        VMSTATE_UINT32(tr_resp, TIBcdmaRxChan),
         VMSTATE_END_OF_LIST()
     },
 };

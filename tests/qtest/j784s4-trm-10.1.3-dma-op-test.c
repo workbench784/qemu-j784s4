@@ -12,7 +12,8 @@
  * split-TR Rx channel of type 11 (by value: TCHAN 10 -> RCHAN 11).  The
  * Rx channel's TR queue is its default flow's FDQ0 (a ring-mode ring of
  * 64-byte elements: one TR record each); its responses go to the flow's
- * destination queue (a ring of 4-byte elements).
+ * destination queue (a ring of 4-byte elements).  Ring events are observed
+ * in the MAIN UDMASS INTA (row D197).
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -78,6 +79,23 @@ static void run(int steps)
 
 #define WAIT_FOR(cond) \
     do { for (int _i = 0; _i < 400 && !(cond); _i++) { run(1); } } while (0)
+
+/* MAIN UDMASS INTA (workbook sheet 214), only to observe events */
+#define INTA_IMAP   0x30940000ULL
+#define INTA_VINT(v) (0x33d00000ULL + 0x1000ULL * (v))
+#define VINT_ENSET  0x00
+#define VINT_STSET  0x10
+
+static void inta_map(uint32_t e, uint32_t v, uint32_t b)
+{
+    qtest_writeq(qts, INTA_IMAP + 8ULL * e, ((uint64_t)v << 8) | b);
+    qtest_writeq(qts, INTA_VINT(v) + VINT_ENSET, 1ULL << b);
+}
+
+static bool inta_bit(uint32_t v, uint32_t b)
+{
+    return (qtest_readq(qts, INTA_VINT(v) + VINT_STSET) >> b) & 1;
+}
 
 /* ---- rings (10.2.4; cfg stride 0x100, RT stride 0x1000) */
 static void ring_setup(uint32_t r, uint64_t ba, int mode, int es, uint32_t count)
@@ -327,6 +345,43 @@ static void test_rx_pbv_level(void)
 }
 
 /*
+ * D197.  10.1.3.19 step 7: the ring accelerator signals the Rx completion
+ * queue's state to the INTA.  The flow's destination queue (the
+ * completion queue of the responses) has a ring event (RING_EVENT, cfg
+ * +0x4c, 10.2.4.2.3): no event while it is empty; the response the
+ * channel writes into it sends the up event (the INTA status bit sets);
+ * the host's pop of that one response (doorbell -1) empties it and sends
+ * the down event (the bit clears).
+ */
+static void test_rx_pbv_cq_event(void)
+{
+    const uint32_t e = 4020, v = 203, b = 3;
+    Pair p;
+
+    start();
+    inta_map(e, v, b);
+    pair_setup(&p);
+    wr(RA_CFG + p.rq * 0x100ULL + 0x4c, e);
+    fill(BUF(0), 64, 21);
+    qtest_memset(qts, BUF(8), 0, 64);
+    rx_pbv_tr(&p, 0, BUF(8), 64, 0x44);
+    run(5);
+    g_assert_false(inta_bit(v, b));
+    tx_tr(&p, DESC(0), BUF(0), 64);
+    WAIT_FOR(ring_occ(p.rq) == 1);
+    g_assert_cmpuint(ring_occ(p.rq), ==, 1);
+    g_assert_true(same(BUF(0), BUF(8), 64));
+    g_assert_cmphex(rx_pbv_resp(0), ==, 0x44u << 16);
+    run(2);
+    g_assert_true(inta_bit(v, b));
+    ring_db(p.rq, -1);
+    run(2);
+    g_assert_cmpuint(ring_occ(p.rq), ==, 0);
+    g_assert_false(inta_bit(v, b));
+    stop();
+}
+
+/*
  * Element k of a 32-byte-element Rx TR queue (RINGMEM(5)): one TR record
  * of type 0-3 (Table 10-47: type 0 fills 16 bytes, types 1-3 32) with the
  * given counts and strides, CMD_ID cmd_id, then its doorbell.
@@ -429,6 +484,8 @@ int main(int argc, char **argv)
     ADD("udma/rx-pbv-run", test_rx_pbv_run);
     /* D193 */
     ADD("udma/rx-pbv-level", test_rx_pbv_level);
+    /* D197 */
+    ADD("udma/rx-pbv-cq-event", test_rx_pbv_cq_event);
     /* 10.1.2.7.2 */
     ADD("udma/pbv-mixed-types", test_pbv_mixed_types);
     return g_test_run();

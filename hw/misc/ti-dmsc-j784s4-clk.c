@@ -164,6 +164,7 @@ enum {
     N_HFOSC0, N_M0H0, N_M0H2, N_M0H4, N_M0H5, N_M0H6, N_M1H0, N_M1H1,
     N_M1H2, N_M3H1, N_M3H2, N_U0H0, N_U1H2, N_U1H3, N_U1H4, N_U2H1,
     N_U2H3, N_U2H4, N_MSYS, N_USYS, N_MSYS2, N_USYS2, N_M2H1, N_U2H0,
+    N_UOBS,
     N_GEN,      /* the generated nodes (ti-dmsc-j784s4-hsdiv.c.inc) */
 };
 #define PN(dom, pll, h) { 0, TI_DMSC_REG_##dom##_PLL, (pll), (h) }
@@ -179,6 +180,12 @@ static const TIDmscClkNode j784s4_clk_nodes[] = {
     [N_U2H1] = PN(MCU, 2, 1), [N_U2H3] = PN(MCU, 2, 3),
     [N_U2H4] = PN(MCU, 2, 4), [N_M2H1] = PN(MAIN, 2, 1),
     [N_U2H0] = PN(MCU, 2, 0),
+    /*
+     * The MCU_OBSCLK divider's input: TISCI's 200 MHz for
+     * MCU_OBSCLK_DIV_OUT0 at CLK_DIV 0, whatever CLK_SEL picks.
+     */
+    /* HW-VERIFY(clk): the MCU_OBSCLK output divider's input is 200 MHz whatever MCU_OBSCLK_CTRL CLK_SEL selects (the model does not follow the select's sixteen sources); TI: sheet 76 lists CLK_SEL's sources (reset 3: MCU_PLLCTL_OBSCLK), TISCI clocks.html gives MCU_OBSCLK_DIV_OUT0 200 MHz and no parents; check: GET_FREQ (0x010e) 157/192 at the U-Boot prompt, then scope the MCU_OBSCLK0 pin at CLK_SEL 3 and 2 (MCU_PLL0_HSDIV0) */
+    [N_UOBS] = { 200000000 },
     /*
      * MAIN_SYSCLK0 and MCU_SYSCLK0: the PLL controllers' SYSCLKOUT (MAIN
      * PLL0 / MCU PLL0 HSDIVOUT0, or the PLL reference in bypass: U-Boot
@@ -343,10 +350,13 @@ static const TIDmscClkLink j784s4_clk_links[] = {
      * DPI3_PCLK[2:0] (218/18, values 0-4).
      */
     /* HW-VERIFY(clk): these CTRL_MMR selects are TISCI's muxes with value v the parent (first parent + v): OBSCLK0_CTRL[4:0] of 157/247 (first 248), MCU_OBSCLK_CTRL[24] of 157/191 (192), AUDIO_REFCLK0/1_CTRL[4:0] of 157/0 (1) and 157/34 (35), MCASPn_AHCLKSEL[3:0] of 265+n/15 (16) and [11:8] of 265+n/33 (34), UFS0_CLKSEL[1:0] of 387/3 (4), VPAC_CLKSEL[0] of 399/1 and 400/1 (2), DSS_DISPC0_CLKSEL1[1:0] of 218/5 (6), CLKSEL2[0] of 218/10 (11) and 218/14 (15), CLKSEL3[2:0] of 218/18 (19); TI: sheet 76 gives each value's source and TISCI clocks.html each parent's name, they agree value by value (UFS0 value 3: sheet "EXT_REFCLK0 (pin)", Table 5-35 and TISCI EXT_REFCLK1), no TI table pairs them; check: per mux SET_CLOCK_PARENT (0x0102) to a second parent with the device off, then read the select (OBSCLK0_CTRL 0x00108000, MCU_OBSCLK_CTRL 0x43008000, AUDIO_REFCLK1_CTRL 0x001082E4: Linux's k3-j784s4-j742s2-main-common.dtsi assigns 157/34 parent 63, expect CLK_SEL 1Ch after boot, MCASP0_AHCLKSEL 0x00108240, UFS0_CLKSEL 0x001080C0: the dtsi's 387/3 parent 6 gives 2, VPAC_CLKSEL 0x001080F0, DSS_DISPC0_CLKSEL1-3 0x00108324-0x0010832C) */
-    /* HW-VERIFY(clk): the TISCI rate of OBSCLK0_IN and MCU_OBSCLK0_IN is the selected source's, not divided by OBSCLK0_CTRL / MCU_OBSCLK_CTRL CLK_DIV + 1 (the model's mux links carry no divider), and MCU_OBSCLK_DIV_OUT0 keeps TISCI's 200 MHz whatever MCU_OBSCLK_CTRL CLK_SEL picks; TI: sheet 76 says the pin gets the source / (CLK_DIV + 1), TISCI clocks.html gives OBSCLK0_IN no divider; check: GET_FREQ (0x010e) 157/247 after setting OBSCLK0_CTRL CLK_DIV 1 with CLK_DIV_LD, and scope the OBSCLK0 pin */
+    /* HW-VERIFY(clk): the TISCI rate of OBSCLK0_IN is the selected source's, not divided by OBSCLK0_CTRL CLK_DIV + 1 (the mux link carries no divider; MCU_OBSCLK0_IN's parent MCU_OBSCLK_DIV_OUT0 does follow MCU_OBSCLK_CTRL's loaded CLK_DIV); TI: sheet 76 says the pin gets the source / (CLK_DIV + 1), TISCI clocks.html gives OBSCLK0_IN no divider; check: GET_FREQ (0x010e) 157/247 after setting OBSCLK0_CTRL CLK_DIV 1 with CLK_DIV_LD, and scope the OBSCLK0 pin */
     /* HW-VERIFY(clk): VPAC_CLKSEL is one select for both VPAC0 and VPAC1 MAIN_CLK (a SET_CLOCK_PARENT of 399/1 also moves 400/1); TI: sheet 76 "VPAC clock selection", one register, TISCI has a mux per VPAC; check: SET_CLOCK_PARENT 399/1 parent 3, then GET_CLOCK_PARENT (0x0103) 400/1: 3 means one select */
     /* HW-VERIFY(clk): DPI lane 2's third source (TISCI 218/10 and 218/14 parent 13 / 17, DPI0_EXT_CLKSEL_OUT0) comes only from DSS_DISPC0_CLKSEL3 values 6-7, and CLKSEL3 values 5-7 (lane 3 on MAIN_PLL19 / EXTPCLKIN, with lane 0 = lane 1 for 5 and 7, lane 2 for 6 and 7) are not modelled: such a write leaves 218/2, 218/10, 218/14, 218/18 as they are, and SET_CLOCK_PARENT 218/10 parent 13 writes CLKSEL2 0 (parent 11); TI: sheet 76 DSS_DISPC0_CLKSEL3 notes that values 3'b1x1 move the DPI lane 0 pixel clock source too and values 3'b11x that of DPI lane 2, TISCI gives 218/18 five parents; check: write CLKSEL3 0x0010832C = 7 and GET_CLOCK_PARENT 218/2, 218/10, 218/18 */
     LMUX(157, 247, MAIN, 0x8000, 5, 248),
+    /* MCU_OBSCLK_DIV_OUT0: / MCU_OBSCLK_CTRL CLK_DIV (bits 11:8) + 1 */
+    { 157, 192, TI_DMSC_LINK_DIV, N_UOBS, 0, TI_DMSC_REG_WKUP_MMR, 0x8000,
+      8, 4 },
     LMUXS(157, 191, WKUP, 0x8000, 24, 1, 192),
     LMUX(157, 0, MAIN, 0x82e0, 5, 1),
     LMUX(157, 34, MAIN, 0x82e4, 5, 35),

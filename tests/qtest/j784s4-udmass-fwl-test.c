@@ -574,6 +574,83 @@ static void test_address_words(void)
     qtest_quit(qts);
 }
 
+/*
+ * The main NAVSS module reset (TRM 5.3.2 Table 5-28: MAIN_PSC_0
+ * psc_mod_mnlp_main_alwayson_rs drives MAIN_NAVSS_0 udmass and modss
+ * mod_g_rst_n; the workbook: every firewall row resets on
+ * vd2gclk_mod_g_rst_n). MAIN PSC0 LPSC 0 into SwRstDisable or SyncReset
+ * puts the UDMASS (4224, 4288) and MODSS (4708) firewalls back at the
+ * workbook's resets, a LOCK gone, and clears NAVSS0_UDMASS_DMSC_GLB; an
+ * MCU NAVSS firewall (6160) keeps its value. Disable keeps them all.
+ */
+#define MAIN_PSC        0x00400000ULL
+#define MDCTL0          (MAIN_PSC + 0xa00)
+#define PTCMD           (MAIN_PSC + 0x120)
+#define MDSTAT0         (MAIN_PSC + 0x800)
+
+static void main_lpsc0(QTestState *qts, uint32_t next)
+{
+    tifs(qts);
+    qtest_writel(qts, MDCTL0, next);
+    qtest_writel(qts, PTCMD, 1);
+    g_assert_cmphex(qtest_readl(qts, MDSTAT0) & 0x1f, ==, next);
+}
+
+static void test_module_reset(void)
+{
+    static const uint32_t rg_reset[8] = {
+        0, 0, 0, 0, 0x31080000, 0, 0x310bffff, 0,
+    };
+    QTestState *qts = start();
+
+    for (int k = 0; k < 2; k++) {
+        uint32_t mcu[4];
+
+        tifs(qts);
+        set_chan(qts, 4224, 701, CTL_EN | CTL_LOCK, 0x60ffff, 0, 0);
+        set_chan(qts, 4708, 9, CTL_EN, 0x60ffff, 0, 0);
+        qtest_writel(qts, REG(4288, 1, START_L), 0x31090000);
+        qtest_writel(qts, REG(4288, 1, PERM0), 0xc3ffff);
+        qtest_writel(qts, REG(6160, 300, PERM1), 0x0bffff);
+        for (int w = 0; w < 4; w++) {
+            mcu[w] = qtest_readl(qts, REG(6160, 300, w));
+        }
+        who(qts, 1, false, false);
+        qtest_readl(qts, RING_RT(701) + 0x18);      /* left pending */
+        tifs(qts);
+        g_assert_cmphex(qtest_readl(qts, GLB + HEADER0), !=, 0);
+
+        /* Disable: clock off, the module reset released: all kept */
+        main_lpsc0(qts, 2);
+        main_lpsc0(qts, 3);
+        g_assert_cmphex(qtest_readl(qts, REG(4224, 701, CONTROL)), ==,
+                        CTL_EN | CTL_LOCK);
+        g_assert_cmphex(qtest_readl(qts, REG(4708, 9, CONTROL)), ==, CTL_EN);
+        g_assert_cmphex(qtest_readl(qts, GLB + HEADER0), !=, 0);
+
+        /* SwRstDisable (k 0) or SyncReset (k 1), then Enable */
+        main_lpsc0(qts, k ? 1 : 0);
+        main_lpsc0(qts, 3);
+        for (int w = 0; w < 4; w++) {
+            g_assert_cmphex(qtest_readl(qts, REG(4224, 701, w)), ==, 0);
+            g_assert_cmphex(qtest_readl(qts, REG(4708, 9, w)), ==, 0);
+            g_assert_cmphex(qtest_readl(qts, REG(6160, 300, w)), ==, mcu[w]);
+        }
+        for (int w = 0; w < 8; w++) {
+            g_assert_cmphex(qtest_readl(qts, REG(4288, 1, w)), ==,
+                            rg_reset[w]);
+        }
+        g_assert_cmphex(qtest_readl(qts, GLB + HEADER0), ==, 0);
+        g_assert_cmphex(qtest_readl(qts, GLB + DATA0), ==, 0);
+        /* the cleared channel no longer blocks */
+        who(qts, 1, false, false);
+        qtest_readl(qts, RING_RT(701) + 0x18);
+        tifs(qts);
+        g_assert_cmphex(qtest_readl(qts, GLB + HEADER0), ==, 0);
+    }
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -586,5 +663,6 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-udmass-fwl/lock-reset", test_lock_reset);
     qtest_add_func("/j784s4-udmass-fwl/background", test_background);
     qtest_add_func("/j784s4-udmass-fwl/address-words", test_address_words);
+    qtest_add_func("/j784s4-udmass-fwl/module-reset", test_module_reset);
     return g_test_run();
 }

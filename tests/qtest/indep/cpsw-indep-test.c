@@ -594,6 +594,27 @@ static int bb_get(QTestState *qts, const Inst *in)
     return rd(qts, mdio(in) + MDIO_MANUAL_IF) & MANUAL_PIN;
 }
 
+/* @pre ones of preamble, ST 01, OP 10 (read), the PHY and the register. */
+static void bb_read_head(QTestState *qts, const Inst *in, int pre, int phy,
+                         int reg)
+{
+    int i;
+
+    for (i = 0; i < pre; i++) {
+        bb_send(qts, in, 1);
+    }
+    bb_send(qts, in, 0);
+    bb_send(qts, in, 1);
+    bb_send(qts, in, 1);
+    bb_send(qts, in, 0);
+    for (i = 4; i >= 0; i--) {
+        bb_send(qts, in, (phy >> i) & 1);
+    }
+    for (i = 4; i >= 0; i--) {
+        bb_send(qts, in, (reg >> i) & 1);
+    }
+}
+
 static void test_mdio_manual(gconstpointer data)
 {
     const Inst *in = data;
@@ -621,19 +642,23 @@ static void test_mdio_manual(gconstpointer data)
      * manual_mode, with mdio-bitbang.c): 32 ones, 01, 10, PHY, REG, then
      * the PHY drives the turnaround 0 and 16 data bits.
      */
-    for (i = 0; i < 32; i++) {
-        bb_send(qts, in, 1);
-    }
+    /*
+     * 12.2.1.2.9.1 / 12.2.2.3.9.1: the PHY answers only after 32 ones of
+     * preamble. After a zero bit and 31 ones it does not: the turnaround
+     * bit and the 16 data bits read 1 (the line released, no PHY driving).
+     */
     bb_send(qts, in, 0);
-    bb_send(qts, in, 1);
-    bb_send(qts, in, 1);
-    bb_send(qts, in, 0);
-    for (i = 4; i >= 0; i--) {
-        bb_send(qts, in, (phy >> i) & 1);
+    bb_read_head(qts, in, 31, phy, 2);
+    bb_set(qts, in, 0);
+    g_assert_cmpint(bb_get(qts, in), !=, 0);
+    for (i = 0; i < 16; i++) {
+        got = (got << 1) | !!bb_get(qts, in);
     }
-    for (i = 4; i >= 0; i--) {
-        bb_send(qts, in, (2 >> i) & 1);
-    }
+    bb_get(qts, in);
+    g_assert_cmphex(got, ==, 0xffff);
+    got = 0;
+
+    bb_read_head(qts, in, 32, phy, 2);
     bb_set(qts, in, 0);
     if (bb_get(qts, in) != 0) {
         qtest_quit(qts);

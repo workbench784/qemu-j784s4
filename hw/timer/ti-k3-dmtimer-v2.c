@@ -60,7 +60,8 @@
  *   TCRR, TLDR, TTGR, TMAR, TPIR, TNIR, TCVR, TOCR or TOWR sets its TWPS
  *   W_PEND bit for 3 functional clock cycles (TRM: 2.5 to 3.5); the write
  *   itself takes effect at once, except that a start (TCLR ST 0 to 1)
- *   begins counting when that bit clears (12.9.3.3.10 ST latency). A TPIR or TNIR write while a TCVR write
+ *   begins counting when that bit clears and a stop (ST 1 to 0) ends it
+ *   then (12.9.3.3.10 ST latency). A TPIR or TNIR write while a TCVR write
  *   is pending discards the TCVR write: TCVR goes back to its value from
  *   before it (12.9.3.3.12.1.1 Note).
  * - TIOCP_CFG SOFTRESET (12.9.3.3.3) resets the module and reads 0; TSICR
@@ -79,8 +80,8 @@
  * - TIOCP_CFG IDLEMODE: the clock-stop handshake with the PSC (the PSC
  *   model asks no module). IRQWAKEEN is stored: smart-idle with wake-up is
  *   not supported on this device (TRM 12.9.3.1.2), so it has no function.
- * - Timing below one access: the ST resynchronization latency and
- *   non-posted stalls. A write made while one is pending to the same
+ * - Timing below one access: the ST resynchronization latency of a
+ *   non-posted write, and non-posted stalls. A write made while one is pending to the same
  *   register replaces it (TRM: the previous one is discarded), which a
  *   write that takes effect at once gives as well.
  *
@@ -204,7 +205,8 @@ static bool dmtimer_frozen(TIK3DmTimerV2State *s)
 
 static bool dmtimer_counting(TIK3DmTimerV2State *s)
 {
-    return (s->tclr & TCLR_ST) && !s->cascade_en && !dmtimer_frozen(s);
+    return ((s->tclr & TCLR_ST) || s->stop_pending) && !s->cascade_en &&
+           !dmtimer_frozen(s);
 }
 
 /* The functional clock: the clock input if connected, else the property. */
@@ -480,6 +482,8 @@ static void dmtimer_sync(TIK3DmTimerV2State *s)
                  * HW-VERIFY(dmtimer): one-shot clears TCLR ST at the wrap; TI: 12.9.3.3.5, "the counter is stopped after counting overflow occurs (the counter value remains at 0)", the ST bit's read-back silent (sheet 241 TCLR ST: R/W); check: AR 0, start near overflow, read TCLR after the overflow.
                  */
                 s->tclr &= ~TCLR_ST;
+                s->stop_pending = false;
+                timer_del(s->stop_timer);
                 s->tcrr = 0;
             }
         }
@@ -738,8 +742,10 @@ static void dmtimer_reset_functional(TIK3DmTimerV2State *s)
     s->presc_cnt = 0;
     s->pwm_ovf_seen = false;
     s->pwm_stop_pending = false;
+    s->stop_pending = false;
     timer_del(s->timer);
     timer_del(s->wp_timer);
+    timer_del(s->stop_timer);
     dmtimer_pulse_cancel(s);
     dmtimer_set_pwm(s, false);
     qemu_set_irq(s->gpocfg, 0);
@@ -916,7 +922,7 @@ static uint64_t dmtimer_read(void *opaque, hwaddr addr, unsigned size)
  * counter starts WP_CYCLES (3) cycles after the write, while TWPS
  * W_PEND_TCLR is set; the counter holds TCRR until then.
  *
- * HW-VERIFY(dmtimer): the start latency is applied in posted mode only and is a fixed 3 functional clocks; a stop acts at the write; TI: 12.9.3.3.10 gives 2.5-3.5 cycles for any ST write, and 12.9.3.3.12.1.2 has a non-posted write stall the interconnect until it is synchronised, so the issuer sees the start at the write's completion; check: POSTED 1, 32 kHz clock, TCRR 0, write ST, read TCRR at once and after 100 us (model: 0, then 2).
+ * HW-VERIFY(dmtimer): the start latency is applied in posted mode only and is a fixed 3 functional clocks; TI: 12.9.3.3.10 gives 2.5-3.5 cycles for any ST write, and 12.9.3.3.12.1.2 has a non-posted write stall the interconnect until it is synchronised, so the issuer sees the start at the write's completion; check: POSTED 1, 32 kHz clock, TCRR 0, write ST, read TCRR at once and after 100 us (model: 0, then 2).
  */
 static void dmtimer_start_latency(TIK3DmTimerV2State *s)
 {
@@ -928,6 +934,27 @@ static void dmtimer_start_latency(TIK3DmTimerV2State *s)
     s->seg_ns += ((uint64_t)WP_CYCLES * NS + hz - 1) / hz;
 }
 
+/*
+ * The same latency for a posted TCLR ST 1 -> 0 write: the counter goes on
+ * for WP_CYCLES (3) functional clocks, its events included, while TCLR
+ * reads back ST 0 and TWPS W_PEND_TCLR is set, then stops.
+ *
+ * HW-VERIFY(dmtimer): a posted stop takes effect a fixed 3 functional clocks after the write (non-posted: at the write), TCLR reads the written ST 0 at once, and the PWM line takes its stopped level at the write; TI: 12.9.3.3.10 CAUTION gives 2.5-3.5 functional clocks of latency for a TCLR ST write, the read-back and PWM timing in that window silent; check: POSTED 1, 32 kHz clock, timer running, write ST 0, read TCRR at once and after 200 us (model: 3 more counts).
+ */
+static void dmtimer_stop_done(void *opaque)
+{
+    TIK3DmTimerV2State *s = opaque;
+
+    if (!s->stop_pending) {
+        return;
+    }
+    dmtimer_sync(s);
+    dmtimer_freeze(s);
+    s->stop_pending = false;
+    s->presc_cnt = 0;
+    dmtimer_schedule(s, false);
+}
+
 static void dmtimer_write_tclr(TIK3DmTimerV2State *s, uint32_t val)
 {
     uint32_t old = s->tclr;
@@ -937,6 +964,19 @@ static void dmtimer_write_tclr(TIK3DmTimerV2State *s, uint32_t val)
 
     dmtimer_freeze(s);
     s->tclr = val;
+    if (s->stop_pending && (val & TCLR_ST)) {
+        /* a start over a pending stop: the stop is dropped */
+        s->stop_pending = false;
+        timer_del(s->stop_timer);
+    }
+    if ((old & TCLR_ST) && !(val & TCLR_ST) && was_counting &&
+        (s->tsicr & TSICR_POSTED)) {
+        uint32_t hz = dmtimer_fclk_hz(s);
+
+        s->stop_pending = true;
+        timer_mod(s->stop_timer, dmtimer_now() +
+                  ((uint64_t)WP_CYCLES * NS + hz - 1) / hz);
+    }
     if (!(old & TCLR_ST) && (val & TCLR_ST)) {
         /* start: counting from TCRR, prescaler reset */
         s->pwm_ovf_seen = false;
@@ -1201,6 +1241,7 @@ static void dmtimer_realize(DeviceState *dev, Error **errp)
     }
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, dmtimer_cb, s);
     s->wp_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, dmtimer_wp_done, s);
+    s->stop_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, dmtimer_stop_done, s);
     s->pulse_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, dmtimer_pulse_done, s);
 }
 
@@ -1210,6 +1251,7 @@ static void dmtimer_unrealize(DeviceState *dev)
 
     timer_free(s->timer);
     timer_free(s->wp_timer);
+    timer_free(s->stop_timer);
     timer_free(s->pulse_timer);
 }
 
@@ -1227,6 +1269,25 @@ static const VMStateDescription vmstate_dmtimer_suspend = {
     .needed = dmtimer_suspend_needed,
     .fields = (const VMStateField[]) {
         VMSTATE_BOOL(suspend, TIK3DmTimerV2State),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static bool dmtimer_stop_pending_needed(void *opaque)
+{
+    TIK3DmTimerV2State *s = opaque;
+
+    return s->stop_pending;
+}
+
+static const VMStateDescription vmstate_dmtimer_stop_pending = {
+    .name = TYPE_TI_K3_DMTIMER_V2 "/stop_pending",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = dmtimer_stop_pending_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(stop_pending, TIK3DmTimerV2State),
+        VMSTATE_TIMER_PTR(stop_timer, TIK3DmTimerV2State),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -1282,6 +1343,7 @@ static const VMStateDescription vmstate_dmtimer = {
     },
     .subsections = (const VMStateDescription * const []) {
         &vmstate_dmtimer_suspend,
+        &vmstate_dmtimer_stop_pending,
         NULL
     }
 };

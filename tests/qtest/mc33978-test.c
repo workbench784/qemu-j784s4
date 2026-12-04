@@ -26,6 +26,17 @@
  *    input whose wake-up enable is set (9.10.25).
  *  - daisy: a 64-bit frame passes the first 32 bits through and takes
  *    the last 32 as the command (9.9, daisy chain).
+ *  - mc34978: an MC34978 added on chip select 2 (the same data sheet;
+ *    the part differs only in temperature range) answers the power-on
+ *    sequence and the switch status as the MC33978, and every register
+ *    address 0x00-0x24 reads back the same as on the MC33978.
+ *  - fields: the MC33978's Aconfig bits, interrupt timer and registers
+ *    0x18-0x1b take writes.
+ *  - cd1020: the variant mc33cd1020 (NXP CD1020 data sheet Rev. 5),
+ *    added on chip select 2: every configuration register's power-on
+ *    value (CD1020 tables 6-33); device configuration bits 9-8 (table 7)
+ *    and low-power mode configuration bits 7-4 (table 19) unused, read
+ *    0; addresses 0x18-0x1b absent (table 4): an SPI error (table 35).
  */
 
 #include "qemu/osdep.h"
@@ -39,7 +50,8 @@
 #define SYSCONFIG           0x110
 #define SYSSTATUS           0x114
 #define MODULCTRL           0x128
-#define CH                  1
+static int ch = 1;                          /* chip select */
+#define CH                  ch
 #define CHCONF              (0x12c + 0x14 * CH)
 #define CHSTAT              (0x130 + 0x14 * CH)
 #define CHCTRL              (0x134 + 0x14 * CH)
@@ -81,17 +93,25 @@
 #define SPI_WAKE            (1u << 1)
 #define SPI_ERROR           (1u << 10)
 
-static QTestState *start(void)
+static QTestState *start_with(const char *extra)
 {
     QTestState *qts = qtest_initf("-readconfig " CFG " "
                                   "-machine pad-electrical=off "
-                                  "-global ti-mcspi.bit-timing=off");
+                                  "-global ti-mcspi.bit-timing=off %s",
+                                  extra);
 
     qtest_writel(qts, SPI0 + SYSCONFIG, 0x15 | 0x2);
     g_assert_cmphex(qtest_readl(qts, SPI0 + SYSSTATUS), ==, 1);
     qtest_writel(qts, SPI0 + MODULCTRL, 0x1);       /* single, master */
+    ch = 1;
     qtest_writel(qts, SPI0 + CHCONF, CONF);
     return qts;
+}
+
+static QTestState *start(void)
+{
+    ch = 1;
+    return start_with("");
 }
 
 /* one frame of n bytes, chip select held; the bytes read back in rx */
@@ -257,6 +277,136 @@ static void test_daisy(void)
     qtest_quit(qts);
 }
 
+/* talk on McSPI channel n from now on */
+static void use_cs(QTestState *qts, int n)
+{
+    ch = n;
+    qtest_writel(qts, SPI0 + CHCONF, CONF);
+}
+
+/*
+ * The answers to reading addresses 0x00-0x24 in turn, then the fault
+ * status those reads left (an address that is no register sets SPI
+ * error), read and so cleared: ans[0..0x26].
+ */
+#define NANS                0x27
+
+static void read_all(QTestState *qts, uint32_t *ans)
+{
+    frame(qts, RD(0x00));
+    for (int a = 1; a <= 0x24; a++) {
+        ans[a - 1] = frame(qts, RD(a));
+    }
+    ans[0x24] = frame(qts, FAULT_STATUS);
+    ans[0x25] = frame(qts, SPI_CHECK);
+    ans[0x26] = frame(qts, SPI_CHECK);
+}
+
+static void test_mc34978(void)
+{
+    QTestState *qts = start_with("-device mc34978,bus=main_spi0,cs=2,"
+                                 "id=swdet2");
+    uint32_t want[NANS], got[NANS];
+
+    /* the MC33978 on chip select 1: power-on flags cleared, then all */
+    g_assert_cmphex(frame(qts, FAULT_STATUS), ==, ST | FS | INTFLG);
+    g_assert_cmphex(frame(qts, SWITCH_STATUS), ==, FAULTS | POR);
+    read_all(qts, want);
+
+    /* the MC34978 on chip select 2: the same power-on sequence */
+    use_cs(qts, 2);
+    g_assert_cmphex(frame(qts, SPI_CHECK), ==, ST | FS | INTFLG);
+    g_assert_cmphex(frame(qts, FAULT_STATUS), ==, 0x00123456);
+    g_assert_cmphex(frame(qts, RD(DEVCFG)), ==, FAULTS | POR);
+    g_assert_cmphex(frame(qts, SWITCH_STATUS), ==, 0x020008ff);
+    g_assert_cmphex(frame(qts, FAULT_STATUS), ==, ST);
+    g_assert_cmphex(frame(qts, SPI_CHECK), ==, FAULTS);
+    read_all(qts, got);
+    for (int a = 0; a < NANS; a++) {
+        g_assert_cmphex(got[a], ==, want[a]);
+    }
+
+    /* read switch status: SG3 and SP0 closed on the MC34978 only */
+    frame(qts, SPI_CHECK);
+    qtest_set_irq_in(qts, "/machine/peripheral/swdet2", "sg", 3, 1);
+    qtest_set_irq_in(qts, "/machine/peripheral/swdet2", "sp", 0, 1);
+    g_assert_cmphex(frame(qts, SWITCH_STATUS), ==, 0x00123456);
+    g_assert_cmphex(frame(qts, SPI_CHECK), ==,
+                    ST | INTFLG | (1u << 14) | (1u << 3));
+    use_cs(qts, 1);
+    frame(qts, SWITCH_STATUS);
+    g_assert_cmphex(frame(qts, SPI_CHECK), ==, ST);
+    qtest_quit(qts);
+}
+
+/* write all ones to a register; the answer: the bits it keeps */
+static void check_mask(QTestState *qts, int addr, uint32_t keep)
+{
+    g_assert_cmphex(frame(qts, WR(addr, 0xffffff)), ==, ST);
+    g_assert_cmphex(frame(qts, SWITCH_STATUS), ==, WR(addr, keep));
+}
+
+static void test_fields(void)
+{
+    QTestState *qts = fresh();
+
+    check_mask(qts, DEVCFG, 0x3fff);
+    check_mask(qts, 0x0f, 0xff);
+    for (int a = 0x18; a <= 0x1b; a++) {
+        check_mask(qts, a, a & 1 ? 0x3fff : 0xff);
+    }
+    g_assert_cmphex(frame(qts, FAULT_STATUS), ==, ST);
+    g_assert_cmphex(frame(qts, SPI_CHECK), ==, FAULTS);
+    qtest_quit(qts);
+}
+
+static void test_cd1020(void)
+{
+    static const struct {
+        uint8_t addr;
+        uint32_t por;
+    } regs[] = {
+        { 0x01, 0x0008ff }, { 0x02, 0xff }, { 0x03, 0x3fff },
+        { 0x04, 0xdb6db6 }, { 0x05, 0xdb6db6 }, { 0x06, 0x036db6 },
+        { 0x0b, 0 }, { 0x0c, 0 }, { 0x0d, 0xff }, { 0x0e, 0x3fff },
+        { 0x0f, 0x0f }, { 0x10, 0xff }, { 0x11, 0x3fff },
+        { 0x12, 0 }, { 0x13, 0 }, { 0x14, 0 }, { 0x15, 0 },
+        { 0x16, 0 }, { 0x17, 0 }, { 0x1d, 0 },
+    };
+    QTestState *qts;
+    uint32_t expect;
+
+    qts = start_with("-device mc33cd1020,bus=main_spi0,cs=2,id=cd");
+    use_cs(qts, 2);
+    g_assert_cmphex(frame(qts, FAULT_STATUS), ==, ST | FS | INTFLG);
+    g_assert_cmphex(frame(qts, SWITCH_STATUS), ==, FAULTS | POR);
+    expect = ST;
+    for (size_t i = 0; i < ARRAY_SIZE(regs); i++) {
+        g_assert_cmphex(frame(qts, RD(regs[i].addr)), ==, expect);
+        expect = RD(regs[i].addr) | regs[i].por;
+    }
+    g_assert_cmphex(frame(qts, SWITCH_STATUS), ==, expect);
+
+    /* the unused fields */
+    check_mask(qts, DEVCFG, 0x3cff);
+    check_mask(qts, 0x0f, 0x0f);
+
+    /* no slow polling or wake-up debounce registers */
+    for (int a = 0x18; a <= 0x1b; a++) {
+        g_assert_cmphex(frame(qts, WR(a, 0xff)), ==, ST);
+        g_assert_cmphex(frame(qts, FAULT_STATUS), ==,
+                        WR(a, 0) | FS | INTFLG);
+        g_assert_cmphex(frame(qts, SPI_CHECK), ==, FAULTS | SPI_ERROR);
+        g_assert_cmphex(frame(qts, RD(a)), ==, 0x00123456);
+        g_assert_cmphex(frame(qts, FAULT_STATUS), ==,
+                        RD(a) | FS | INTFLG);
+        g_assert_cmphex(frame(qts, SWITCH_STATUS), ==, FAULTS | SPI_ERROR);
+    }
+    g_assert_cmphex(frame(qts, SPI_CHECK), ==, ST);
+    qtest_quit(qts);
+    ch = 1;
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -267,5 +417,8 @@ int main(int argc, char **argv)
     qtest_add_func("/mc33978/bad-frame", test_bad_frame);
     qtest_add_func("/mc33978/lpm", test_lpm);
     qtest_add_func("/mc33978/daisy", test_daisy);
+    qtest_add_func("/mc33978/mc34978", test_mc34978);
+    qtest_add_func("/mc33978/fields", test_fields);
+    qtest_add_func("/mc33978/cd1020", test_cd1020);
     return g_test_run();
 }

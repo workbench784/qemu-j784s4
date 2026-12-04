@@ -35,6 +35,8 @@ typedef struct TIJ784S4FwlCover {
     int16_t glb;                /* logger index, -1: none */
     uint16_t chan_len;          /* channelized: bytes guarded from each
                                    channel's start; 0: all chan_size */
+    uint64_t local;             /* region START/END relative to it (the
+                                   VPACs' SCRP and SCRM firewalls); 0: SoC */
 } TIJ784S4FwlCover;
 
 typedef struct TIJ784S4FwlGlb {
@@ -105,6 +107,14 @@ void ti_j784s4_fwl_notify(void *opaque, int fwl);
  * devices (the MAIN reset's domain scan), which the overlays would hide.
  */
 void ti_j784s4_fwl_set_bypass(TIJ784S4Fwl *s, bool bypass);
+
+/*
+ * A module reset of the subsystem holding firewalls @lo..@hi (IDs) and
+ * the _GLB logger named @glb: those firewalls to the workbook's resets,
+ * the logger cleared.
+ */
+void ti_j784s4_fwl_module_reset(TIJ784S4Fwl *s, const char *glb,
+                                uint16_t lo, uint16_t hi);
 
 /*
  * Check an access a device issues with another master's attributes (a

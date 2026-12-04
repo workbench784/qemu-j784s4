@@ -54,6 +54,28 @@
  *   nodes 0 and 1 complete their equal frames as one (TEC 127 each, node 2
  *   TEC 136); node 2's own frame follows at its end (TEC 135). Node 3
  *   gets 11h once and 12h; node 2 stores neither 11h copy.
+ * - /j784s4-mcan-todo/rate-mismatch (ISO 11898-1 bit stuffing and error
+ *   flags; TRM 12.4.4.3.3.5): node 1 runs at 250 kbit/s, nodes 0 and 2 at
+ *   500 kbit/s. Node 0's frame reads as a stuff error at node 1 (LEC 1,
+ *   IR.PEA, REC + 1 per try), whose active error flag destroys it: node 0
+ *   reads LEC 4 and TEC + 8 per try, node 2 gets nothing; after 32 tries node 0
+ *   is bus-off and node 1's REC is 32.
+ * - /j784s4-mcan-todo/data-rate-mismatch (sheet 155 PSR.DLEC, IR.PED;
+ *   TRM 12.4.4.3.3.4 bit rate switching): FD frames with BRS, equal
+ *   nominal rates, node 1's data rate half the others'. Node 1 reads
+ *   DLEC 1 with LEC unchanged, IR.PED (not PEA), REC + 1 per try; its
+ *   active error flag destroys the frame: node 0 reads DLEC 4, IR.PED and
+ *   TEC + 8 per try, bus-off after 32; node 2 gets nothing.
+ * - /j784s4-mcan-todo/data-rate-search: the same with node 1 in restricted
+ *   operation: DLEC 1 and IR.PED, REC frozen, CEL + 1, the frame reaches
+ *   node 2; at the sender's data rate node 1 stores the next frame, DLEC 0.
+ * - /j784s4-mcan-todo/rate-search (TRM 12.4.4.3.3.5: restricted operation
+ *   for software that tests bit rates, leaving it after a valid frame):
+ *   node 1 in restricted operation (CCCR.ASM) at 250 kbit/s reads the stuff
+ *   error (LEC 1, CEL + 1) with REC frozen at 0, sends no error flag, so
+ *   node 0's frame reaches node 2 and node 0 reads TXBTO with TEC 0; node 1
+ *   stores nothing. Set to 500 kbit/s, still in ASM, node 1 stores the
+ *   next frame and reads LEC 0.
  * - /j784s4-mcan-todo/ram-order (row X3; TRM 12.4.4.3.10.1: the Message RAM
  *   sections may be placed in any order): both nodes with the sections in
  *   the reverse of the usual order (Tx buffers first, then Tx event FIFO,
@@ -554,6 +576,169 @@ static void test_same_id_senders(void)
     qtest_quit(q);
 }
 
+#define REC(q, n)   ((rd(q, n, ECR) >> 8) & 0x7f)
+#define CEL(q, n)   ((rd(q, n, ECR) >> 16) & 0xff)
+#define PSR_BO      (1u << 7)
+#define ASM         0x4
+#define IR_PEA      (1u << 27)
+/* 250 kbit/s: NBRP 1, the 500 kbit/s segments */
+#define NBTP_250K   (1u << 16 | NBTP_500K)
+
+static void test_rate_mismatch(void)
+{
+    QTestState *q = start("");
+
+    config(q, 0, 0);
+    config(q, 1, 0);
+    config(q, 2, 0);
+    wr(q, 1, NBTP, NBTP_250K);
+    run(q, 0, 0);
+    run(q, 1, 0);
+    run(q, 2, 0);
+    tx(q, 0, STD(0x200), DLC(4), 0x11);
+    qtest_clock_step(q, FRAME_4B_NS);
+    g_assert_cmpuint(rd(q, 1, PSR) & 7, ==, 1);         /* stuff error */
+    g_assert_cmphex(rd(q, 1, IR) & IR_PEA, ==, IR_PEA);
+    /* one try or more (an error frame is shorter than the frame) */
+    g_assert_cmpuint(REC(q, 1), >=, 1);
+    g_assert_cmpuint(rd(q, 0, PSR) & 7, ==, 4);         /* Bit1Error */
+    g_assert_cmpuint(TEC(q, 0), ==, 8 * REC(q, 1));     /* per try */
+    g_assert_cmphex(rd(q, 0, TXBRP), ==, 1);
+    g_assert_cmpuint(FILL(rd(q, 2, RXF0S)), ==, 0);
+    g_assert_cmpuint(FILL(rd(q, 1, RXF0S)), ==, 0);
+    qtest_clock_step(q, 64 * FRAME_4B_NS);
+    g_assert_cmphex(rd(q, 0, PSR) & PSR_BO, ==, PSR_BO);
+    g_assert_cmpuint(REC(q, 1), ==, 32);
+    g_assert_cmphex(rd(q, 0, TXBTO), ==, 0);
+    g_assert_cmpuint(FILL(rd(q, 2, RXF0S)), ==, 0);
+    g_assert_cmpuint(FILL(rd(q, 1, RXF0S)), ==, 0);
+    qtest_quit(q);
+}
+
+static void test_rate_search(void)
+{
+    QTestState *q = start("");
+    uint32_t ecr;
+
+    config(q, 0, 0);
+    config(q, 1, ASM);
+    config(q, 2, 0);
+    wr(q, 1, NBTP, NBTP_250K);
+    run(q, 0, 0);
+    run(q, 1, ASM);
+    run(q, 2, 0);
+    tx(q, 0, STD(0x200), DLC(4), 0x11);
+    qtest_clock_step(q, 2 * FRAME_4B_NS);
+    g_assert_cmphex(rd(q, 0, TXBTO), ==, 1);
+    g_assert_cmpuint(TEC(q, 0), ==, 0);
+    g_assert_cmpuint(FILL(rd(q, 2, RXF0S)), ==, 1);
+    g_assert_cmpuint(FILL(rd(q, 1, RXF0S)), ==, 0);
+    g_assert_cmpuint(rd(q, 1, PSR) & 7, ==, 1);
+    /* one read: a read of ECR clears CEL */
+    ecr = rd(q, 1, ECR);
+    g_assert_cmpuint((ecr >> 8) & 0x7f, ==, 0);         /* REC frozen */
+    g_assert_cmpuint((ecr >> 16) & 0xff, ==, 1);        /* CEL counts */
+
+    /* the next bit rate tried: valid, so the frame is stored */
+    wr(q, 1, CCCR, INIT);
+    wr(q, 1, CCCR, INIT | CCE);
+    wr(q, 1, CCCR, INIT | CCE | ASM);
+    wr(q, 1, NBTP, NBTP_500K);
+    run(q, 1, ASM);
+    tx(q, 0, STD(0x201), DLC(4), 0x22);
+    qtest_clock_step(q, 2 * FRAME_4B_NS);
+    g_assert_cmpuint(FILL(rd(q, 1, RXF0S)), ==, 1);
+    g_assert_cmpuint(rxf0_id(q, 1, 0), ==, 0x201);
+    g_assert_cmpuint(rd(q, 1, PSR) & 7, ==, 0);
+    g_assert_cmpuint(FILL(rd(q, 2, RXF0S)), ==, 2);
+    qtest_quit(q);
+}
+
+#define DBTP        0x0c
+#define FDOE        0x100
+#define BRSE        0x200
+#define T1_FDF      (1u << 21)
+#define T1_BRS      (1u << 20)
+#define IR_PED      (1u << 28)
+#define DLEC(psr)   (((psr) >> 8) & 7)
+/* the reset DBTP (5 Mbit/s at 80 MHz) with DBRP 1: 2.5 Mbit/s */
+#define DBTP_HALF   (1u << 16 | 0xa33)
+
+static void test_data_rate_mismatch(void)
+{
+    QTestState *q = start("");
+    uint32_t psr;
+
+    for (int n = 0; n < 3; n++) {
+        config(q, n, FDOE | BRSE);
+    }
+    wr(q, 1, DBTP, DBTP_HALF);
+    for (int n = 0; n < 3; n++) {
+        run(q, n, FDOE | BRSE);
+    }
+    tx(q, 0, STD(0x200), T1_FDF | T1_BRS | DLC(4), 0x11);
+    qtest_clock_step(q, FRAME_4B_NS);
+    psr = rd(q, 1, PSR);                /* one read: it sets LEC, DLEC 7 */
+    g_assert_cmpuint(DLEC(psr), ==, 1);                 /* stuff error */
+    g_assert_cmpuint(psr & 7, ==, 7);                   /* LEC unchanged */
+    g_assert_cmphex(rd(q, 1, IR) & (IR_PED | IR_PEA), ==, IR_PED);
+    g_assert_cmpuint(REC(q, 1), >=, 1);
+    psr = rd(q, 0, PSR);
+    g_assert_cmpuint(DLEC(psr), ==, 4);                 /* Bit1Error */
+    g_assert_cmpuint(psr & 7, ==, 7);
+    g_assert_cmphex(rd(q, 0, IR) & (IR_PED | IR_PEA), ==, IR_PED);
+    g_assert_cmpuint(TEC(q, 0), ==, 8 * REC(q, 1));     /* per try */
+    g_assert_cmphex(rd(q, 0, TXBRP), ==, 1);
+    g_assert_cmpuint(FILL(rd(q, 2, RXF0S)), ==, 0);
+    g_assert_cmpuint(FILL(rd(q, 1, RXF0S)), ==, 0);
+    qtest_clock_step(q, 64 * FRAME_4B_NS);
+    g_assert_cmphex(rd(q, 0, PSR) & PSR_BO, ==, PSR_BO);
+    g_assert_cmpuint(REC(q, 1), ==, 32);
+    g_assert_cmphex(rd(q, 0, TXBTO), ==, 0);
+    g_assert_cmpuint(FILL(rd(q, 2, RXF0S)), ==, 0);
+    qtest_quit(q);
+}
+
+static void test_data_rate_search(void)
+{
+    QTestState *q = start("");
+    uint32_t psr, ecr;
+
+    config(q, 0, FDOE | BRSE);
+    config(q, 1, FDOE | BRSE | ASM);
+    config(q, 2, FDOE | BRSE);
+    wr(q, 1, DBTP, DBTP_HALF);
+    run(q, 0, FDOE | BRSE);
+    run(q, 1, FDOE | BRSE | ASM);
+    run(q, 2, FDOE | BRSE);
+    tx(q, 0, STD(0x200), T1_FDF | T1_BRS | DLC(4), 0x11);
+    qtest_clock_step(q, 2 * FRAME_4B_NS);
+    g_assert_cmphex(rd(q, 0, TXBTO), ==, 1);
+    g_assert_cmpuint(TEC(q, 0), ==, 0);
+    g_assert_cmpuint(FILL(rd(q, 2, RXF0S)), ==, 1);
+    g_assert_cmpuint(FILL(rd(q, 1, RXF0S)), ==, 0);
+    psr = rd(q, 1, PSR);
+    g_assert_cmpuint(DLEC(psr), ==, 1);
+    g_assert_cmphex(rd(q, 1, IR) & IR_PED, ==, IR_PED);
+    ecr = rd(q, 1, ECR);                /* one read: it clears CEL */
+    g_assert_cmpuint((ecr >> 8) & 0x7f, ==, 0);         /* REC frozen */
+    g_assert_cmpuint((ecr >> 16) & 0xff, ==, 1);        /* CEL counts */
+
+    /* the next data bit rate tried: valid, stored, DLEC 0 */
+    wr(q, 1, CCCR, INIT);
+    wr(q, 1, CCCR, INIT | CCE);
+    wr(q, 1, CCCR, INIT | CCE | FDOE | BRSE | ASM);
+    wr(q, 1, DBTP, 0xa33);
+    run(q, 1, FDOE | BRSE | ASM);
+    tx(q, 0, STD(0x201), T1_FDF | T1_BRS | DLC(4), 0x22);
+    qtest_clock_step(q, 2 * FRAME_4B_NS);
+    g_assert_cmpuint(FILL(rd(q, 1, RXF0S)), ==, 1);
+    g_assert_cmpuint(rxf0_id(q, 1, 0), ==, 0x201);
+    g_assert_cmpuint(DLEC(rd(q, 1, PSR)), ==, 0);
+    g_assert_cmpuint(FILL(rd(q, 2, RXF0S)), ==, 2);
+    qtest_quit(q);
+}
+
 /* nodes 0-3 running on the bus, bit-rate timing */
 static QTestState *four_nodes(void)
 {
@@ -717,6 +902,12 @@ int main(int argc, char **argv)
                    test_same_id_senders);
     qtest_add_func("/j784s4-mcan-todo/three-same-id-senders",
                    test_three_same_id_senders);
+    qtest_add_func("/j784s4-mcan-todo/rate-mismatch", test_rate_mismatch);
+    qtest_add_func("/j784s4-mcan-todo/rate-search", test_rate_search);
+    qtest_add_func("/j784s4-mcan-todo/data-rate-mismatch",
+                   test_data_rate_mismatch);
+    qtest_add_func("/j784s4-mcan-todo/data-rate-search",
+                   test_data_rate_search);
     qtest_add_func("/j784s4-mcan-todo/ram-order", test_ram_order);
     return g_test_run();
 }

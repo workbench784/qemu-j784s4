@@ -1140,6 +1140,67 @@ static void test_tr_bus_error_pause(void)
     stop();
 }
 
+/*
+ * ---- 10.1.3.3 / 10.1.3.11: a configuration write replaces only the
+ * bytes it enables
+ */
+
+#define CFG_CQ         0x14
+#define CFG_PRI_CTRL   0x64
+
+/* D20: an 8- and a 16-bit write to TCQ_j / TPRI_CTRL_j change those bytes */
+static void test_tcfg_byte_enables(void)
+{
+    uint64_t base = UD_TCHAN + CHAN * 0x100;
+
+    start();
+    wr(base + CFG_CQ, 0x0123);
+    qtest_writeb(qts, base + CFG_CQ, 0x45);
+    g_assert_cmphex(rd(base + CFG_CQ), ==, 0x0145);
+    qtest_writeb(qts, base + CFG_CQ + 1, 0x02);
+    g_assert_cmphex(rd(base + CFG_CQ), ==, 0x0245);
+    /* PRIORITY 30:28, QOS 18:16, ORDERID 3:0 */
+    wr(base + CFG_PRI_CTRL, 0x10020007);
+    qtest_writew(qts, base + CFG_PRI_CTRL + 2, 0x5003);
+    g_assert_cmphex(rd(base + CFG_PRI_CTRL), ==, 0x50030007);
+    qtest_writeb(qts, base + CFG_PRI_CTRL, 0x0a);
+    g_assert_cmphex(rd(base + CFG_PRI_CTRL), ==, 0x5003000a);
+    /* a narrow read returns the addressed bytes */
+    g_assert_cmphex(qtest_readb(qts, base + CFG_PRI_CTRL + 3), ==, 0x50);
+    g_assert_cmphex(qtest_readw(qts, base + CFG_PRI_CTRL + 2), ==, 0x5003);
+    stop();
+}
+
+/* D119: the same for RCQ_j and RPRI_CTRL_j */
+static void test_rcfg_byte_enables(void)
+{
+    uint64_t base = UD_RCHAN + CHAN * 0x100;
+
+    start();
+    wr(base + CFG_CQ, 0x0200);
+    qtest_writeb(qts, base + CFG_CQ, 0x58);
+    g_assert_cmphex(rd(base + CFG_CQ), ==, 0x0258);
+    wr(base + CFG_PRI_CTRL, 0x20010003);
+    qtest_writeb(qts, base + CFG_PRI_CTRL + 3, 0x60);
+    g_assert_cmphex(rd(base + CFG_PRI_CTRL), ==, 0x60010003);
+    stop();
+}
+
+/* D119: an RFLOW_RFB (tags) byte or halfword write keeps the other tags */
+static void test_rflow_byte_enables(void)
+{
+    uint64_t rfb = UD_RFLOW + CHAN * 0x40 + 0x4;
+
+    start();
+    wr(rfb, 0x11223344);
+    qtest_writeb(qts, rfb + 1, 0xaa);
+    g_assert_cmphex(rd(rfb), ==, 0x1122aa44);
+    qtest_writew(qts, rfb + 2, 0xbeef);
+    g_assert_cmphex(rd(rfb), ==, 0xbeefaa44);
+    g_assert_cmphex(qtest_readb(qts, rfb), ==, 0x44);
+    stop();
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -1202,6 +1263,16 @@ int main(int argc, char **argv)
     /* D114 */
     qtest_add_func("/j784s4-dma-op-tx/tr-unsupported-no-event",
                    test_tr_unsupported_no_event);
+
+    /* D20 */
+    qtest_add_func("/j784s4-dma-op-tx/tcfg-byte-enables",
+                   test_tcfg_byte_enables);
+    /* D119 */
+    qtest_add_func("/j784s4-dma-op-tx/rcfg-byte-enables",
+                   test_rcfg_byte_enables);
+    /* D119 */
+    qtest_add_func("/j784s4-dma-op-tx/rflow-byte-enables",
+                   test_rflow_byte_enables);
 
     return g_test_run();
 }

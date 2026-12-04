@@ -454,6 +454,12 @@ static void sdhci_reset(SDHCIState *s)
     timer_del(s->insert_timer);
     timer_del(s->transfer_timer);
     timer_del(s->data_timeout_timer);
+    timer_del(s->cmd_timer);
+    s->cmd_on_line = false;
+    timer_del(s->acmd_timer);
+    s->acmd_on_line = false;
+    s->cmd_waiting = false;
+    s->acmd_line_err = 0;
     s->adma_idle_descs = 0;
 
     /*
@@ -917,6 +923,18 @@ static void sdhci_send_command(SDHCIState *s)
     }
 }
 
+/* the Auto CMD12's errors: AUTOCMD_ERR_STS and ERROR_INTR_STS AUTO_CMD */
+static void sdhci_acmd_report(SDHCIState *s, uint16_t acmd_err)
+{
+    if (acmd_err) {
+        s->acmd12errsts |= acmd_err;
+        if (s->errintstsen & SDHC_EISEN_CMD12ERR) {
+            s->errintsts |= SDHC_EIS_CMD12ERR;
+            s->norintsts |= SDHC_NIS_ERR;
+        }
+    }
+}
+
 static void sdhci_end_transfer(SDHCIState *s)
 {
     /* Automatically send CMD12 to stop transfer if AutoCMD12 enabled */
@@ -949,12 +967,14 @@ static void sdhci_end_transfer(SDHCIState *s)
             trace_sdhci_error("timeout waiting for Auto CMD12 response");
             acmd_err |= R_SDHC_ACMD12ERRSTS_TIMEOUT_ERR_MASK;
         }
-        if (acmd_err) {
-            s->acmd12errsts |= acmd_err;
-            if (s->errintstsen & SDHC_EISEN_CMD12ERR) {
-                s->errintsts |= SDHC_EIS_CMD12ERR;
-                s->norintsts |= SDHC_NIS_ERR;
-            }
+        if (s->ti_k3 && s->cmd_line_ns) {
+            /* the Auto CMD12 takes cmd_line_ns on the CMD line */
+            s->acmd_on_line = true;
+            s->acmd_line_err = acmd_err;
+            timer_mod(s->acmd_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                      s->cmd_line_ns);
+        } else {
+            sdhci_acmd_report(s, acmd_err);
         }
     }
 
@@ -1819,6 +1839,67 @@ static void sdhci_data_transfer(void *opaque)
     }
 }
 
+/*
+ * TI K3 with "cmd-line-ns": the command written cmd_line_ns ago leaves the
+ * CMD line now; Command Inhibit (CMD) goes back to 0 and the command ends
+ * (Command Complete, response, data phase) with the argument it was sent
+ * with.
+ */
+static void sdhci_cmd_line_done(void *opaque)
+{
+    SDHCIState *s = opaque;
+    uint32_t arg = s->argument;
+
+    if (!s->cmd_on_line) {
+        return;
+    }
+    s->cmd_on_line = false;
+    s->prnsts &= ~SDHC_CMD_INHIBIT;
+    s->argument = s->line_arg;
+    sdhci_send_command(s);
+    s->argument = arg;
+}
+
+/*
+ * TI K3 with "cmd-line-ns": the Auto CMD12 leaves the CMD line; its errors
+ * show now. A command without data (CMD_wo_DAT) written while it was on the
+ * line waited for it: after an Auto CMD12 error (AUTOCMD_ERR_STS 4:1) it is
+ * not issued, CMD_NOT_ISSUED is set and holds Command Inhibit (CMD)
+ * (sdhci_ti_cmd_held) until Software Reset For CMD Line; else it goes on
+ * the line now (sheets 159/160 AUTOCMD_ERR_STS[7]; TRM 12.3.6.4.1.10.2,
+ * case D: CMD_wo_DAT not issued, an error in the memory transfer).
+ * HW-VERIFY(mmc-acmd): a command with data written then is not held back
+ * here; TI: Command Inhibit (DAT) during the Auto CMD12 is not described;
+ * check: on the EVM, a CMD18 with Auto CMD12 and a CMD13 written just after
+ * the last block, CMD_NOT_ISSUED read after a forced Auto CMD12 timeout
+ * (pull CMD) -- not reproducible from U-Boot without a fault.
+ */
+static void sdhci_acmd_line_done(void *opaque)
+{
+    SDHCIState *s = opaque;
+
+    if (!s->acmd_on_line) {
+        return;
+    }
+    s->acmd_on_line = false;
+    sdhci_acmd_report(s, s->acmd_line_err);
+    if (s->cmd_waiting) {
+        s->cmd_waiting = false;
+        if (s->acmd_line_err) {
+            s->acmd12errsts |= TI_K3_ACMD_CMD_NOT_ISS;
+            s->prnsts &= ~SDHC_CMD_INHIBIT;
+            qemu_log_mask(LOG_GUEST_ERROR, "sdhci: CMD%u not issued after "
+                          "an Auto CMD12 error\n", s->cmdreg >> 8);
+        } else {
+            s->cmd_on_line = true;
+            timer_mod(s->cmd_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                      s->cmd_line_ns);
+        }
+    }
+    s->acmd_line_err = 0;
+    sdhci_update_irq(s);
+}
+
 static bool sdhci_can_issue_command(SDHCIState *s)
 {
     if (!SDHC_CLOCK_IS_ON(s->clkcon) ||
@@ -2370,6 +2451,10 @@ static inline void sdhci_reset_write(SDHCIState *s, uint8_t value)
         return;
     }
     if (value & SDHC_RESET_CMD) {
+        /* a command on the CMD line ("cmd-line-ns") is abandoned */
+        timer_del(s->cmd_timer);
+        s->cmd_on_line = false;
+        s->cmd_waiting = false;     /* one waiting for the Auto CMD12 too */
         s->prnsts &= ~(SDHC_CMD_INHIBIT | TI_K3_PRNSTS_NOT_ISS);
         s->norintsts &= ~SDHC_NIS_CMDCMP;
         if (s->ti_k3) {
@@ -2495,6 +2580,27 @@ sdhci_write(void *opaque, hwaddr offset, uint64_t val, unsigned size)
             value &= ~SDHC_TRNS_DMA;
         }
 
+        /*
+         * TI K3: a command is on the CMD line ("cmd-line-ns"), Command
+         * Inhibit (CMD) 1: software writes no new command then (TRM
+         * 12.3.6.4.1.7.1.1, sheets 159/160 PRESENTSTATE[0]).
+         * HW-VERIFY(mmc): a TRANSFER_MODE/COMMAND write while Command
+         * Inhibit (CMD) is 1 for a command on the line is ignored and the
+         * command on the line ends as sent; TI: says only that software
+         * must not write one then; check: U-Boot prompt on the EVM, MMCSD0
+         * idle after `mmc dev 0`, SD clock lowered to 400 kHz: `mw.l
+         * 0x04f80008 0x10000; mw.l 0x04f8000c 0x0d1a0000; mw.l 0x04f8000c
+         * 0x07000000; md.l 0x04f80010 1`: the model is right if the
+         * response is CMD13's card status (state tran) and `mmc read`
+         * still works (the card was not deselected)
+         */
+        if (s->cmd_on_line || s->cmd_waiting) {
+            qemu_log_mask(LOG_GUEST_ERROR, "sdhci: TRANSFER_MODE/COMMAND "
+                          "written while a command is on the CMD line: "
+                          "ignored\n");
+            break;
+        }
+
         /* TRNMOD writes are inhibited while Command Inhibit (DAT) is true */
         if (s->prnsts & SDHC_DATA_INHIBIT) {
             mask |= 0xffff;
@@ -2545,6 +2651,22 @@ sdhci_write(void *opaque, hwaddr offset, uint64_t val, unsigned size)
             break;
         }
 
+        if (s->acmd_on_line && !(s->cmdreg & SDHC_CMD_DATA_PRESENT)) {
+            /* a CMD_wo_DAT waits for the Auto CMD12 on the line */
+            s->cmd_waiting = true;
+            s->line_arg = s->argument;
+            s->prnsts |= SDHC_CMD_INHIBIT;
+            break;
+        }
+        if (s->ti_k3 && s->cmd_line_ns) {
+            /* the command takes cmd_line_ns on the CMD line */
+            s->cmd_on_line = true;
+            s->line_arg = s->argument;
+            s->prnsts |= SDHC_CMD_INHIBIT;
+            timer_mod(s->cmd_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                      s->cmd_line_ns);
+            break;
+        }
         sdhci_send_command(s);
         break;
     case  SDHC_BDATA:
@@ -2835,6 +2957,8 @@ void sdhci_initfn(SDHCIState *s)
     s->cq_ic_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, sdhci_cq_ic_expire, s);
     s->data_timeout_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
                                          sdhci_data_timeout_expire, s);
+    s->cmd_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, sdhci_cmd_line_done, s);
+    s->acmd_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, sdhci_acmd_line_done, s);
 
     s->io_ops = &sdhci_mmio_ops;
 }
@@ -2846,6 +2970,8 @@ void sdhci_uninitfn(SDHCIState *s)
     timer_free(s->cq_timer);
     timer_free(s->cq_ic_timer);
     timer_free(s->data_timeout_timer);
+    timer_free(s->cmd_timer);
+    timer_free(s->acmd_timer);
 
     g_free(s->fifo_buffer);
     s->fifo_buffer = NULL;
@@ -2976,6 +3102,31 @@ static const VMStateDescription sdhci_ti_k3_vmstate = {
     },
 };
 
+static bool sdhci_cmd_line_vmstate_needed(void *opaque)
+{
+    SDHCIState *s = opaque;
+
+    return s->cmd_on_line || s->acmd_on_line || s->cmd_waiting;
+}
+
+/* TI K3: a command on the CMD line ("cmd-line-ns") */
+static const VMStateDescription sdhci_cmd_line_vmstate = {
+    .name = "sdhci/cmd-line",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = sdhci_cmd_line_vmstate_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(cmd_on_line, SDHCIState),
+        VMSTATE_UINT32(line_arg, SDHCIState),
+        VMSTATE_TIMER_PTR(cmd_timer, SDHCIState),
+        VMSTATE_BOOL(acmd_on_line, SDHCIState),
+        VMSTATE_BOOL(cmd_waiting, SDHCIState),
+        VMSTATE_UINT16(acmd_line_err, SDHCIState),
+        VMSTATE_TIMER_PTR(acmd_timer, SDHCIState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static bool sdhci_gap_paused_vmstate_needed(void *opaque)
 {
     return ((SDHCIState *)opaque)->gap_paused;
@@ -3074,6 +3225,7 @@ const VMStateDescription sdhci_vmstate = {
         &sdhci_ti_k3_dma_vmstate,
         &sdhci_cqe_vmstate,
         &sdhci_data_timeout_vmstate,
+        &sdhci_cmd_line_vmstate,
         NULL
     },
 };
@@ -3141,6 +3293,9 @@ static void sdhci_sysbus_init(Object *obj)
                             "data-crc-error", 1);
     /* see SDHCIState.inject_error; settable at run time (qom-set) */
     object_property_add_uint32_ptr(obj, "inject-error", &s->inject_error,
+                                   OBJ_PROP_FLAG_READWRITE);
+    /* see SDHCIState.cmd_line_ns; settable at run time (qom-set) */
+    object_property_add_uint32_ptr(obj, "cmd-line-ns", &s->cmd_line_ns,
                                    OBJ_PROP_FLAG_READWRITE);
 }
 

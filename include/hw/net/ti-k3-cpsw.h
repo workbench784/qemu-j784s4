@@ -73,6 +73,14 @@ OBJECT_DECLARE_SIMPLE_TYPE(TIK3CpswState, TI_K3_CPSW)
 #define TI_K3_CPSW_MODE_2500BASEX   6   /* SGMII lane at 2.5 Gb/s */
 #define TI_K3_CPSW_MODE_NUM         7
 
+/*
+ * A boot ROM stand-in on the ports' wire (ti_k3_cpsw_set_rom_rx()): while
+ * set, every frame a port receives goes to it (port number from 1), none
+ * to the switch.
+ */
+typedef void (*TIK3CpswRomRx)(void *opaque, unsigned port,
+                              const uint8_t *buf, size_t size);
+
 typedef struct TIK3CpswPort {
     TIK3CpswState *cpsw;
     unsigned num;               /* port number, 1 .. num-ports */
@@ -329,13 +337,20 @@ struct TIK3CpswState {
      * frames waiting for the wire, a bit per port whose NIC queue waits.
      */
     bool line_rate;
+    TIK3CpswRomRx rom_rx;  /* ti_k3_cpsw_set_rom_rx(), NULL: none */
+    void *rom_rx_opaque;
     bool rx_short_frames;  /* "rx-short-frames": netdev frames under 60 are undersized */
+    bool rx_with_fcs;      /* "rx-with-fcs": netdev frames end in their FCS */
+    bool rx_bad_fcs;       /* the frame being received failed its FCS check */
+    uint32_t rx_fcs;       /* and the FCS it came with */
     QEMUTimer *pace_timer;
     int64_t pace_tx_free[TI_K3_CPSW_MAX_PORTS];
     int64_t pace_rx_free[TI_K3_CPSW_MAX_PORTS];
     GQueue pace_fifo[TI_K3_CPSW_MAX_PORTS];
     uint32_t pace_rx_wait;
     uint32_t pace_rx_late;      /* bit per port: its waiting frame flushed */
+    void *pace_pf[TI_K3_CPSW_MAX_PORTS];        /* IET: preemptable on wire */
+    int64_t pace_pf_xp[TI_K3_CPSW_MAX_PORTS];   /* IET: express cut ends */
     uint32_t pace_tx_queued;    /* read-only QOM "x-pace-tx-queued" */
     uint32_t pace_tx_stalls;    /* "x-pace-tx-stalls": UDMAP told to wait */
     uint32_t pace_rx_waits;     /* "x-pace-rx-waits": NIC told to wait */
@@ -378,5 +393,8 @@ void ti_k3_cpsw_set_rgmii_sel(DeviceState *dev,
  * (header ECC, protect CRC: TRM SPRUJ52E 12.2.2.3.6.12).
  */
 void ti_k3_cpsw_set_ecc_aggr(DeviceState *dev, struct TIK3SafetyState *agg);
+void ti_k3_cpsw_set_rom_rx(DeviceState *dev, TIK3CpswRomRx cb, void *opaque);
+void ti_k3_cpsw_rom_send(DeviceState *dev, unsigned port,
+                         const uint8_t *buf, size_t size);
 
 #endif /* HW_NET_TI_K3_CPSW_H */

@@ -119,6 +119,9 @@ typedef struct TIBcdmaRxChan {
     uint32_t reload;
     uint32_t reload_idx;
     uint32_t trig_cnt[3];
+    uint64_t tr_done;
+    uint64_t tr_allow[2];
+    uint32_t tr_resp;
 } TIBcdmaRxChan;
 
 typedef struct TIBcdmaRegion {
@@ -208,6 +211,13 @@ bool ti_bcdma_csi_ch_cfg(TIJ784S4BcdmaCsiState *s, bool rx, uint32_t ch,
  * (@rx, @ch); -1 if @index is not one of the BCDMA's events.
  */
 int ti_bcdma_csi_event_slot(uint32_t index, bool *rx, uint32_t *ch);
+
+/*
+ * Trigger event @index (0-95) of the BCDMA's trigger range: global
+ * trigger @index & 1 of channel @index >> 1 (Tx 0-15, then Rx); false
+ * if there is no such channel.
+ */
+bool ti_bcdma_csi_trigger_event(TIJ784S4BcdmaCsiState *s, uint32_t index);
 
 /*
  * The DMSC mapped (or, with 0xffff, unmapped) event slot @slot to global

@@ -1495,6 +1495,128 @@ static void test_secmmr_dbg_pmstat_mcu(void)
     secmmr_dbg_pmstat(1, SECMMR_MCU, SECMMR_DBG_MCU, 1);
 }
 
+/*
+ * R5F debug resources (TRM 13.5.1: eight hardware breakpoints, six
+ * watchpoints), in monitor mode (DBGDSCR MDBGen) as the core sees them.
+ * The code at BV + 0x40, r0 = DDR_OUT, r4/r5 the resume point and result
+ * slot of each step (undefined: 3, prefetch abort: 2, data abort: 4, ran
+ * on: 1): [+0] = DBGDIDR; [+4] DBGBVR8 and [+8] DBGWVR6 written (absent:
+ * undefined); [+12] breakpoint 7 on the next instruction; [+16] watchpoint
+ * 5 on a word store to [+0x20] (the store does not happen); [+0x24] =
+ * 0xd0e; then a loop.
+ */
+#define BPWP_BV             DBG_BV
+#define BPWP_CODE           (BPWP_BV + 0x40)
+
+static void test_r5_dbg_bkpt_wpt(void)
+{
+    static const uint32_t vec[] = {
+        /* only these 32 bytes are the vectors: literals in svc/irq/fiq */
+        0xe59ff000,             /* reset: ldr pc, [pc, #0] -> 0x08 */
+        0xe59ff008,             /* undefined: -> 0x14 */
+        BPWP_CODE,
+        0xe59ff004,             /* prefetch abort: -> 0x18 */
+        0xe59ff004,             /* data abort: -> 0x1c */
+        BPWP_CODE + 0x9c, BPWP_CODE + 0xac, BPWP_CODE + 0xbc,
+    };
+    static const uint32_t code[] = {
+        0xe59f00c4,         /* ldr r0, =DDR_OUT */
+        0xe28f4008,         /* adr r4, s0 */
+        0xe3a05000,         /* mov r5, #0 */
+        0xee102e10,         /* mrc p14, 0, r2, c0, c0, 0  DBGDIDR */
+        0xe5802000,         /* str r2, [r0] */
+        0xe3a02902,         /* mov r2, #0x8000  MDBGen */
+        0xee002e52,         /* mcr p14, 0, r2, c0, c2, 2  DBGDSCRext */
+        0xe28f400c,         /* adr r4, s1 */
+        0xe3a05004,         /* mov r5, #4 */
+        0xee002e98,         /* mcr p14, 0, r2, c0, c8, 4  DBGBVR8 */
+        0xe3a02001,         /* mov r2, #1 */
+        0xe7802005,         /* str r2, [r0, r5] */
+        0xe28f400c,         /* adr r4, s2 */
+        0xe3a05008,         /* mov r5, #8 */
+        0xee002ed6,         /* mcr p14, 0, r2, c0, c6, 6  DBGWVR6 */
+        0xe3a02001,         /* mov r2, #1 */
+        0xe7802005,         /* str r2, [r0, r5] */
+        0xe28f401c,         /* adr r4, s3 */
+        0xe3a0500c,         /* mov r5, #12 */
+        0xe28f200c,         /* adr r2, bp */
+        0xee002e97,         /* mcr p14, 0, r2, c0, c7, 4  DBGBVR7 */
+        0xe59f2074,         /* ldr r2, =0x1e7  E, PMC 11, BAS 1111 */
+        0xee002eb7,         /* mcr p14, 0, r2, c0, c7, 5  DBGBCR7 */
+        0xf57ff06f,         /* isb */
+        0xe3a02001,         /* bp: mov r2, #1 */
+        0xe7802005,         /* str r2, [r0, r5] */
+        0xe28f4020,         /* adr r4, s4 */
+        0xe3a05010,         /* mov r5, #16 */
+        0xe2802020,         /* add r2, r0, #0x20 */
+        0xee002ed5,         /* mcr p14, 0, r2, c0, c5, 6  DBGWVR5 */
+        0xe59f2054,         /* ldr r2, =0x1f7  E, PAC 11, LSC store, BAS 1111 */
+        0xee002ef5,         /* mcr p14, 0, r2, c0, c5, 7  DBGWCR5 */
+        0xf57ff06f,         /* isb */
+        0xe3a02001,         /* mov r2, #1 */
+        0xe5802020,         /* str r2, [r0, #0x20]  (watched) */
+        0xe7802005,         /* str r2, [r0, r5] */
+        0xe59f2040,         /* ldr r2, =0xd0e */
+        0xe5802024,         /* str r2, [r0, #0x24] */
+        0xeafffffe,         /* b . */
+        0xe3a02003,         /* und: mov r2, #3 */
+        0xe7802005,         /* str r2, [r0, r5] */
+        0xf1020013,         /* cps #0x13  (SVC) */
+        0xe1a0f004,         /* mov pc, r4 */
+        0xe3a02002,         /* pabt: mov r2, #2 */
+        0xe7802005,         /* str r2, [r0, r5] */
+        0xf1020013,         /* cps #0x13 */
+        0xe1a0f004,         /* mov pc, r4 */
+        0xe3a02004,         /* dabt: mov r2, #4 */
+        0xe7802005,         /* str r2, [r0, r5] */
+        0xf1020013,         /* cps #0x13 */
+        0xe1a0f004,         /* mov pc, r4 */
+        (uint32_t)DDR_OUT,
+        0x1e7,
+        0x1f7,
+        0xd0e,
+    };
+    static const uint32_t want[] = { 3, 3, 2, 4 };
+    QTestState *qts = start();
+    const R5 *r = &r5s[1];
+    uint32_t didr;
+
+    for (int i = 0; i < ARRAY_SIZE(vec); i++) {
+        qtest_writel(qts, BPWP_BV + 4 * i, vec[i]);
+    }
+    for (int i = 0; i < ARRAY_SIZE(code); i++) {
+        qtest_writel(qts, BPWP_CODE + 4 * i, code[i]);
+    }
+    for (int i = 0; i < 10; i++) {
+        qtest_writel(qts, DDR_OUT + 4 * i, 0);
+    }
+    g_assert_true(proc_msg(qts, PROC_REQUEST, r->proc));
+    g_assert_true(set_ctrl(qts, r->proc, R5_CTRL_HALT, 0));
+    g_assert_true(set_config_flags(qts, r->proc, BPWP_BV, 0, 0x3000));
+    g_assert_true(set_device(qts, r->dev, DEV_ON));
+    g_assert_true(set_resets(qts, r->dev, 0));
+    g_assert_true(set_ctrl(qts, r->proc, 0, R5_CTRL_HALT));
+    if (!poll_word(qts, DDR_OUT + 0x24, 0xd0e)) {
+        for (int i = 0; i < 10; i++) {
+            fprintf(stderr, "out[%d] = 0x%08x\n", i,
+                    qtest_readl(qts, DDR_OUT + 4 * i));
+        }
+        g_assert_not_reached();
+    }
+
+    didr = qtest_readl(qts, DDR_OUT);
+    g_assert_cmphex(didr >> 28, ==, 5);             /* WRPs: six */
+    g_assert_cmphex((didr >> 24) & 0xf, ==, 7);     /* BRPs: eight */
+    g_assert_cmphex((didr >> 16) & 0xf, ==, 3);     /* v7 Debug */
+    for (int i = 0; i < ARRAY_SIZE(want); i++) {
+        g_assert_cmphex(qtest_readl(qts, DDR_OUT + 4 + 4 * i), ==, want[i]);
+    }
+    /* the watched store did not happen */
+    g_assert_cmphex(qtest_readl(qts, DDR_OUT + 0x20), ==, 0);
+    g_assert_true(proc_msg(qts, PROC_RELEASE, r->proc));
+    qtest_quit(qts);
+}
+
 /* ARM: r1 = 0; loop: [DDR_OUT + 4 * slot] = ++r1 */
 static void put_counter(QTestState *qts, uint64_t at, int slot)
 {
@@ -2427,6 +2549,7 @@ int main(int argc, char **argv)
                        test_secmmr_dbg_pmstat);
         qtest_add_func("/j784s4-evm/r5/secmmr-dbg-pmstat-mcu",
                        test_secmmr_dbg_pmstat_mcu);
+        qtest_add_func("/j784s4-evm/r5/dbg-bkpt-wpt", test_r5_dbg_bkpt_wpt);
         qtest_add_func("/j784s4-evm/r5/lockstep", test_lockstep);
         qtest_add_func("/j784s4-evm/r5/lockstep-ccm-selftest",
                        test_lockstep_ccm_selftest);

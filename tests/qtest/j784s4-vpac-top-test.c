@@ -214,6 +214,32 @@ static void test_hw_enable(void)
     qtest_quit(q);
 }
 
+/*
+ * HTS_EVENT_GENk = hwa_eop[2] (bus index 11 + 2): the LDC scheduler's end
+ * of pipe starts pipeline 1 when the LDC frame is done; hwa_eop[4] (MSC0,
+ * index 15) never fires while only LDC runs, so pipeline 2 stays idle.
+ */
+static void test_hw_enable_hwa_eop(void)
+{
+    QTestState *q = start();
+
+    ldc_pipeline(q, 0);
+    wr(q, VPAC0, EVENT_GEN(0), 13);
+    wr(q, VPAC0, EVENT_GEN(1), 15);
+    wr(q, VPAC0, PIPE_CTL(1), BIT(1));                  /* HW_EN, gen 0 */
+    wr(q, VPAC0, PIPE_CTL(2), BIT(1) | (1 << 2));       /* HW_EN, gen 1 */
+    wr(q, VPAC0, PIPE_CTL(0), 1);
+    g_assert_cmphex(rd(q, VPAC0, PIPE_CTL(1)), ==, 0x2);   /* not yet */
+    qtest_clock_step(q, 50000);
+    g_assert_cmphex(rd(q, VPAC0, PIPE_CTL(0)), ==, 1);     /* mid-frame */
+    g_assert_cmphex(rd(q, VPAC0, PIPE_CTL(1)), ==, 0x2);
+    qtest_clock_step(q, 100000);                        /* frame 100 us */
+    g_assert_cmphex(rd(q, VPAC0, PIPE_CTL(0)), ==, 0);
+    g_assert_cmphex(rd(q, VPAC0, PIPE_CTL(1)), ==, 0x3);   /* hwa_eop[2] */
+    g_assert_cmphex(rd(q, VPAC0, PIPE_CTL(2)), ==, 0x6);   /* no MSC eop */
+    qtest_quit(q);
+}
+
 /* Every HTS_EVENT_GENk, every pipeline 1-6: hwa_init[2] starts it */
 static void test_hw_enable_all(void)
 {
@@ -311,6 +337,8 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-vpac-top/intd-vector", test_intd_vector);
     qtest_add_func("/j784s4-vpac-top/hw-enable", test_hw_enable);
     qtest_add_func("/j784s4-vpac-top/hw-enable-all", test_hw_enable_all);
+    qtest_add_func("/j784s4-vpac-top/hw-enable-hwa-eop",
+                   test_hw_enable_hwa_eop);
     qtest_add_func("/j784s4-vpac-top/dbg-halt", test_dbg_halt);
     qtest_add_func("/j784s4-vpac-top/dbg-halt-viss", test_dbg_halt_viss);
     return g_test_run();

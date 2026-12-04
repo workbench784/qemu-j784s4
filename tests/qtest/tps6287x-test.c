@@ -85,6 +85,16 @@ static void qom_set_int(QTestState *q, const char *path, const char *prop,
                              path, prop, v);
 }
 
+static bool qom_bool(QTestState *q, const char *path, const char *prop)
+{
+    QDict *r = qtest_qmp(q, "{'execute':'qom-get','arguments':{"
+                         "'path':%s,'property':%s}}", path, prop);
+    bool v = qdict_get_bool(r, "return");
+
+    qobject_unref(r);
+    return v;
+}
+
 static uint32_t uv(QTestState *q, const char *path)
 {
     return qom_int(q, path, "microvolt");
@@ -484,6 +494,146 @@ static void test_reset_bit(void)
     qtest_quit(q);
 }
 
+/* True if a write to @addr is not acknowledged */
+static bool reg_nack(QTestState *q, uint8_t addr, uint8_t reg)
+{
+    bool nack;
+
+    qtest_writew(q, I2C_BASE + I2C_SA, addr);
+    qtest_writew(q, I2C_BASE + I2C_CNT, 1);
+    qtest_writew(q, I2C_BASE + I2C_CON, 0x8603);    /* EN MST TRX STT STP */
+    qtest_writew(q, I2C_BASE + I2C_DATA, reg);
+    nack = qtest_readw(q, I2C_BASE + I2C_STAT) & 2;
+    return nack;
+}
+
+/*
+ * SLVSGC5E 6.5, 7.4.1-7.4.4: UVLO and OVLO with their hysteresis, the
+ * registers kept in UVLO, lost below the 1.4 V POR, td(EN)1 after it
+ */
+static void test_vin(void)
+{
+    QTestState *q = init();
+
+    g_assert_cmpuint(qom_int(q, P72, "vin-mv"), ==, 3300);
+    reg_wr(q, R72, CONTROL3, 0x02);                 /* SINGLE, kept */
+    g_assert_cmphex(reg_rd(q, R72, STATUS), ==, 0x02);
+    g_assert_cmphex(reg_rd(q, R72, STATUS), ==, 0x00);  /* regulating */
+
+    /* UVLO: off below 2.5 V, on again only above 2.6 V */
+    qom_set_int(q, P72, "vin-mv", 2550);
+    g_assert_cmpuint(uv(q, P72), ==, 750000);
+    g_assert_cmphex(reg_rd(q, R72, STATUS), ==, 0x00);
+    qom_set_int(q, P72, "vin-mv", 2450);
+    g_assert_false(qtest_get_irq(q, 0));
+    g_assert_cmpuint(uv(q, P72), ==, 0);
+    qom_set_int(q, P72, "vin-mv", 2550);
+    g_assert_cmpuint(uv(q, P72), ==, 0);
+    /* back from UVLO without a POR: a new soft start, no td(EN)1 */
+    qom_set_int(q, P72, "vin-mv", 2650);
+    g_assert_cmpuint(uv(q, P72), ==, 750000);
+    qtest_clock_step(q, TD_RAMP_1MS - 1);
+    g_assert_false(qtest_get_irq(q, 0));
+    qtest_clock_step(q, 1);
+    g_assert_true(qtest_get_irq(q, 0));
+    g_assert_cmphex(reg_rd(q, R72, CONTROL3), ==, 0x02);
+    g_assert_cmphex(reg_rd(q, R72, STATUS), ==, 0x02);  /* PBUV latched */
+    g_assert_cmphex(reg_rd(q, R72, STATUS), ==, 0x00);
+
+    /* OVLO: off above 6.3 V, on again only below 6.2 V */
+    qom_set_int(q, P72, "vin-mv", 6250);
+    g_assert_true(qtest_get_irq(q, 0));
+    qom_set_int(q, P72, "vin-mv", 6350);
+    g_assert_false(qtest_get_irq(q, 0));
+    g_assert_cmpuint(uv(q, P72), ==, 0);
+    qom_set_int(q, P72, "vin-mv", 6250);
+    g_assert_cmpuint(uv(q, P72), ==, 0);
+    g_assert_cmphex(reg_rd(q, R72, CONTROL3), ==, 0x02);  /* I2C still up */
+    qom_set_int(q, P72, "vin-mv", 6150);
+    qtest_clock_step(q, TD_RAMP_1MS);
+    g_assert_true(qtest_get_irq(q, 0));
+    g_assert_cmpuint(uv(q, P72), ==, 750000);
+
+    /* below POR: reset values, td(EN)1 (175 us) + td(RAMP) to PG */
+    qom_set_int(q, P72, "vin-mv", 1300);
+    g_assert_false(qtest_get_irq(q, 0));
+    qom_set_int(q, P72, "vin-mv", 3300);
+    qtest_clock_step(q, 175 * SCALE_US + TD_RAMP_1MS - 1);
+    g_assert_false(qtest_get_irq(q, 0));
+    qtest_clock_step(q, 1);
+    g_assert_true(qtest_get_irq(q, 0));
+    g_assert_cmphex(reg_rd(q, R72, CONTROL3), ==, 0x00);
+    g_assert_cmphex(reg_rd(q, R72, CONTROL1), ==, 0x2a);
+
+    /* no acknowledge in UVLO */
+    qom_set_int(q, P72, "vin-mv", 2400);
+    g_assert_true(reg_nack(q, R72, STATUS));
+    qtest_quit(q);
+}
+
+/*
+ * 7.3.10: output discharge (DISCHEN, reset 1) while off by EN, SWEN,
+ * thermal shutdown, UVLO, OVLO, only once on since POR; 7.3.3 / Table 8-6:
+ * EN pulled low during initialization and, with SINGLE = 0, at faults.
+ */
+static void test_discharge(void)
+{
+    QTestState *q = init();
+
+    g_assert_cmphex(reg_rd(q, R72, CONTROL1), ==, 0x2a);    /* DISCHEN */
+    g_assert_false(qom_bool(q, P72, "discharging"));        /* on */
+    g_assert_false(qom_bool(q, P72, "en-pulldown"));
+
+    reg_wr(q, R72, CONTROL1, 0x0a);                 /* SWEN 0 */
+    g_assert_cmpuint(uv(q, P72), ==, 0);
+    g_assert_true(qom_bool(q, P72, "discharging"));
+    reg_wr(q, R72, CONTROL1, 0x02);                 /* DISCHEN 0 too */
+    g_assert_false(qom_bool(q, P72, "discharging"));
+    reg_wr(q, R72, CONTROL1, 0x2a);                 /* on again */
+    g_assert_false(qom_bool(q, P72, "discharging"));
+
+    /* thermal shutdown: discharge, EN pulled low with SINGLE = 0 only */
+    qom_set_int(q, P72, "temperature", 175);
+    g_assert_true(qom_bool(q, P72, "discharging"));
+    g_assert_true(qom_bool(q, P72, "en-pulldown"));
+    reg_wr(q, R72, CONTROL3, 0x02);                 /* SINGLE */
+    g_assert_false(qom_bool(q, P72, "en-pulldown"));
+    reg_wr(q, R72, CONTROL3, 0x00);
+    qom_set_int(q, P72, "temperature", 25);
+    g_assert_false(qom_bool(q, P72, "discharging"));
+    g_assert_false(qom_bool(q, P72, "en-pulldown"));
+
+    /* OVLO and UVLO: the same */
+    qom_set_int(q, P72, "vin-mv", 6400);
+    g_assert_true(qom_bool(q, P72, "discharging"));
+    g_assert_true(qom_bool(q, P72, "en-pulldown"));
+    qom_set_int(q, P72, "vin-mv", 3300);
+    g_assert_false(qom_bool(q, P72, "en-pulldown"));
+    qom_set_int(q, P72, "vin-mv", 2400);
+    g_assert_true(qom_bool(q, P72, "discharging"));
+    g_assert_true(qom_bool(q, P72, "en-pulldown"));
+
+    /* below POR: nothing; back up: EN low through td(EN)1, no discharge
+     * until the device has been on once */
+    qom_set_int(q, P72, "vin-mv", 1300);
+    g_assert_false(qom_bool(q, P72, "discharging"));
+    g_assert_false(qom_bool(q, P72, "en-pulldown"));
+    qom_set_int(q, P72, "vin-mv", 2000);            /* UVLO from POR */
+    g_assert_true(qom_bool(q, P72, "en-pulldown"));
+    g_assert_false(qom_bool(q, P72, "discharging"));
+    qom_set_int(q, P72, "vin-mv", 3300);
+    g_assert_true(qom_bool(q, P72, "en-pulldown"));
+    qtest_clock_step(q, 175 * SCALE_US - 1);
+    g_assert_true(qom_bool(q, P72, "en-pulldown"));
+    qtest_clock_step(q, 1);
+    g_assert_false(qom_bool(q, P72, "en-pulldown"));
+    qtest_clock_step(q, TD_RAMP_1MS);
+    g_assert_true(qtest_get_irq(q, 0));             /* on again */
+    reg_wr(q, R72, CONTROL1, 0x0a);                 /* SWEN 0 */
+    g_assert_true(qom_bool(q, P72, "discharging"));
+    qtest_quit(q);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -495,6 +645,8 @@ int main(int argc, char **argv)
     qtest_add_func("/tps6287x/power-bad", test_power_bad);
     qtest_add_func("/tps6287x/reset-bit", test_reset_bit);
     qtest_add_func("/tps6287x/pg-deglitch", test_pg_deglitch);
+    qtest_add_func("/tps6287x/vin", test_vin);
+    qtest_add_func("/tps6287x/discharge", test_discharge);
     qtest_add_func("/tps6287x/dvs", test_dvs);
     return g_test_run();
 }

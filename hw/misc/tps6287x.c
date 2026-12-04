@@ -73,6 +73,18 @@
  *    the PG window by a board fault (PBUV / PBOV, PG low, 7.3.14.1).
  *  - Read-only QOM properties: "microvolt" (the output voltage the
  *    converter regulates to, 0 when not switching), "rated-current-ma".
+ *  - Output discharge (7.3.10): read-only QOM property "discharging",
+ *    true while DISCHEN = 1 and the converter is off by EN low, SWEN 0,
+ *    thermal shutdown, UVLO or OVLO, once it has been on since the last
+ *    POR ("not available until the user has enabled the device at least
+ *    once after power up"); "microvolt" reads 0 when off either way (no
+ *    output capacitance in the model).
+ *  - EN pull-down (7.3.3, 7.3.11, Table 8-6 SINGLE): read-only QOM
+ *    property "en-pulldown", true while the device pulls its EN pin low:
+ *    during initialization (td(EN)1 after VIN rises from POR) and, with
+ *    SINGLE = 0, while thermal shutdown, UVLO or OVLO lasts. The model
+ *    does not feed it back to its own "en" input: the board's EN net is
+ *    the board's.
  *  - GPIO in "en": the EN pin; its level before anything drives it is
  *    property "en-level" (default high: EN pulled up, as on TI's EVM).
  *
@@ -87,15 +99,26 @@
  * voltage. With PGBLNKDVS = 1, PG is high (high impedance) for the ramp
  * (7.3.14.1, Table 8-6); the STATUS flags still latch.
  *
- * Not modelled: VIN (UVLO, OVLO, the 1.4 V register reset), the PG
+ * VIN (property "vin-mv", default 3300: a choice, the board's input rail
+ * is not modelled): below the POR threshold (1.4 V, 7.4.1) no function is
+ * there and the registers lose their content (reset values once VIN is
+ * back); between POR and UVLO (V_IT- 2.5 V falling, V_IT+ 2.6 V rising,
+ * 6.5) the converter is off and I2C does not acknowledge, the registers
+ * kept (7.4.2); above OVLO (V_IT+ 6.3 V rising, V_IT- 6.2 V falling) the
+ * converter is off (7.4.3). Rising above UVLO after a POR, the device
+ * initializes for td(EN)1 = 175 us (I2C silent) and starts up after it;
+ * back from UVLO without a POR, or from OVLO, a new soft start begins at
+ * once (7.4.3: no new initialization).
+ *
+ * Not modelled: the PG
  * deglitch on the falling edges of EN, SWEN, thermal shutdown, hiccup and
  * RESET (PG falls at once there, see HW-VERIFY at tps6287x_update()), the
- * EN pin's open-drain pull-down (SINGLE = 0, at faults) and the I2C
- * silence for td(EN)2 after RESET, MODE/SYNC, FSEL, SSC, output discharge
- * (DISCHEN), stacked operation (SYNC_OUT, PG as an input), the variants
- * with I2C addresses outside Table 7-5 (Q1 Y6, Y7, Y9) and those without
- * I2C (N0-N3). SSCEN, FPWMEN,
- * DISCHEN and SINGLE are stored only.
+ * I2C silence for td(EN)2 after RESET, MODE/SYNC, FSEL, SSC, the output
+ * discharge's current and ramp-down (6.5 I(DIS), R(DIS)), stacked
+ * operation (SYNC_OUT, PG as an input), the variants with I2C addresses
+ * outside Table 7-5 (Q1 Y6, Y7, Y9) and those without I2C (N0-N3).
+ * SSCEN and FPWMEN are stored only (no switching in the model: spread
+ * spectrum and forced PWM change nothing it shows).
  */
 
 #include "qemu/osdep.h"
@@ -118,6 +141,8 @@ enum { R_VSET, R_CONTROL1, R_CONTROL2, R_CONTROL3, R_STATUS, R_NUM };
 #define CONTROL1_RESET_BIT  0x80
 #define CONTROL1_SWEN       0x20
 #define CONTROL1_HICCUPEN   0x04
+#define CONTROL1_DISCHEN    0x08
+#define CONTROL3_SINGLE     0x02
 #define CONTROL3_PGBLNKDVS  0x01
 #define CONTROL2_RESET_VAL  0x09        /* VRANGE 10b, SSTIME 01b */
 #define STATUS_RESET_VAL    0x02
@@ -131,6 +156,12 @@ enum { R_VSET, R_CONTROL1, R_CONTROL2, R_CONTROL3, R_STATUS, R_NUM };
 
 /* SLVSGC5E 6.5 */
 #define TD_EN2_NS   (100 * SCALE_US)    /* EN high to switching, VIN up */
+#define TD_EN1_NS   (175 * SCALE_US)    /* td(EN)1: initialization after POR */
+#define VIN_POR_MV      1400            /* 7.4.1, 6.5 */
+#define VIN_UVLO_RISE   2600            /* 6.5 V_IT+ (UVLO), typical */
+#define VIN_UVLO_FALL   2500            /* 6.5 V_IT- (UVLO), typical */
+#define VIN_OVLO_RISE   6300            /* 6.5 V_IT+ (OVLO), typical */
+#define VIN_OVLO_FALL   6200            /* 6.5 V_IT- (OVLO), typical */
 #define TD_PG_NS    (40 * SCALE_US)     /* td(PG): PG falling-edge deglitch */
 #define TW_RISE     150                 /* degC, hysteresis 20 */
 #define TW_FALL     130
@@ -196,6 +227,7 @@ struct TPS6287xState {
     uint8_t status;         /* STATUS flags latched since the last read */
     bool en;                /* EN pin level */
     bool on;                /* switching (7.4.4 on mode) */
+    bool was_on;            /* on at least once since the last POR */
     bool soft_start;        /* from switching on to PG's rising edge */
     uint8_t ss_vset, ss_range;  /* the target of this soft start */
     bool tw_hot, tsd_hot;   /* the thermal comparators, with hysteresis */
@@ -203,6 +235,10 @@ struct TPS6287xState {
     int32_t temperature;
     uint32_t load_ma;
     bool out_uv, out_ov;
+    uint32_t vin_mv;        /* VIN pin, mV */
+    bool uvlo, ovlo;        /* the VIN comparators, with hysteresis */
+    bool por_init;          /* POR seen, initialization not yet run */
+    int64_t init_end_ns;    /* td(EN)1 ends: I2C silent until then */
     QEMUTimer *ss_timer;
     QEMUTimer *pg_timer;    /* td(PG): a window fault not yet on the pin */
     bool dvs;               /* a DVS ramp is under way */
@@ -325,7 +361,8 @@ static bool tps6287x_pg(TPS6287xState *s)
 
 static bool tps6287x_want_on(TPS6287xState *s)
 {
-    return s->en && (s->regs[R_CONTROL1] & CONTROL1_SWEN) && !s->tsd_hot;
+    return s->en && (s->regs[R_CONTROL1] & CONTROL1_SWEN) && !s->tsd_hot &&
+           !s->uvlo && !s->ovlo;
 }
 
 static void tps6287x_set_pg(TPS6287xState *s, bool pg)
@@ -368,6 +405,7 @@ static void tps6287x_update(TPS6287xState *s, int64_t delay_ns)
         timer_del(s->ss_timer);
         tps6287x_dvs_stop(s);
     }
+    s->was_on |= s->on;
     s->status |= tps6287x_conditions(s);
     pg = tps6287x_pg(s);
     /*
@@ -426,10 +464,21 @@ static void tps6287x_set_en(void *opaque, int n, int level)
     tps6287x_update(s, TD_EN2_NS);
 }
 
+/* 7.4.1-7.4.3: I2C only from standby on, after initialization */
+static bool tps6287x_i2c_up(TPS6287xState *s)
+{
+    return !s->uvlo &&
+           qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >= s->init_end_ns;
+}
+
 static int tps6287x_event(I2CSlave *i2c, enum i2c_event event)
 {
     TPS6287xState *s = TPS6287X(i2c);
 
+    if ((event == I2C_START_SEND || event == I2C_START_RECV) &&
+        !tps6287x_i2c_up(s)) {
+        return -1;      /* no acknowledge */
+    }
     if (event == I2C_START_SEND) {
         s->have_ptr = false;
     }
@@ -503,6 +552,34 @@ static int tps6287x_send(I2CSlave *i2c, uint8_t data)
     return 0;
 }
 
+/* 7.3.10: the output discharge is on */
+static bool tps6287x_get_discharging(Object *obj, Error **errp)
+{
+    TPS6287xState *s = TPS6287X(obj);
+
+    return (s->regs[R_CONTROL1] & CONTROL1_DISCHEN) && s->was_on && !s->on;
+}
+
+/*
+ * 7.3.3: the device pulls EN low while it initializes and, with SINGLE = 0,
+ * at a fault.
+ * HW-VERIFY(tps6287x): the faults that pull EN low are thermal shutdown, UVLO and OVLO, not current limit or hiccup, and UVLO entered from POR pulls it too; TI: SLVSGC5E 7.3.3 says "a fault, such as thermal shutdown or overvoltage lockout", 7.3.11 adds UVLO, Table 7-9 lists stack-wide faults without naming hiccup; check: on a board with SINGLE = 0 and EN pulled up through 10 kOhm, load the output past ILIM with HICCUPEN = 1 and scope EN: it must stay high
+ */
+static bool tps6287x_get_en_pulldown(Object *obj, Error **errp)
+{
+    TPS6287xState *s = TPS6287X(obj);
+    bool fault = s->tsd_hot || s->uvlo || s->ovlo;
+
+    if (s->vin_mv < VIN_POR_MV) {
+        return false;                   /* 7.4.1: no function in POR */
+    }
+    if (s->por_init ||
+        qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) < s->init_end_ns) {
+        return true;
+    }
+    return fault && !(s->regs[R_CONTROL3] & CONTROL3_SINGLE);
+}
+
 static void tps6287x_get_uv(Object *obj, Visitor *v, const char *name,
                             void *opaque, Error **errp)
 {
@@ -547,6 +624,54 @@ static void tps6287x_set_temp(Object *obj, Visitor *v, const char *name,
     }
     /* back from thermal shutdown: a new soft start, no enable delay */
     tps6287x_update(s, 0);
+}
+
+static void tps6287x_get_vin(Object *obj, Visitor *v, const char *name,
+                             void *opaque, Error **errp)
+{
+    visit_type_uint32(v, name, &TPS6287X(obj)->vin_mv, errp);
+}
+
+/*
+ * HW-VERIFY(tps6287x): the UVLO and OVLO comparators switch at the typical V_IT+ / V_IT- of 6.5 and the POR at 1.4 V on both edges; TI: SLVSGC5E 6.5 gives UVLO 2.6 V rising / 2.5 V falling, OVLO 6.3 V rising / 6.2 V falling (typical, 0.1 V either way), 7.4.1 the POR at 1.4 V typical as a negative-going threshold only; check: on a board sweep VIN slowly with a lab supply and scope PG and the output
+ * HW-VERIFY(tps6287x): I2C does not acknowledge in UVLO mode, entered from POR or from standby; TI: SLVSGC5E 7.4.2 says no function is available when UVLO is entered from POR and only output discharge when entered from standby, 7.4.3 lists I2C among standby's functions; check: on a board lower VIN to 2.4 V and address the device: NACK if the model is right
+ */
+static void tps6287x_set_vin(Object *obj, Visitor *v, const char *name,
+                             void *opaque, Error **errp)
+{
+    TPS6287xState *s = TPS6287X(obj);
+    int64_t delay = 0;
+    uint32_t mv;
+
+    if (!visit_type_uint32(v, name, &mv, errp)) {
+        return;
+    }
+    s->vin_mv = mv;
+    if (mv < VIN_POR_MV && !s->por_init) {
+        /* 7.4.1: register content lost; the reset values once VIN is back */
+        s->por_init = true;
+        s->was_on = false;
+        tps6287x_load_defaults(s);
+        s->have_ptr = false;
+    }
+    if (mv > VIN_OVLO_RISE) {
+        s->ovlo = true;
+    } else if (mv < VIN_OVLO_FALL) {
+        s->ovlo = false;
+    }
+    if (mv < VIN_UVLO_FALL) {
+        s->uvlo = true;
+    } else if (mv > VIN_UVLO_RISE && s->uvlo) {
+        s->uvlo = false;
+        if (s->por_init) {
+            /* 7.4.3: initialization for td(EN)1, then the start-up */
+            s->por_init = false;
+            s->init_end_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                             TD_EN1_NS;
+            delay = TD_EN1_NS;
+        }
+    }
+    tps6287x_update(s, delay);
 }
 
 static void tps6287x_get_load(Object *obj, Visitor *v, const char *name,
@@ -621,8 +746,8 @@ static void tps6287x_realize(DeviceState *dev, Error **errp)
 
 /*
  * The registers reset when VIN falls below 1.4 V, not by EN (7.5.4,
- * 7.3.3): here on every QEMU reset (the board's supplies are not
- * modelled: a choice).
+ * 7.3.3): here on every QEMU reset too (a choice: the board's supplies
+ * are not modelled), and by "vin-mv" below 1.4 V.
  * HW-VERIFY(tps6287x): at a machine reset the converter is already up and regulating (no soft start: PG high, "microvolt" the start-up voltage) if EN is high, with STATUS 0x02 (PBUV from power-up) until read; TI: SLVSGC5E 7.3.4 gives the start-up from VIN (td(EN)1 175 us + td(RAMP)), which on a board ends before the SoC leaves reset; check: on the board read register 0x04 twice from the first software that runs: 0x02 then 0x00
  */
 static void tps6287x_reset_hold(Object *obj, ResetType type)
@@ -632,11 +757,13 @@ static void tps6287x_reset_hold(Object *obj, ResetType type)
     tps6287x_load_defaults(s);
     s->ptr = 0;
     s->have_ptr = false;
+    s->init_end_ns = 0;
     timer_del(s->ss_timer);
     timer_del(s->pg_timer);
     tps6287x_dvs_stop(s);
     s->soft_start = false;
     s->on = tps6287x_want_on(s);
+    s->was_on = s->on;
     s->status |= tps6287x_conditions(s);
     s->pg = tps6287x_pg(s);
 }
@@ -650,8 +777,8 @@ static void tps6287x_reset_exit(Object *obj, ResetType type)
 
 static const VMStateDescription vmstate_tps6287x = {
     .name = TYPE_TPS6287X,
-    .version_id = 3,
-    .minimum_version_id = 3,
+    .version_id = 5,
+    .minimum_version_id = 5,
     .fields = (const VMStateField[]) {
         VMSTATE_I2C_SLAVE(parent_obj, TPS6287xState),
         VMSTATE_UINT8_ARRAY(regs, TPS6287xState, R_NUM),
@@ -671,6 +798,12 @@ static const VMStateDescription vmstate_tps6287x = {
         VMSTATE_UINT32(load_ma, TPS6287xState),
         VMSTATE_BOOL(out_uv, TPS6287xState),
         VMSTATE_BOOL(out_ov, TPS6287xState),
+        VMSTATE_UINT32(vin_mv, TPS6287xState),
+        VMSTATE_BOOL(uvlo, TPS6287xState),
+        VMSTATE_BOOL(ovlo, TPS6287xState),
+        VMSTATE_BOOL(por_init, TPS6287xState),
+        VMSTATE_BOOL(was_on, TPS6287xState),
+        VMSTATE_INT64(init_end_ns, TPS6287xState),
         VMSTATE_TIMER_PTR(ss_timer, TPS6287xState),
         VMSTATE_TIMER_PTR(pg_timer, TPS6287xState),
         VMSTATE_BOOL(dvs, TPS6287xState),
@@ -695,6 +828,7 @@ static void tps6287x_init(Object *obj)
     TPS6287xState *s = TPS6287X(obj);
 
     s->temperature = 25;
+    s->vin_mv = 3300;
     s->ss_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
                                tps6287x_soft_start_done, s);
     s->pg_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
@@ -704,10 +838,16 @@ static void tps6287x_init(Object *obj)
     qdev_init_gpio_out_named(DEVICE(obj), &s->pg_irq, "pg", 1);
     object_property_add(obj, "microvolt", "uint32", &uint32_type_info,
                         tps6287x_get_uv, NULL, NULL, NULL);
+    object_property_add_bool(obj, "discharging", tps6287x_get_discharging,
+                             NULL);
+    object_property_add_bool(obj, "en-pulldown", tps6287x_get_en_pulldown,
+                             NULL);
     object_property_add(obj, "rated-current-ma", "uint32", &uint32_type_info,
                         tps6287x_get_rated, NULL, NULL, NULL);
     object_property_add(obj, "temperature", "int32", &int32_type_info,
                         tps6287x_get_temp, tps6287x_set_temp, NULL, NULL);
+    object_property_add(obj, "vin-mv", "uint32", &uint32_type_info,
+                        tps6287x_get_vin, tps6287x_set_vin, NULL, NULL);
     object_property_add(obj, "load-ma", "uint32", &uint32_type_info,
                         tps6287x_get_load, tps6287x_set_load, NULL, NULL);
     object_property_add_bool(obj, "output-uv", tps6287x_get_uv_fault,

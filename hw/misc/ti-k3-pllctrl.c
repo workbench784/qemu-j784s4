@@ -38,8 +38,9 @@
  *   value in TI's documents we hold (searched as above, and TI Linux,
  *   U-Boot, TF-A): reads 0.
  * - Behaviour: a PLLDIVn write is held (DCHANGE bit n - 1) until GOSET goes
- *   from 0 to 1, then applies at once (GOSTAT reads 0). DnEN, ALNCTL and
- *   PLLCTL's other bits are stored, not acted on (TI's TF-A and U-Boot read
+ *   from 0 to 1, then applies at once (GOSTAT reads 0), whatever ALNCTL
+ *   holds: ALNn aligns the dividers' phases only, which QEMU has no edge
+ *   for. DnEN, ALNCTL and PLLCTL's other bits are stored, not acted on (TI's TF-A and U-Boot read
  *   the ratio field only). The Linux map's other registers (OCSEL,
  *   PLLSECCTL, PLLM, PREDIV, PLLDIV3-9, OSCDIV, POSTDIV, BPDIV, CKEN,
  *   CKSTAT, SYSTAT) the TRM does not name for the K3 controller (one PLL
@@ -220,6 +221,7 @@ static void ti_k3_pllctrl_write(void *opaque, hwaddr addr, uint64_t val,
         s->pllcmd = val & PLLCMD_GOSET;
         return;
     case R_ALNCTL:
+        /* HW-VERIFY(clk): ALNCTL ALN1/ALN2 only align the SYSCLK dividers' phases at a GO: a GOSET applies every held PLLDIVn ratio whatever ALNn says, and an ALNCTL write alone changes no rate and leaves DCHANGE as it was; TI: TRM SPRUJ52E Table 5-55 sets ALNCTL = 3 before GOSET and gives no meaning of the bits, no register sheet; the reading is that of the DaVinci / KeyStone PLL controller (ALNn 0: the new ratio at once after GOSET, 1: aligned with the other ALN dividers); check: from JTAG with the SoC otherwise idle, write WKUP_PLLCTRL0 ALNCTL 0x42010140 = 0, PLLDIV2 0x4201011C = 0x8001, PLLCMD 0x42010138 = 0 then 1, and read DCHANGE 0x42010144 (model: 0) and the CHIP_DIV24 clock's rate on a DCC (model: halved) */
         s->alnctl = val & ALNCTL_MASK;
         return;
     default: {

@@ -519,6 +519,9 @@ static void test_channels(void)
         /* NAVSS0's INTA0: 4320 under 4352 (INTR, GCNTRTI) */
         { 4320, 100, 0x33d00000 + 100 * PG, 4352, 8 },
         { 4320, 300, 0x33800000 + 44 * PG, 4352, 8 },
+        /* NAVSS0's RINGACC0: 4224 under 4288 (CFG_RT, CFG_MON) */
+        { 4224, 700, 0x3c000000 + 700 * PG + 0x18, 4288, 4 },
+        { 4224, 1030, 0x32000000 + 6 * PG, 4288, 4 },
     };
     QTestState *qts = start();
 
@@ -803,6 +806,84 @@ static void test_lock_reset(void)
 }
 
 /*
+ * The MCU NAVSS module reset (TRM 5.3.2 Table 5-28: WKUP_PSC_0
+ * psc_mod_wklp_wkup_alwayson_rs drives MCU_NAVSS_0 modss_rst_mod_g_rst_n;
+ * sheet 184: every row resets on vd2gclk_mod_g_rst_n). WKUP_PSC0 LPSC 0
+ * into SwRstDisable (and SyncReset) puts firewalls 6146-6288 back at the
+ * workbook's resets, system firmware's boot configuration and a LOCK
+ * gone, and clears MCU_NAVSS0_MODSS_DMSC_GLB; a main NAVSS firewall
+ * (4161) keeps its value. Disable (no module reset) keeps them.
+ */
+#define WKUP_PSC        0x42000000ULL
+#define MDCTL0          (WKUP_PSC + 0xa00)
+#define PTCMD           (WKUP_PSC + 0x120)
+
+static void wkup_lpsc0(QTestState *qts, uint32_t next)
+{
+    tifs(qts);
+    qtest_writel(qts, MDCTL0, next);
+    qtest_writel(qts, PTCMD, 1);
+    g_assert_cmphex(qtest_readl(qts, WKUP_PSC + 0x800) & 0x1f, ==, next);
+}
+
+static void test_module_reset(void)
+{
+    static const uint32_t mon[4] = { 0x20a, 0xc32222, 0, 0 };
+    static const uint32_t cfg[8] = {
+        0x00a, 0xcaffff, 0x600f0f, 0xc32222, 0x28440000, 0, 0x2847ffff, 0,
+    };
+    static const uint32_t cfg_reset[8] = {
+        0, 0, 0, 0, 0x285d0000, 0, 0x285d0fff, 0,
+    };
+    static const uint32_t ecc[8] = {
+        0, 0, 0, 0, 0x28381000, 0, 0x28381fff, 0,
+    };
+    static const uint32_t zero[4] = { 0 };
+    const uint64_t a = 0x2a280000 + 14 * PG;    /* 6160 channel 300 */
+    QTestState *qts = start();
+
+    expect_words(qts, 6160, 300, 4, mon);
+    expect_words(qts, 6176, 0, 8, cfg);
+    for (int k = 0; k < 2; k++) {
+        tifs(qts);
+        set_chan(qts, 6160, 300, CTL_EN | CTL_LOCK | CTL_CACHE_MODE,
+                 P_DMSC_ONLY);
+        set_perms(qts, 6249, 0, P_DMSC_ONLY, 0, 0);
+        qtest_writel(qts, REG(6249, 0, END_L), 0x283813ff);
+        qtest_writel(qts, REG(6249, 0, CONTROL), CTL_EN);
+        qtest_writel(qts, REG(4161, 0, PERM0), P_ANY);
+        linux_read(qts, a, true);
+        expect_log(qts, 6160, 3, a, D2_READ);   /* read out: cleared */
+        linux_read(qts, a, true);               /* left pending */
+
+        /* Disable: clock off, the module reset released: all kept */
+        wkup_lpsc0(qts, 2);
+        wkup_lpsc0(qts, 3);
+        g_assert_cmphex(qtest_readl(qts, REG(6160, 300, CONTROL)), ==,
+                        CTL_EN | CTL_LOCK | CTL_CACHE_MODE);
+        g_assert_cmphex(qtest_readl(qts, GLB_MCU + HEADER0), !=, 0);
+        g_assert_cmphex(qtest_readl(qts, REG(6176, 0, CONTROL)), ==,
+                        k ? 0 : 0xa);       /* boot config until reset */
+
+        /* SwRstDisable (k 0) or SyncReset (k 1), then Enable */
+        wkup_lpsc0(qts, k ? 1 : 0);
+        wkup_lpsc0(qts, 3);
+        expect_words(qts, 6160, 300, 4, zero);
+        expect_words(qts, 6176, 0, 8, cfg_reset);
+        expect_words(qts, 6249, 0, 8, ecc);
+        g_assert_cmphex(qtest_readl(qts, GLB_MCU + HEADER0), ==, 0);
+        g_assert_cmphex(qtest_readl(qts, GLB_MCU + DATA0), ==, 0);
+        g_assert_cmphex(qtest_readl(qts, REG(4161, 0, PERM0)), ==, P_ANY);
+        /* the cleared channel no longer blocks; 6176 is off */
+        linux_read(qts, a, false);
+        linux_read(qts, 0x28381000, false);
+        tifs(qts);
+        g_assert_cmphex(qtest_readl(qts, GLB_MCU + HEADER0), ==, 0);
+    }
+    qtest_quit(qts);
+}
+
+/*
  * 6240 (UDMASS_INTA0, regions 0-6) matches on 48 bits (sheet 184
  * REGION_r_START/END_ADDRESS_H[15:0] = address bits 47:32, the end
  * inclusive).  Region 0 (CFG 283C0000h-283C0FFFh as booted) moved to
@@ -960,6 +1041,7 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-modss-fwl/h-words", test_h_words);
     qtest_add_func("/j784s4-modss-fwl/view", test_view);
     qtest_add_func("/j784s4-modss-fwl/resets", test_resets);
+    qtest_add_func("/j784s4-modss-fwl/module-reset", test_module_reset);
     qtest_add_func("/j784s4-modss-fwl/boot", test_boot);
     qtest_add_func("/j784s4-modss-fwl/channels", test_channels);
     qtest_add_func("/j784s4-modss-fwl/chan-end", test_chan_end);

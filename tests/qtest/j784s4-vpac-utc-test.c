@@ -311,6 +311,154 @@ static void test_hts_task_done(void)
     qtest_quit(q);
 }
 
+/* HWA14 (sheet 248 offsets): an HWA scheduler with DMA_CHANNEL_NO */
+#define H14_CTL         0x0122c0
+#define H14_HOP         0x0122c4
+#define H14_SKIP        0x0122d0
+#define H14_PCTL(m)     (0x012360 + (m) * 0x20)
+#define H14_PBUF(m)     (0x012364 + (m) * 0x20)
+#define H14_PCNT(m)     (0x012368 + (m) * 0x20)
+
+/*
+ * An HWA14 scheduler with DMA_CHANNEL_NO takes its UTC channel's LOCALOUT
+ * as a task done; SKIP_CONTROL (SKIP_TOP 1, SKIP_BOT 4) keeps the first
+ * and the fourth-on task dones out of the SKIP_PEND_EN producer's count.
+ */
+static void test_hts_skip(void)
+{
+    QTestState *q = start();
+    static const uint32_t p0[] = { 0, 1, 2, 2, 2 };
+
+    qtest_writel(q, VPAC(0) + H14_HOP, BIT(16) | (8 << 1) | 1);
+    qtest_writel(q, VPAC(0) + H14_PCTL(0), BIT(17) | 1);  /* SKIP_PEND_EN */
+    qtest_writel(q, VPAC(0) + H14_PCTL(1), 1);
+    qtest_writel(q, VPAC(0) + H14_PBUF(0), 0x802008);      /* DEPTH 8 */
+    qtest_writel(q, VPAC(0) + H14_PBUF(1), 0x802008);
+    qtest_writel(q, VPAC(0) + H14_SKIP, (4 << 16) | 1);
+    g_assert_cmphex(hts(q, H14_SKIP), ==, (4 << 16) | 1);
+    /* UTC1 channel 7, pipeline 1 */
+    qtest_writel(q, VPAC(0) + H14_CTL, (7 << 13) | (1 << 1) | 1);
+    qtest_writel(q, VPAC(0) + HTS_PIPE(1), 1);
+
+    for (int k = 0; k < 5; k++) {
+        wq(q, 0, 1, LOCAL_EVT_SET0, BIT(7));
+        g_assert_cmpuint(TDONE(hts(q, H14_HOP)), ==, k + 1);
+        g_assert_cmpuint(PCOUNT(hts(q, H14_PCNT(0))), ==, p0[k]);
+        g_assert_cmpuint(PCOUNT(hts(q, H14_PCNT(1))), ==, k + 1);
+    }
+
+    /* TDONE_COUNT_EN off: nothing skipped, nothing counted in TDONE */
+    qtest_writel(q, VPAC(0) + H14_HOP, (8 << 1) | 1);
+    wq(q, 0, 1, LOCAL_EVT_SET0, BIT(7));
+    g_assert_cmpuint(PCOUNT(hts(q, H14_PCNT(0))), ==, 3);
+    g_assert_cmpuint(PCOUNT(hts(q, H14_PCNT(1))), ==, 6);
+    qtest_quit(q);
+}
+
+#define H14_CSET(k)     (0x0122e0 + (k) * 4)
+
+/*
+ * CHANNEL_LINK_EN: HWA14 with DMA_CHANNEL_NO 4 takes its task dones from
+ * channel 4 COUNT_SET0.COUNT0 times, then channel 5 COUNT1 times, then
+ * set1's channels 6/7 (zero counts skipped), wrapping to channel 4, until
+ * the HOP thread count; other channels' LOCALOUTs change nothing.
+ */
+static void test_hts_channel_link(void)
+{
+    QTestState *q = start();
+    /* UTC1 channel of each LOCALOUT, and TDONE_COUNT after it */
+    static const struct { int ch; uint32_t t; } seq[] = {
+        { 5, 0 }, { 4, 1 }, { 4, 2 }, { 4, 2 }, { 5, 3 }, { 7, 4 },
+        { 6, 4 }, { 7, 5 }, { 4, 6 }, { 5, 6 }, { 4, 7 }, { 5, 8 },
+        { 7, 8 }, { 4, 8 },
+    };
+
+    qtest_writel(q, VPAC(0) + H14_HOP, BIT(16) | (8 << 1) | 1);
+    qtest_writel(q, VPAC(0) + H14_PCTL(0), 1);
+    qtest_writel(q, VPAC(0) + H14_PBUF(0), 0x802010);      /* DEPTH 16 */
+    qtest_writel(q, VPAC(0) + H14_CSET(0), (1 << 16) | 2);  /* ch 4 x2, 5 x1 */
+    qtest_writel(q, VPAC(0) + H14_CSET(1), (2 << 16) | 0);  /* ch 7 x2 */
+    g_assert_cmphex(hts(q, H14_CSET(0)), ==, 0x10002);
+    g_assert_cmphex(hts(q, H14_CSET(1)), ==, 0x20000);
+    qtest_writel(q, VPAC(0) + H14_CTL, BIT(25) | (4 << 13) | (1 << 1) | 1);
+    g_assert_cmphex(hts(q, H14_CTL) & BIT(25), ==, BIT(25));
+    qtest_writel(q, VPAC(0) + HTS_PIPE(1), 1);
+
+    for (unsigned k = 0; k < ARRAY_SIZE(seq); k++) {
+        wq(q, 0, 1, LOCAL_EVT_SET0, BIT(seq[k].ch));
+        g_assert_cmpuint(TDONE(hts(q, H14_HOP)), ==, seq[k].t);
+        g_assert_cmpuint(PCOUNT(hts(q, H14_PCNT(0))), ==, seq[k].t);
+    }
+
+    /* CHANNEL_LINK_EN off: channel 4 only, past the thread count */
+    qtest_writel(q, VPAC(0) + H14_CTL, (4 << 13) | (1 << 1) | 1);
+    wq(q, 0, 1, LOCAL_EVT_SET0, BIT(5));
+    g_assert_cmpuint(TDONE(hts(q, H14_HOP)), ==, 8);
+    wq(q, 0, 1, LOCAL_EVT_SET0, BIT(4));
+    g_assert_cmpuint(TDONE(hts(q, H14_HOP)), ==, 9);
+    qtest_quit(q);
+}
+
+#define HTS_EVGEN(k)    (0x010054 + (k) * 4)
+
+/*
+ * BLOCK_PEND_EN: HWA14's producer 0 reads BLOCK_PEND_STATUS after its
+ * pipeline 1's end and takes no task done while it is set; with
+ * BLOCK_PEND_AUTOCLR_EN and CLRSELECT 2 the end of pipeline 2
+ * (HTS_EVENT_GEN2 = pipeline_eop[2], index 26) clears it; producer 1
+ * without BLOCK_PEND_EN counts on.
+ */
+static void test_hts_block_pend(void)
+{
+    QTestState *q = start();
+    uint32_t pctl0 = BIT(15) | (2 << 11) | BIT(10) | 1;
+
+    qtest_writel(q, VPAC(0) + HTS_EVGEN(2), 26);
+    qtest_writel(q, VPAC(0) + H14_PCTL(0), pctl0);
+    qtest_writel(q, VPAC(0) + H14_PCTL(1), 1);
+    qtest_writel(q, VPAC(0) + H14_PBUF(0), 0x802008);      /* DEPTH 8 */
+    qtest_writel(q, VPAC(0) + H14_PBUF(1), 0x802008);
+    g_assert_cmphex(hts(q, H14_PCTL(0)), ==, pctl0);
+    /* UTC1 channel 7, pipeline 1 */
+    qtest_writel(q, VPAC(0) + H14_CTL, (7 << 13) | (1 << 1) | 1);
+    qtest_writel(q, VPAC(0) + HTS_PIPE(1), 1);
+    wq(q, 0, 1, LOCAL_EVT_SET0, BIT(7));
+    g_assert_cmpuint(PCOUNT(hts(q, H14_PCNT(0))), ==, 1);
+    g_assert_cmphex(hts(q, H14_PCTL(0)) & BIT(14), ==, 0);
+    qtest_clock_step(q, FRAME_NS + 1);
+    g_assert_cmphex(hts(q, HTS_PIPE(1)) & 1, ==, 0);
+    g_assert_cmphex(hts(q, H14_PCTL(0)), ==, pctl0 | BIT(14));
+    g_assert_cmphex(hts(q, H14_PCTL(1)), ==, 1);
+
+    /* blocked: the next frame's task done leaves producer 0's COUNT */
+    qtest_writel(q, VPAC(0) + HTS_PIPE(1), 1);
+    wq(q, 0, 1, LOCAL_EVT_SET0, BIT(7));
+    wq(q, 0, 1, LOCAL_EVT_SET0, BIT(7));
+    g_assert_cmpuint(PCOUNT(hts(q, H14_PCNT(0))), ==, 0);
+    g_assert_cmpuint(PCOUNT(hts(q, H14_PCNT(1))), ==, 2);
+    qtest_clock_step(q, FRAME_NS + 1);
+    g_assert_cmphex(hts(q, H14_PCTL(0)) & BIT(14), ==, BIT(14));
+
+    /* pipeline 2's end, selected by EVENT_GEN2, clears it */
+    qtest_writel(q, VPAC(0) + HTS_PIPE(2), 1);
+    qtest_clock_step(q, FRAME_NS + 1);
+    g_assert_cmphex(hts(q, HTS_PIPE(2)) & 1, ==, 0);
+    g_assert_cmphex(hts(q, H14_PCTL(0)), ==, pctl0);
+
+    /* without AUTOCLR_EN it stays until software writes it 0 */
+    qtest_writel(q, VPAC(0) + H14_PCTL(0), BIT(15) | (2 << 11) | 1);
+    qtest_writel(q, VPAC(0) + HTS_PIPE(1), 1);
+    qtest_clock_step(q, FRAME_NS + 1);
+    qtest_writel(q, VPAC(0) + HTS_PIPE(2), 1);
+    qtest_clock_step(q, FRAME_NS + 1);
+    g_assert_cmphex(hts(q, H14_PCTL(0)) & BIT(14), ==, BIT(14));
+    qtest_writel(q, VPAC(0) + H14_PCTL(0), 1);
+    qtest_writel(q, VPAC(0) + HTS_PIPE(1), 1);
+    wq(q, 0, 1, LOCAL_EVT_SET0, BIT(7));
+    g_assert_cmpuint(PCOUNT(hts(q, H14_PCNT(0))), ==, 1);
+    qtest_quit(q);
+}
+
 static void dirty(QTestState *q, int i)
 {
     for (int k = 0; k < 2; k++) {
@@ -371,5 +519,9 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-vpac-utc/events", test_events);
     qtest_add_func("/j784s4-vpac-utc/module-reset", test_module_reset);
     qtest_add_func("/j784s4-vpac-utc/hts-task-done", test_hts_task_done);
+    qtest_add_func("/j784s4-vpac-utc/hts-skip", test_hts_skip);
+    qtest_add_func("/j784s4-vpac-utc/hts-channel-link",
+                   test_hts_channel_link);
+    qtest_add_func("/j784s4-vpac-utc/hts-block-pend", test_hts_block_pend);
     return g_test_run();
 }

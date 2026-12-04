@@ -298,6 +298,29 @@ static void test_st_latency(void)
     qtest_clock_step(qts, 900);
     g_assert_cmphex(rd(qts, b, TCRR), ==, 16);
     g_assert_cmphex(rd(qts, b, TWPS), ==, 0);
+
+    /* a posted stop: 3 more functional clocks of counting */
+    wr(qts, b, TCLR, 0);
+    g_assert_cmphex(rd(qts, b, TCLR), ==, 0);
+    g_assert_cmphex(rd(qts, b, TWPS) & 1, ==, 1);
+    g_assert_cmphex(rd(qts, b, TCRR), ==, 16);
+    qtest_clock_step(qts, 100);
+    g_assert_cmphex(rd(qts, b, TCRR), ==, 18);
+    qtest_clock_step(qts, 900);
+    g_assert_cmphex(rd(qts, b, TCRR), ==, 19);
+    g_assert_cmphex(rd(qts, b, TWPS), ==, 0);
+    qtest_clock_step(qts, 10 * US);
+    g_assert_cmphex(rd(qts, b, TCRR), ==, 19);
+
+    /* a start over a pending stop keeps it counting */
+    wr(qts, b, TCRR, 0);
+    wr(qts, b, TCLR, 1);
+    qtest_clock_step(qts, 1 * US);
+    wr(qts, b, TCLR, 0);
+    wr(qts, b, TCLR, 1);
+    qtest_clock_step(qts, 2 * US);
+    g_assert_cmphex(rd(qts, b, TCLR), ==, 1);
+    g_assert_cmpuint(rd(qts, b, TCRR), >, 19);
     qtest_quit(qts);
 }
 

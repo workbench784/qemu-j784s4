@@ -3007,6 +3007,61 @@ static void test_rx_swtrig(void)
     qtest_quit(q);
 }
 
+/*
+ * RCHANRT_SWTRIG with TRIGGER0_TYPE 0 (TRM Table 10-52: the trigger
+ * gates each ICNT1 decrement, one ICNT0 block per event): one type 1 TR,
+ * ICNT0 64 x ICNT1 2.  One SWTRIG lets row 0 take the frame's first 64
+ * bytes; the TR then stops for its next event, held, the rest of that
+ * frame dropped, and a frame reaching it while it waits is not taken.
+ * The next SWTRIG lets row 1 take the next frame's first 64 bytes and
+ * the TR completes (its EOP: long packet).
+ */
+static void test_rx_swtrig_level(void)
+{
+    QTestState *q = start();
+    uint64_t rt = BC_RCHANRT, rr = BC_RINGRT + 16 * 0x2000;
+    uint64_t ring = DDR + 0x1000, d = DDR + 0x2000, b = DDR + 0x10000;
+    const uint16_t c64x2[4] = { 64, 2, 1, 1 };
+    const int32_t dim[3] = { 0x100, 0, 0 };
+    const uint32_t trig = 1 | TRF_EOP | 0x100;  /* TRIGGER0 global 0, type 0 */
+
+    qtest_memset(q, b, 0, 0x1000);
+    rx_setup(q, ring);
+    rx_desc_hdr(q, d, 1);
+    rx_rec(q, d, 0, trig, c64x2, b, dim);
+    qtest_writeq(q, ring, d);
+    qtest_writel(q, rr + 0x10, 1);
+    qtest_writel(q, rt, 1U << 31);
+    rx_start(q);
+
+    /* one SWTRIG: row 0 only, the TR held for its next event */
+    qtest_writel(q, rt + 0x8, 1);
+    qtest_clock_step(q, FRAME_NS);
+    g_assert_cmphex(qtest_readb(q, b + 1), ==, luma(1, 0));
+    g_assert_cmphex(qtest_readb(q, b + 63), ==, luma(63, 0));
+    g_assert_cmphex(qtest_readb(q, b + 0x100 + 1), ==, 0);
+    g_assert_cmphex(rx_resp(q, d, 1, 0), ==, 0xffffffff);
+    g_assert_cmphex(qtest_readl(q, rt + 0x408), ==, 64);    /* BCNT */
+    g_assert_cmphex(qtest_readl(q, rr + 0x1018), ==, 0);    /* ROCC */
+
+    /* no event: the next frame is not taken */
+    qtest_clock_step(q, FRAME_NS);
+    g_assert_cmphex(qtest_readb(q, b + 0x100 + 1), ==, 0);
+    g_assert_cmphex(qtest_readl(q, rt + 0x408), ==, 64);
+    g_assert_cmphex(rx_resp(q, d, 1, 0), ==, 0xffffffff);
+
+    /* the next SWTRIG: row 1 takes the next frame's start, TR done */
+    qtest_writel(q, rt + 0x8, 1);
+    qtest_clock_step(q, FRAME_NS);
+    g_assert_cmphex(qtest_readb(q, b + 0x100 + 1), ==, luma(1, 1));
+    g_assert_cmphex(qtest_readb(q, b + 0x100 + 63), ==, luma(63, 1));
+    g_assert_cmphex(qtest_readb(q, b + 64 + 1), ==, 0);
+    g_assert_cmphex(rx_resp(q, d, 1, 0), ==, 0x15);
+    g_assert_cmphex(qtest_readl(q, rt + 0x408), ==, 128);
+    g_assert_cmphex(qtest_readl(q, rr + 0x1018), ==, 1);
+    qtest_quit(q);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -3061,5 +3116,6 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-csi2/front-restart", test_front_restart);
     qtest_add_func("/j784s4-csi2/ecc-inject", test_ecc_inject);
     qtest_add_func("/j784s4-csi2/rx-swtrig", test_rx_swtrig);
+    qtest_add_func("/j784s4-csi2/rx-swtrig-level", test_rx_swtrig_level);
     return g_test_run();
 }

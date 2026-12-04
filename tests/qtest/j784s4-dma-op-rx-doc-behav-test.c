@@ -1194,6 +1194,141 @@ static void test_bc_rx_teardown_rdb(void)
     stop();
 }
 
+/*
+ * TRM 10.1.3.20.2.3, Table 10-92 "Drop" for a single-ended UTC channel:
+ * a split TR rchan told on PSI-L to drop a packet runs its TRs on without
+ * data up to the TR with EOP (here the descriptor's final TR), each with
+ * its response (ABORTED_ERR, 10.1.2.4.1.1.2), and the descriptor goes to
+ * its return queue; no error flag, no pause. The source is the PSI-L
+ * echo endpoint (a test double), which asserts the drop on what it sends
+ * back from its thread 0xca81: TCHAN 12 -> echo 0xca81 -> RCHAN 11 is
+ * dropped, TCHAN 10 -> echo 0xca80 -> RCHAN 11 is not.  "Events will be
+ * generated as normal" for those TRs (10.1.3.20.2.3; Table 10-92/10-93: events
+ * output): the rchan's TR event (RCHAN_ROES) reaches the INTA; with
+ * SUPR_EVT on both TRs (Table 10-65) none does, as for any TR.  With
+ * EVENT_SIZE 1 (10.1.2.3.4.3: an event at each ICNT1 decrement) on the
+ * first TR, ICNT0 8 x ICNT1 4, and the event a counted one (GEVI counter
+ * of the UDMASS INTA, 10.2.7.2.2.6), the dropped packet gives the same 5
+ * events as the next, undropped, one: 3 decrements and 2 completions.
+ */
+#define ECHO_TX     0xca80
+#define ECHO_RX     0x4a80
+#define ECHO_DROP   0xca81
+#define ST_ABORTED  0x02
+#define TRF_EVSZ(n) ((uint32_t)(n) << 6)   /* EVENT_SIZE, flags 7:6 */
+#define GEVT_MAIN   36864                  /* UDMASS INTA counted events */
+#define GCNTRTI(j)  (0x33800000ULL + 0x1000ULL * (j))
+
+static void rx_tr_drop_case(bool supr, bool count)
+{
+    const uint32_t j = 7;
+    const uint32_t e = count ? GEVT_MAIN + j : 4014, v = 202, b = 5;
+    const uint32_t sf = supr ? TRF_SUPR_EVT : 0;
+    const uint32_t sf0 = sf | (count ? TRF_EVSZ(1) : 0);
+    const uint16_t c0 = count ? 8 : 32, c1 = count ? 4 : 1;
+    Pair p = { .tc = 10, .rc = 11, .tq = 600, .rq = 601, .fq = 602, .cq = 603 };
+    Pair pd = p;
+
+    qts = qtest_init(MACHINE " -device ti-k3-psil-echo,udmap=/machine/soc/"
+                     "main-udmap,tx-thread=0xca80,tx-count=2,"
+                     "rx-thread=0x4a80,drop-tx-thread=0xca81");
+    pd.tc = 12;
+    pd.tq = 604;
+    ring_setup(p.tc, RINGMEM(2), ES8, 64);
+    ring_setup(p.tq, RINGMEM(3), ES8, 64);
+    ring_setup(p.rq, RINGMEM(4), ES8, 64);
+    msg_ring_setup(p.fq, RINGMEM(5), ES8, 64);
+    ring_setup(p.cq, RINGMEM(6), ES4, 64);
+    wr(rflow(p.rc) + 0x00, p.rq);
+    wr(rflow(p.rc) + 0x0c, (p.fq << 16) | p.fq);
+    wr(rflow(p.rc) + 0x10, (p.fq << 16) | p.fq);
+    wr(tcfg(p.tc) + 0x00, ((uint32_t)CHAN_3RDP << 16) | (1u << 10) | 16);
+    wr(tcfg(p.tc) + 0x14, p.tq);
+    wr(tcfg(p.tc) + 0x68, ECHO_TX);
+    /* tx_push() fills RINGMEM(2): TCHAN 12's ring shares it, used first */
+    ring_setup(pd.tc, RINGMEM(2), ES8, 64);
+    ring_setup(pd.tq, RINGMEM(8), ES8, 64);
+    wr(tcfg(pd.tc) + 0x00, ((uint32_t)CHAN_3RDP << 16) | (1u << 10) | 16);
+    wr(tcfg(pd.tc) + 0x14, pd.tq);
+    wr(tcfg(pd.tc) + 0x68, ECHO_DROP);
+    wr(rcfg(p.rc) + 0x00, ((uint32_t)CHAN_3RDP << 16) | (1u << 10) | 16);
+    wr(rcfg(p.rc) + 0x14, p.cq);
+    wr(rcfg(p.rc) + 0x68, ECHO_RX);
+    if (!count) {
+        inta_map(e, v, b);
+    }
+    wr(rcfg(p.rc) + 0x20, e);
+    psil_pair(PSIL_BASE + p.tc, ECHO_TX);
+    psil_pair(PSIL_BASE + pd.tc, ECHO_DROP);
+    psil_pair(ECHO_RX, (PSIL_BASE + p.rc) | 0x8000);
+    wr(rrt(p.rc), CTL_EN);
+    wr(trt(p.tc), CTL_EN);
+    wr(trt(pd.tc), CTL_EN);
+
+    /* Rx: two 32-byte TRs, the second the descriptor's final (EOP) TR */
+    qtest_memset(qts, BUF(1), 0, 64);
+    trpd(DESC(1), 2, p.rq, 0, 0);
+    trpd_tr(DESC(1), 0, TRF_TYPE(1) | sf0, BUF(1), c0, c1, c0);
+    trpd_tr(DESC(1), 1, TRF_TYPE(1) | sf, BUF(1) + 32, 32, 1, 0);
+    fq_push(&p, DESC(1));
+    g_assert_false(inta_bit(v, b));
+    fill(BUF(0), 64, 3);
+    tx_tr(&pd, DESC(0), BUF(0), 64);
+    WAIT_FOR(ring_occ(p.rq) == 1);
+    g_assert_cmpuint(ring_occ(p.rq), ==, 1);
+    g_assert_cmphex(rq_entry(0), ==, DESC(1));
+    g_assert_cmphex(trpd_resp(DESC(1), 2, 0) & 0xff, ==, ST_ABORTED);
+    g_assert_cmphex(trpd_resp(DESC(1), 2, 1) & 0xff, ==, ST_ABORTED);
+    g_assert_true(all(BUF(1), 64, 0));
+    g_assert_cmphex(rd(rrt(p.rc)), ==, CTL_EN);
+    g_assert_cmpuint(rd(rrt(p.rc) + RT_PCNT), ==, 1);
+    run(5);
+    if (count) {
+        g_assert_cmphex(qtest_readq(qts, GCNTRTI(j)), ==, 5);
+    } else {
+        g_assert_cmpint(inta_bit(v, b), ==, !supr);
+    }
+
+    /* the next packet, no drop: placed as usual, its TR events out */
+    qtest_memset(qts, BUF(2), 0, 64);
+    trpd(DESC(2), 2, p.rq, 0, 0);
+    trpd_tr(DESC(2), 0, TRF_TYPE(1) | (sf0 & ~sf), BUF(2), c0, c1, c0);
+    trpd_tr(DESC(2), 1, TRF_TYPE(1), BUF(2) + 32, 32, 1, 0);
+    fq_push(&p, DESC(2));
+    tx_tr(&p, DESC(3), BUF(0), 64);
+    WAIT_FOR(ring_occ(p.rq) == 2);
+    g_assert_cmpuint(ring_occ(p.rq), ==, 2);
+    g_assert_cmphex(rq_entry(1), ==, DESC(2));
+    g_assert_cmphex(trpd_resp(DESC(2), 2, 0) & 0xff, ==, 0);
+    g_assert_cmphex(trpd_resp(DESC(2), 2, 1) & 0xff, ==, 0);
+    g_assert_true(same(BUF(2), BUF(0), 64));
+    g_assert_cmpuint(rd(rrt(p.rc) + RT_PCNT), ==, 2);
+    run(5);
+    if (count) {
+        g_assert_cmphex(qtest_readq(qts, GCNTRTI(j)), ==, 10);
+    } else {
+        g_assert_true(inta_bit(v, b));
+    }
+    stop();
+}
+
+static void test_rx_tr_drop(void)
+{
+    rx_tr_drop_case(false, false);
+}
+
+static void test_rx_tr_drop_supr_evt(void)
+{
+    rx_tr_drop_case(true, false);
+}
+
+static void test_rx_tr_drop_icnt_events(void)
+{
+    rx_tr_drop_case(false, true);
+}
+
+#define ADD(path, fn) qtest_add_func("/j784s4-dma-op-rx/" path, fn)
+
 #define ADD(path, fn) qtest_add_func("/j784s4-dma-op-rx/" path, fn)
 
 int main(int argc, char **argv)
@@ -1220,6 +1355,9 @@ int main(int argc, char **argv)
     ADD("udma/rx-tr-unsupported", test_rx_tr_unsupported);
     ADD("udma/rx-tr-pause-on-err", test_rx_tr_pause_on_err);
     ADD("udma/rx-bus-error", test_rx_bus_error);
+    ADD("udma/tr-drop", test_rx_tr_drop);
+    ADD("udma/tr-drop-supr-evt", test_rx_tr_drop_supr_evt);
+    ADD("udma/tr-drop-icnt-events", test_rx_tr_drop_icnt_events);
     ADD("bcdma/tx-teardown-event", test_bc_tx_teardown_event);
     ADD("bcdma/tx-teardown-forced-event", test_bc_tx_teardown_forced_event);
     ADD("bcdma/rx-peer-teardown", test_bc_rx_peer_teardown);

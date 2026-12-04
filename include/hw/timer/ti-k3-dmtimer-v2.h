@@ -52,6 +52,8 @@ struct TIK3DmTimerV2State {
     QEMUTimer *timer;
     /* the end of the posted-write window (TWPS) */
     QEMUTimer *wp_timer;
+    /* the end of a posted TCLR ST 1 -> 0 write's latency */
+    QEMUTimer *stop_timer;
     QEMUTimer *pulse_timer;     /* end of a PT 0 pulse */
 
     /* the functional clock; unconnected: freq_hz */
@@ -101,6 +103,7 @@ struct TIK3DmTimerV2State {
     bool pwm_stop_pending;
     bool pulse_pending;         /* a PT 0 pulse is out */
     bool pulse_idle;            /* the level it returns to */
+    bool stop_pending;          /* posted stop not yet in effect */
     /* capture input level and captures since the edge logic was reset */
     bool cap_level;
     uint8_t cap_count;

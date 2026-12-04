@@ -208,6 +208,11 @@ typedef struct TIK3UdmapChan {
      * for want of a free descriptor with error handling 0.
      */
     bool blocked;
+    /*
+     * TX_TDTYPE 1 teardown: 1, the teardown packet went to the peer and
+     * the channel waits for its completion message; 2, it came.
+     */
+    uint8_t tdown_peer;
     bool starved;
     bool space_pending;
     uint16_t starved_ring;
@@ -398,6 +403,8 @@ typedef struct TIK3UdmapEngine {
     bool (*psil_receive)(void *opaque, uint32_t thread,
                          const TIK3PsilPacket *pkt);
     void (*psil_teardown)(void *opaque, uint32_t thread);
+    /* True: the peer on @thread sends a teardown completion message */
+    bool (*psil_tdown_ack)(void *opaque, uint32_t thread);
     void (*psil_space)(void *opaque, uint32_t thread);
     /* A channel's TR event (global event @gevt) fires; may be NULL */
     void (*chan_event)(void *opaque, uint32_t gevt);
@@ -464,6 +471,8 @@ TIK3PsilStatus ti_k3_udmap_engine_psil_send(TIK3UdmapEngine *e,
                                             uint32_t src_thread,
                                             const TIK3PsilPacket *pkt);
 void ti_k3_udmap_engine_psil_kick(TIK3UdmapEngine *e, uint32_t dst_thread);
+void ti_k3_udmap_engine_psil_tdown_done(TIK3UdmapEngine *e,
+                                        uint32_t dst_thread);
 /*
  * TR-mode data (no packet boundary) from source thread @src_thread into
  * the type 10/11 rchan paired with it: *@taken bytes of @len were written

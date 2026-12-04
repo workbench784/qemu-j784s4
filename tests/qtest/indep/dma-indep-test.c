@@ -2023,6 +2023,80 @@ static void test_trig_chain(void)
 }
 
 /*
+ * The BCDMA's trigger range (Table 5-70 "BCDMA Triggers" at 50176;
+ * Table 10-114's order: event 2n + g is global trigger g of channel n,
+ * the Tx channels first): a UDMA block copy channel's TR completion
+ * event steered (ROES) to 50176 + 2 * 4 releases a BCDMA CSI tchan 4 TR
+ * waiting on global trigger 0 (Table 10-52 TRIGGER0 = 1, type 3); the
+ * same channel's event for global trigger 1 (50176 + 2 * 4 + 1) does not.
+ */
+#define BT_TCHAN(t)    (0x35840000ULL + 0x100ULL * (t))
+#define BT_TCHANRT(t)  (0x35c00000ULL + 0x1000ULL * (t))
+#define BT_RING(r)     (0x35900000ULL + 0x100ULL * (r))
+#define BT_RINGRT(r)   (0x35e00000ULL + 0x2000ULL * (r))
+#define BC_TRIG        50176u
+
+static uint32_t bc_wait_rocc(uint32_t want)
+{
+    for (int i = 0; i < 300 && rd(BT_RINGRT(4) + 0x1018) != want; i++) {
+        run(1);
+        g_usleep(1000);
+    }
+    return rd(BT_RINGRT(4) + 0x1018);
+}
+
+static void test_bcdma_trig_event(void)
+{
+    const Nav *n = &nav_main;
+    TrigCh a1, a0;
+    uint64_t ring = BUF(8), d = DESC(8), src = BUF(9);
+
+    start();
+    prep(BUF(0), BUF(1), 64, 1);
+    prep(BUF(2), BUF(3), 64, 2);
+    prep(src, BUF(10), 128, 3);
+    /* BCDMA CSI tchan 4: ring 4, paired with CSI_TX_IF0 thread 0xc904 */
+    wr(BT_RING(4) + 0x40, (uint32_t)ring);
+    wr(BT_RING(4) + 0x48, 8);
+    wr(BT_TCHAN(4) + 0x68, 0xc904);
+    wr(BT_TCHANRT(4) + 0x220, 1u << 31);        /* PEER8 ENABLE */
+    wr(BT_TCHANRT(4), 1u << 31);                /* CTL EN */
+    /* one type 1 TR, 64 x 2 bytes, TRIGGER0 global 0, whole TR */
+    wr(d, 3u << 30);
+    wr(d + 4, 1u << 24);
+    wr(d + 0x20, 1 | (1u << 8) | (3u << 10));
+    qtest_writew(qts, d + 0x24, 64);
+    qtest_writew(qts, d + 0x26, 2);
+    wr64(d + 0x28, src);
+    wr(d + 0x30, 64);
+    wr(d + 0x40, 0xffffffff);
+    wr64(ring, d);
+    wr(BT_RINGRT(4) + 0x10, 1);                 /* FDB */
+    g_assert_cmphex(bc_wait_rocc(1), ==, 0);
+    g_assert_cmphex(rd(BT_TCHANRT(4) + 0x408), ==, 0);   /* BCNT */
+
+    /* global trigger 1's event: the TR still waits */
+    tch_setup(&a1, n, 10, 602, 0, BC_TRIG + 2 * 4 + 1);
+    Tr15 t1 = tr_copy(BUF(0), BUF(1), 64);
+    tch_queue(&a1, DESC(0), &t1);
+    WAIT_FOR(tch_done(&a1) == 1);
+    g_assert_cmpuint(tch_done(&a1), ==, 1);
+    /* not released by global trigger 1 (Table 10-52 TRIGGER0 = 1) */
+    g_assert_cmphex(bc_wait_rocc(1), ==, 0);
+
+    /* global trigger 0's event: the TR runs */
+    tch_setup(&a0, n, 11, 603, 1, BC_TRIG + 2 * 4);
+    Tr15 t0 = tr_copy(BUF(2), BUF(3), 64);
+    tch_queue(&a0, DESC(1), &t0);
+    WAIT_FOR(tch_done(&a0) == 1);
+    g_assert_cmpuint(tch_done(&a0), ==, 1);
+    g_assert_cmphex(bc_wait_rocc(1), ==, 1);
+    g_assert_cmphex(rd(BT_TCHANRT(4) + 0x408), ==, 128);
+    g_assert_cmphex(rd(d + 0x40), ==, 0);       /* response: complete */
+    stop();
+}
+
+/*
  * TRM 12.10.3.3.2 (TI's AUTO example without a timer) end to end with the
  * UDMA in the DMA's place: NAVSS0_MCRC channel 1, PCOUNT 128, SCOUNT 1,
  * BCTOPLD 0. Block copy channel A moves the sector's CRC value from a
@@ -2090,6 +2164,70 @@ static void test_mcrc_auto_udma(void)
     g_assert_cmphex(mcrc_auto_udma_run(0), ==, 0);
     /* 12.10.3.2.6: a signature unlike the loaded CRC value: CRC fail */
     g_assert_cmphex(mcrc_auto_udma_run(0x1234567890abcdefULL) & 0x02, ==, 0x02);
+}
+
+/*
+ * 12.10.3.3.2 / 12.10.3.3.2.1: TI's AUTO example without a timer runs one
+ * 1 KB sector per run and starts a new run on the MCRC's next request, the
+ * DMA channels re-armed for it (autoinitiation on TI's DMA). Here the
+ * re-arming is a second TR queued on each UDMA block copy channel: the
+ * MCRC's request at the end of the first sector (12.10.3.2.4: AUTO mode
+ * requests the next CRC value) runs A's second TR, which loads the second
+ * CRC value, and B's second TR moves the second sector, compared against
+ * it: run 1 (CRC value 0) passes, run 2 (a wrong value) gives CRC fail.
+ */
+static void test_mcrc_auto_udma_rerun(void)
+{
+    const Nav *n = &nav_main;
+    TrigCh a, b;
+    uint8_t zero[1024] = { 0 };
+    const uint64_t crc2 = 0x1234567890abcdefULL;
+
+    start();
+    qtest_memwrite(qts, BUF(0), zero, sizeof(zero));
+    wr64(BUF(1), 0);
+    wr64(BUF(2), crc2);
+    tch_setup(&b, n, 11, 601, 1, NO_EVENT);
+    tch_setup(&a, n, 10, 600, 0, NO_EVENT);
+    wr64(UDMASS_L2G(0), (1ULL << 31) | trig_event(n, 10, 0));
+    for (int r = 0; r < 2; r++) {
+        Tr15 ta = tr_copy(BUF(1 + r), NAV_MCRC + 0x40 + 0x28, 8);
+        ta.flags |= TRF_TRIG0(TRIG_GLOBAL0) | TRF_TRIG0T(TT_ALL);
+        tch_queue(&a, DESC(r), &ta);
+        Tr15 tb = tr_copy(BUF(0), NAV_MCRC + 0x40 + 0x20, 8);
+        tb.icnt1 = 128;
+        tb.dim1 = 8;
+        tb.dicnt1 = 128;
+        tb.ddim1 = 0;
+        tb.flags |= TRF_TRIG0(TRIG_GLOBAL0) | TRF_TRIG0T(TT_ALL);
+        tch_queue(&b, DESC(2 + r), &tb);
+    }
+    run(20);
+    g_assert_cmpuint(tch_done(&a), ==, 0);
+    wr(NAV_MCRC + 0x40, 128);             /* CH1 PCOUNT */
+    wr(NAV_MCRC + 0x44, 1);               /* CH1 SCOUNT */
+    wr(NAV_MCRC + 0x18, 0x1f);            /* INTS: all of channel 1 */
+    qtest_writeb(qts, NAV_MCRC + 0x10, 1); /* CTRL2: channel 1 AUTO */
+    WAIT_FOR(tch_done(&a) == 1);
+    g_assert_cmphex(rd64(NAV_MCRC + 0x40 + 0x28), ==, 0);
+    /* run 1: the first sector */
+    swtrig(&b);
+    WAIT_FOR(tch_done(&b) == 1);
+    run(20);
+    uint32_t st1 = rd(NAV_MCRC + 0x28);
+    g_test_message("run 1: STATUS 0x%08x, A done %u", st1, tch_done(&a));
+    g_assert_cmphex(st1 & 0x02, ==, 0);
+    /* the MCRC's request at the sector's end ran A's second TR */
+    WAIT_FOR(tch_done(&a) == 2);
+    g_assert_cmphex(rd64(NAV_MCRC + 0x40 + 0x28), ==, crc2);
+    /* run 2: the next sector against the new value */
+    swtrig(&b);
+    WAIT_FOR(tch_done(&b) == 2);
+    run(20);
+    uint32_t st2 = rd(NAV_MCRC + 0x28);
+    g_test_message("run 2: STATUS 0x%08x", st2);
+    g_assert_cmphex(st2 & 0x02, ==, 0x02);
+    stop();
 }
 
 /* Table 10-114: event 2B + 1 is channel B's global trigger 1; Table 10-52
@@ -4591,7 +4729,10 @@ int main(int argc, char **argv)
     qtest_add_func("/dma-indep/main/udma/tr-reload", test_tr_reload);
     qtest_add_func("/dma-indep/main/udma/tr-swtrig", test_tr_swtrig);
     qtest_add_func("/dma-indep/main/udma/trig/chain", test_trig_chain);
+    qtest_add_func("/dma-indep/main/bcdma/trig-event", test_bcdma_trig_event);
     qtest_add_func("/dma-indep/main/udma/trig/mcrc-auto", test_mcrc_auto_udma);
+    qtest_add_func("/dma-indep/main/udma/trig/mcrc-auto-rerun",
+                   test_mcrc_auto_udma_rerun);
     qtest_add_func("/dma-indep/main/udma/trig/chain-global1", test_trig_chain_global1);
     qtest_add_func("/dma-indep/main/udma/trig/both", test_trig_both);
     qtest_add_data_func("/dma-indep/main/udma/trig/type-icnt1", &trig_types[0], test_trig_type);

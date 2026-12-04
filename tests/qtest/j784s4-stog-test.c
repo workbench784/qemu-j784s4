@@ -57,6 +57,11 @@
 #define PSC_MDCTL(n)    (0xa00 + 4 * (n))
 #define RTI15_PD        20
 #define RTI15_LPSC      86
+#define PSC_PTCMD_H     0x124
+#define STOG2           0x02612000ULL   /* ac_cfg_to_ac_cfg_non_safe_stog2 */
+#define STOG2_TARGET    0x0f400000ULL   /* DMPAC0, Table 5-197 */
+#define STOG9           0x02614000ULL   /* stog9 */
+#define STOG9_TARGET    0x04210000ULL   /* CODEC0, Table 5-197 */
 #define B3              0x40736000ULL   /* MCU_TIMEOUT_64B3 */
 #define B3_TARGET       0x50000000ULL   /* MCU_FSS0 data, Table 5-197 */
 #define B3_EVENT        48
@@ -506,6 +511,61 @@ static void test_ext_flush_lpsc(void)
     qtest_quit(qts);
 }
 
+/* LPSC @lpsc of PSC0 in power domain @pd to state @next by a GO */
+static void lpsc_go(QTestState *qts, unsigned pd, unsigned lpsc,
+                    uint32_t next)
+{
+    wr(qts, PSC0, PSC_MDCTL(lpsc), next);
+    wr(qts, PSC0, pd < 32 ? PSC_PTCMD : PSC_PTCMD_H, 1u << (pd % 32));
+    g_assert_cmphex(rd(qts, PSC0, PSC_MDSTAT(lpsc)) & 0x1f, ==, next);
+}
+
+/*
+ * The same wiring for the gaskets whose one self-test target sits on its
+ * own LPSC (3.2.7.3, Table 5-197, Table 5-11): ac_cfg stog2 guards DMPAC0
+ * (LPSC_DMPAC 103, PD 28), stog9 CODEC0 (LPSC 114, PD 35). Each LPSC's
+ * module reset drives only its own gasket's EXT_FL; accesses to the target
+ * are flushed (no error, no ESM event) until the LPSC leaves reset.
+ */
+static void test_ext_flush_lpsc_ac(void)
+{
+    static const struct {
+        const char *name;
+        uint64_t b, target, other;
+        unsigned pd, lpsc;
+        int event;
+    } g[] = {
+        { "ac-cfg-stog2", STOG2, STOG2_TARGET, STOG9, 28, 103, 410 },
+        { "ac-cfg-stog9", STOG9, STOG9_TARGET, STOG2, 35, 114, 405 },
+    };
+    QTestState *qts = qtest_init(MACHINE_ARGS);
+
+    for (int i = 0; i < ARRAY_SIZE(g); i++) {
+        g_assert_cmphex(rd(qts, g[i].b, FLUSH), ==, 0);
+        wr(qts, PSC0, PSC_PDCTL(g[i].pd), 1);
+        lpsc_go(qts, g[i].pd, g[i].lpsc, 3);
+        g_assert_cmphex(rd(qts, g[i].b, FLUSH), ==, 0);
+        qtest_readl(qts, g[i].target);
+        g_assert_cmpint(qom_u32(qts, g[i].name, "flushed-count"), ==, 0);
+
+        lpsc_go(qts, g[i].pd, g[i].lpsc, 0);    /* SwRstDisable */
+        g_assert_cmphex(rd(qts, g[i].b, FLUSH), ==, 0x80000000);
+        g_assert_cmphex(rd(qts, g[i].other, FLUSH), ==, 0);
+        qtest_readl(qts, g[i].target);
+        g_assert_cmpint(qom_u32(qts, g[i].name, "flushed-count"), ==, 1);
+        g_assert_cmphex(rd(qts, g[i].b, ERR_RAW), ==, 0);
+        g_assert_false(esm_raw(qts, ESM0, g[i].event));
+
+        lpsc_go(qts, g[i].pd, g[i].lpsc, 1);    /* SyncReset */
+        g_assert_cmphex(rd(qts, g[i].b, FLUSH), ==, 0x80000000);
+        lpsc_go(qts, g[i].pd, g[i].lpsc, 3);    /* Enable: released */
+        g_assert_cmphex(rd(qts, g[i].b, FLUSH), ==, 0);
+        qtest_readl(qts, g[i].target);
+        g_assert_cmpint(qom_u32(qts, g[i].name, "flushed-count"), ==, 1);
+    }
+    qtest_quit(qts);
+}
+
 /*
  * A command timeout (3.2.7.3.1, 3.2.7.3.2.2, 3.2.7.3.3.3): a destination
  * that takes 128 gasket clocks to accept a command (property
@@ -682,6 +742,38 @@ static void test_mtog(void)
 }
 
 /*
+ * An initiator's MTOG is idle when it goes through reset (3.2.7.1,
+ * 3.2.7.2): MAIN R5FSS0 core 0 (PSC0 LPSC 93, PD_Pulsar_0 24, Table 5-11)
+ * behind the MAIN R5 MTOGs 16-23. Nothing is pending in QEMU, so IDLE_STAT
+ * reads 1 before, during and after the module reset, the reset is not
+ * held off (MDSTAT takes each state at the GO), and the initiator's reset
+ * leaves the MTOG's control (CTRL_MMR0) and a forced timeout as they were.
+ */
+static void test_mtog_initiator_reset(void)
+{
+    QTestState *qts = qtest_init("-machine j784s4-evm,ctrlmmr-lock=off");
+    const uint64_t gsk16 = 0x00104640;
+    static const uint32_t next[] = { 3, 1, 3, 0, 2, 3 };
+
+    qtest_writel(qts, gsk16, 0x00958003);           /* EN 1, forced */
+    g_assert_true(esm_raw(qts, MCU_ESM0, 44));
+    for (size_t i = 0; i < ARRAY_SIZE(next); i++) {
+        lpsc_go(qts, 24, 93, next[i]);
+        for (int n = 16; n <= 23; n++) {
+            g_assert_cmphex(qtest_readl(qts, 0x00104600 + 4 * n) >> 31,
+                            ==, 1);                 /* IDLE_STAT */
+        }
+        g_assert_cmphex(qtest_readl(qts, gsk16) & 0x00ffffff, ==,
+                        0x00958003);
+        g_assert_true(esm_raw(qts, MCU_ESM0, 44));
+    }
+    qtest_writel(qts, gsk16, 0x00000003);           /* SDL_MTOG_reset */
+    esm_clear(qts, MCU_ESM0, 44);
+    g_assert_false(esm_raw(qts, MCU_ESM0, 44));
+    qtest_quit(qts);
+}
+
+/*
  * 8- and 16-bit accesses reach only their bytes, a 64-bit one two
  * registers (the HW-VERIFY(bus) reading in ti-k3-stog.c).
  */
@@ -721,9 +813,12 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-stog/cmd-timeout", test_cmd_timeout);
     qtest_add_func("/j784s4-stog/ext-flush", test_ext_flush);
     qtest_add_func("/j784s4-stog/ext-flush-lpsc", test_ext_flush_lpsc);
+    qtest_add_func("/j784s4-stog/ext-flush-lpsc-ac", test_ext_flush_lpsc_ac);
     qtest_add_func("/j784s4-stog/mcu", test_mcu);
     qtest_add_func("/j784s4-stog/timer", test_timer);
     qtest_add_func("/j784s4-stog/mtog", test_mtog);
+    qtest_add_func("/j784s4-stog/mtog-initiator-reset",
+                   test_mtog_initiator_reset);
     qtest_add_func("/j784s4-stog/widths", test_widths);
     return g_test_run();
 }

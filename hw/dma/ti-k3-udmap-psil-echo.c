@@ -17,7 +17,9 @@
  * request is answered at once with a teardown packet. A packet sent to
  * destination thread "drop-tx-thread" (0: none) goes back with the PSI-L
  * drop signal set, as a peripheral that drops a packet it has started
- * (TRM 10.2.3.2.4.1). Example:
+ * (TRM 10.2.3.2.4.1). With "tdown-ack-ns" set, a Tx teardown packet is
+ * answered that many virtual ns later with the PSI-L teardown completion
+ * message a tchan with TX_TDTYPE 1 waits for. Example:
  *   -device ti-k3-psil-echo,udmap=/machine/soc/main-udmap,tx-thread=0xca80,
  *           tx-count=8,rx-thread=0x4a80
  * Its default threads (TX 0xca80-0xca87, RX 0x4a80) are ones TI's
@@ -33,6 +35,7 @@
 #include "qemu/osdep.h"
 #include "qapi/error.h"
 #include "qemu/module.h"
+#include "qemu/timer.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/dma/ti-k3-udmap.h"
 #include "migration/vmstate.h"
@@ -51,6 +54,10 @@ struct TIK3PsilEchoState {
     uint32_t rx_thread;
     uint32_t rx_flow;
     uint32_t drop_tx_thread;
+    /* 0: none; else a Tx teardown's completion message this much later */
+    uint64_t tdown_ack_ns;
+    QEMUTimer *tdown_timer;
+    uint32_t tdown_thread;
 };
 
 static bool echo_receive(void *opaque, uint32_t thread,
@@ -62,6 +69,12 @@ static bool echo_receive(void *opaque, uint32_t thread,
 
     if (pkt->teardown) {
         trace_ti_k3_psil_echo("tx teardown", thread, 0);
+        if (s->tdown_ack_ns) {
+            s->tdown_thread = thread;
+            timer_mod(s->tdown_timer,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                      s->tdown_ack_ns);
+        }
         return true;
     }
     rx = *pkt;
@@ -87,6 +100,19 @@ static bool echo_receive(void *opaque, uint32_t thread,
     st = ti_k3_udmap_psil_send(s->udmap, s->rx_thread, &rx);
     trace_ti_k3_psil_echo("echo", thread, st);
     return st != TI_K3_PSIL_NO_DESC;
+}
+
+static void echo_tdown_msg(void *opaque)
+{
+    TIK3PsilEchoState *s = opaque;
+
+    trace_ti_k3_psil_echo("tx teardown done", s->tdown_thread, 0);
+    ti_k3_udmap_psil_tdown_done(s->udmap, s->tdown_thread);
+}
+
+static bool echo_tdown_ack(void *opaque, uint32_t thread)
+{
+    return ((TIK3PsilEchoState *)opaque)->tdown_ack_ns != 0;
 }
 
 static void echo_teardown(void *opaque, uint32_t thread)
@@ -119,6 +145,7 @@ static const TIK3PsilEndpointOps echo_ops = {
     .teardown = echo_teardown,
     .space = echo_space,
     .pair = echo_pair,
+    .tdown_ack = echo_tdown_ack,
 };
 
 static void ti_k3_psil_echo_realize(DeviceState *dev, Error **errp)
@@ -140,6 +167,7 @@ static void ti_k3_psil_echo_realize(DeviceState *dev, Error **errp)
                    "thread (bit 15 set), rx-thread a source thread");
         return;
     }
+    s->tdown_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, echo_tdown_msg, s);
     if (!ti_k3_udmap_psil_register(s->udmap, s->tx_thread, s->tx_count,
                                    &echo_ops, s) ||
         !ti_k3_udmap_psil_register(s->udmap, s->rx_thread, 1, &echo_ops,
@@ -161,6 +189,7 @@ static const Property ti_k3_psil_echo_props[] = {
                        TI_K3_PSIL_FLOW_NONE),
     DEFINE_PROP_UINT32("drop-tx-thread", TIK3PsilEchoState, drop_tx_thread,
                        0),
+    DEFINE_PROP_UINT64("tdown-ack-ns", TIK3PsilEchoState, tdown_ack_ns, 0),
 };
 
 /*

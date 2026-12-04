@@ -1,7 +1,8 @@
 /*
  * qtest for the J784S4 VPAC HTS producer counts (hw/misc/ti-j784s4-vpac.c):
  * a scheduler enabled after its pipeline started, PROD_DEC, and the spare
- * schedulers' external channel start with START_LOOP_BACK.
+ * schedulers' external channel start with START_LOOP_BACK, and an HWA
+ * scheduler's BW limiter stretching the frame.
  *
  * Values: TI's register workbook J784S4_Registers_Public_20250808 sheet
  * 248_VPAC0, region VPAC_HTS_S_VBUSP: HWAn_SCHEDULER_CONTROL (SCH_EN 0,
@@ -9,7 +10,10 @@
  * write-only), PRODm_BUF_CONTROL (COUNT_DEC 30:23, reset 0x00802000),
  * PRODm_COUNT (COUNT 31:19, COUNT_POSTLOAD 18:10, COUNT_PRELOAD 8:0),
  * CONS0_CONTROL (SET_PEND 30 write-only), PIPELINE_CONTROL_p (PIPE_EN),
- * HWA12/HWA13_SCHEDULER_CONTROL START_LOOP_BACK (bit 23).
+ * HWA12/HWA13_SCHEDULER_CONTROL START_LOOP_BACK (bit 23), HWA1_HOP
+ * (HOP 0, HOP_THREAD_COUNT 13:1, TDONE_COUNT_EN 16, TDONE_COUNT 29:17),
+ * HWA1_BW_LIMITER (BW_LIMITER_EN 0, BW_TOKEN_COUNT 4:1, BW_CYCLE_COUNT
+ * 22:8).
  * Behaviour: TRM SPRUJ52E 6.7.2.13 (HTS), instances VPAC0 0x03800000,
  * VPAC1 0x03C00000.
  *
@@ -31,6 +35,10 @@
 #define HWA13_PROD0_CTL 0x0120c0
 #define HWA13_PROD0_BUF 0x0120c4
 #define HWA13_PROD0_CNT 0x0120c8
+
+#define HWA1_SCH        0x010360
+#define HWA1_HOP        0x010364
+#define HWA1_BW         0x01036c
 
 #define SCH(p)          (0x1000 | ((p) << 1) | 1)       /* DEBUG_RDY, SCH_EN */
 #define PROD_DEC        BIT(30)
@@ -213,11 +221,53 @@ static void test_start_loop_back(void)
     qtest_quit(q);
 }
 
+/*
+ * HWA1_BW_LIMITER: 100 tasks, 4 tokens, 7200 cycles (10 us at the
+ * 720 MHz VPAC clock) between task starts: the frame takes 96 * 10 us
+ * instead of frame-ns (100 us), TDONE_COUNT rising with it; cleared, the
+ * next frame takes frame-ns again.
+ */
+static void test_bw_limiter(void)
+{
+    QTestState *q = start();
+    uint32_t hop = BIT(16) | (100 << 1) | 1;     /* TDONE_COUNT_EN, HOP */
+    uint32_t bw = (7200 << 8) | (4 << 1) | 1;
+
+    wr(q, 0, HWA1_BW, bw);
+    g_assert_cmphex(rd(q, 0, HWA1_BW), ==, bw);
+    wr(q, 0, HWA1_HOP, hop);
+    wr(q, 0, HWA1_SCH, SCH(3));
+    wr(q, 0, PIPE_CTL(3), 1);
+    qtest_clock_step(q, 200000);
+    g_assert_cmphex(rd(q, 0, PIPE_CTL(3)), ==, 1);
+    g_assert_cmpuint(extract32(rd(q, 0, HWA1_HOP), 17, 13), ==, 20);
+    qtest_clock_step(q, 759000);
+    g_assert_cmphex(rd(q, 0, PIPE_CTL(3)), ==, 1);
+    qtest_clock_step(q, 2000);
+    g_assert_cmphex(rd(q, 0, PIPE_CTL(3)), ==, 0);
+    g_assert_cmpuint(extract32(rd(q, 0, HWA1_HOP), 17, 13), ==, 100);
+
+    /* tokens cover all tasks: no limit */
+    wr(q, 0, HWA1_HOP, BIT(16) | (4 << 1) | 1);
+    wr(q, 0, PIPE_CTL(3), 1);
+    qtest_clock_step(q, 101000);
+    g_assert_cmphex(rd(q, 0, PIPE_CTL(3)), ==, 0);
+
+    /* limiter off: frame-ns again */
+    wr(q, 0, HWA1_HOP, hop);
+    wr(q, 0, HWA1_BW, bw & ~1u);
+    wr(q, 0, PIPE_CTL(3), 1);
+    qtest_clock_step(q, 101000);
+    g_assert_cmphex(rd(q, 0, PIPE_CTL(3)), ==, 0);
+    qtest_quit(q);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("j784s4/vpac-hts/sch-en-late", test_sch_en_late);
     qtest_add_func("j784s4/vpac-hts/prod-dec", test_prod_dec);
     qtest_add_func("j784s4/vpac-hts/start-loop-back", test_start_loop_back);
+    qtest_add_func("j784s4/vpac-hts/bw-limiter", test_bw_limiter);
     return g_test_run();
 }

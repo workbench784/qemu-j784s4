@@ -99,6 +99,8 @@ struct MCanState {
     int64_t tx_free_ns;
     QEMUTimer *tx_timer;
     bool bitrate_timing;
+    /* an FD receiver destroyed our frame in its data phase */
+    bool data_phase_destroyed;
     /* timing=bitrate: until when this node receives (PSR.ACT = 10) */
     int64_t rx_busy_ns;
     /*

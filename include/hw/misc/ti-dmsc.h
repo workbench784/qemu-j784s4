@@ -1589,6 +1589,8 @@ uint32_t ti_dmsc_fwl_reg_read(TIDmscState *s, int fwl, uint32_t region,
                               unsigned word);
 void ti_dmsc_fwl_reg_write(TIDmscState *s, int fwl, uint32_t region,
                            unsigned word, uint32_t val);
+/* Firewalls with IDs @lo..@hi to the workbook's resets (a module reset). */
+void ti_dmsc_fwl_module_reset(TIDmscState *s, uint16_t lo, uint16_t hi);
 /*
  * The RM's grant of resource @index of unique type @type to the hosts the
  * RM board configuration assigns it (soc_data->fwl_rm_maps rows of that

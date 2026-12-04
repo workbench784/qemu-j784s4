@@ -2107,6 +2107,15 @@ static bool ti_j784s4_realize_r5f(TIJ784S4State *s, int i, Error **errp)
     qdev_prop_set_uint32(DEVICE(&c->cluster), "cluster-id", 1 + i);
     object_initialize_child(OBJECT(&c->cluster), "core0", &c->cpu,
                             ARM_CPU_TYPE_NAME("cortex-r5f"));
+    /*
+     * TRM 13.5.1: each R5F core has eight hardware breakpoints and six
+     * watchpoints. QEMU's cortex-r5 leaves DBGDIDR 0 (one of each, the
+     * register absent); give it the counts: WRPs 5 (31:28), BRPs 7
+     * (27:24), Version 3 (v7 Debug, 19:16), so DBGBVR/DBGBCR0-7 and
+     * DBGWVR/DBGWCR0-5 exist and match.
+     */
+    /* HW-VERIFY(debug): R5F DBGDIDR reads 0x57030000 apart from variant/revision; TI: TRM 13.5.1 gives eight breakpoints and six watchpoints only (not the context-matching count, the debug version or the PCSR/security bits); check: on a board, MRC p14, 0, r0, c0, c0, 0 on an R5F core: WRPs (31:28) 5 and BRPs (27:24) 7 confirm the counts; CONTEXT (23:20), Version (19:16) and bits 15:12 give the rest */
+    c->cpu.isar.dbgdidr = 0x57030000;
     memory_region_init(&c->view, o, vn, 4 * GiB);
     {
         g_autofree char *busn = g_strdup_printf("j784s4.%s-bus", in->name);
@@ -3175,8 +3184,9 @@ static bool ti_j784s4_router_inputs(TIJ784S4State *s, Error **errp)
  * TRIGGER 56320-56575) are the channels' global triggers (TRM
  * 10.2.3.2.2.9.2, Table 10-114: ti_k3_udmap_trigger_event(); an up
  * message is one trigger, its count and a down message are not used: my
- * reading, a trigger is a pulse). The BCDMA's (50176-50271) has no
- * trigger model.
+ * reading, a trigger is a pulse). The BCDMA's (TRIGGER 50176-50271)
+ * are its channels' global triggers the same way
+ * (ti_bcdma_csi_trigger_event()).
  */
 static void ti_j784s4_etl(void *opaque, uint32_t gevt, bool up, uint32_t cnt,
                           unsigned hops)
@@ -3199,8 +3209,11 @@ static void ti_j784s4_etl(void *opaque, uint32_t gevt, bool up, uint32_t cnt,
         return;
     }
     if (gevt >= 50176 && gevt <= 50271) {
-        qemu_log_mask(LOG_UNIMP, "j784s4: global event %u (up %d) is a "
-                      "BCDMA channel trigger, not modelled\n", gevt, up);
+        Object *b = object_resolve_path_component(OBJECT(s), "bcdma-csi");
+
+        if (up && b) {
+            ti_bcdma_csi_trigger_event(TI_J784S4_BCDMA_CSI(b), gevt - 50176);
+        }
         return;
     }
     qemu_log_mask(LOG_GUEST_ERROR, "j784s4: global event %u (up %d) has no "
@@ -5218,18 +5231,43 @@ static bool ti_j784s4_realize_stog(TIJ784S4State *s, Error **errp)
         sysbus_connect_irq(sbd, 0,
                            qdev_get_gpio_in(s->esm[j784s4_stog[i].esm],
                                             j784s4_stog[i].event));
-        /*
-         * The flush input from the unprotected side's reset (TRM SPRUJ52E
-         * 3.2.7.3): ipphy_to_rti_gpu_stog8's one target, RTI15, is on MAIN
-         * PSC0 LPSC 86 (LPSC_gpucom, Table 5-11), whose module reset level
-         * ("lpsc-mrst") drives the gasket's "ext-flush".
-         */
+    }
+    return true;
+}
+
+/*
+ * The gaskets' flush inputs from the unprotected side's reset (TRM SPRUJ52E
+ * 3.2.7.3: the flush input is shared with the reset of the unprotected
+ * side). Where a gasket's one self-test target (Table 5-197) sits on an
+ * LPSC of MAIN PSC0 (Table 5-11), that LPSC's module reset level
+ * ("lpsc-mrst") drives the gasket's "ext-flush", beside the module's own
+ * sink (through a split). Run after every other "lpsc-mrst" connection
+ * (ti_j784s4_realize_dmpac_foco() connects LPSC 103 directly). The other
+ * gaskets guard CBASS segments or ranges of several modules: their inputs
+ * stay unwired.
+ */
         /* HW-VERIFY(bus): ipphy_to_rti_gpu_stog8's flush input is RTI15's module reset (MAIN PSC0 LPSC 86 in SwRstDisable or SyncReset entered from Disable or Enable), so while that LPSC holds RTI15 in reset the gasket is in hardware flush (FLUSH.EXT_FL 1, accesses to RTI15 end in a bus error); out of a machine reset the input is low (FLUSH reads 0, the sheet's reset) although the LPSC starts in SwRstDisable; TI: TRM 3.2.7.3 "the flush input [is shared] with the reset of the unprotected side", Table 5-11 puts RTI15 on LPSC_gpucom, the gasket's name and its Table 5-197 self-test target (RTI15_CFG 0x022F0000) give RTI15 as its target; silent on which reset line reaches each gasket and on EXT_FL out of PORz; check: on the EVM with PSC0 power domain 20 on, set MDCTL86 (0x00400B58) = 3 and PTCMD (0x00400120) = 1 << 20, then MDCTL86 = 0 and GO again, read 0x02616010: the model is right if it reads 0x80000000, and a read of 0x022F0000 aborts */
-        if (!strcmp(j784s4_stog[i].name, "ipphy-to-rti-gpu-stog8") &&
-            !ti_j784s4_irq_add_sink(s, DEVICE(&s->main_psc), "lpsc-mrst",
-                                    86, qdev_get_gpio_in_named(dev,
-                                                               "ext-flush", 0),
-                                    "stog8-ext-flush", errp)) {
+/* HW-VERIFY(bus): ac_cfg_to_ac_cfg_non_safe_stog2's flush input is DMPAC0's module reset (MAIN PSC0 LPSC 103, LPSC_DMPAC, PD 28) and stog9's is CODEC0's (LPSC 114, PD 35), so while that LPSC holds its module in reset (SwRstDisable, SyncReset) the gasket is in hardware flush (FLUSH.EXT_FL 1, accesses to DMPAC0's 0x0F400000 window or CODEC0's 0x04210000 window end in a bus error); out of a machine reset the input is low; TI: TRM 3.2.7.3 shares the flush input with the unprotected side's reset, Table 5-197 and TI SDL's tog test give 0x0F400000 (DMPAC0) and 0x04210000 (CODEC0) as their self-test targets, Table 5-11 puts DMPAC0 on LPSC_DMPAC and CODEC0 on LPSC 114; silent on which reset line reaches each gasket; check: on the EVM with PSC0 power domain 28 on, MDCTL103 (0x00400B9C) = 3 and PTCMD (0x00400120) = 1 << 28, then MDCTL103 = 0 and GO again, read 0x02612010: 0x80000000 and an aborting read of 0x0F400000 mean the model is right; the same for CODEC0 with MDCTL114 (0x00400BC8), PD 35 (PTCMD_H 0x00400124 bit 3) and 0x02614010 */
+static bool ti_j784s4_stog_ext_flush(TIJ784S4State *s, Error **errp)
+{
+    static const struct {
+        const char *gasket;
+        unsigned lpsc;
+    } w[] = {
+        { "ipphy-to-rti-gpu-stog8", 86 },   /* RTI15, LPSC_gpucom */
+        { "ac-cfg-stog2", 103 },            /* DMPAC0, LPSC_DMPAC */
+        { "ac-cfg-stog9", 114 },            /* CODEC0 */
+    };
+
+    for (int i = 0; i < ARRAY_SIZE(w); i++) {
+        DeviceState *g = DEVICE(object_resolve_path_component(OBJECT(s),
+                                                              w[i].gasket));
+        g_autofree char *what = g_strdup_printf("%s-ext-flush", w[i].gasket);
+
+        if (!ti_j784s4_irq_add_sink(s, DEVICE(&s->main_psc), "lpsc-mrst",
+                                    w[i].lpsc,
+                                    qdev_get_gpio_in_named(g, "ext-flush", 0),
+                                    what, errp)) {
             return false;
         }
     }
@@ -5250,6 +5288,7 @@ static bool ti_j784s4_realize_stog(TIJ784S4State *s, Error **errp)
  * modelled: a real timeout (TIMEOUT_VAL), the flush of the initiator's
  * transactions; IDLE_STAT reads 1 (j784s4_ctrlmmr_stub_reset()).
  */
+/* HW-VERIFY(bus): an initiator's module reset (e.g. MAIN R5FSS0 core 0, PSC0 LPSC 93) completes at its GO with the initiator's MTOGs idle (IDLE_STAT 1) and their CTRL untouched; TI: TRM 3.2.7 "the IP cannot be brought down or reset until its MTOG is idle", 3.2.7.2 the MTOG isolates its initiator through reset, silent on what the PSC does while an MTOG is not idle and on which MTOGs 16-23 belong to which R5FSS0/1 port; check: on the EVM with R5FSS0 core 0 streaming reads, put LPSC 93 into SyncReset and read MAIN_MTOG16-19_CTRL IDLE_STAT and PSC0 PTSTAT */
 static const struct {
     uint8_t n;          /* MAIN_MTOGn; 0xff: MCU_MTOG0 */
     uint8_t esm;
@@ -5532,6 +5571,39 @@ static void j784s4_usart_div_resync(TIJ784S4State *s, bool all)
     }
 }
 
+/*
+ * MCU_OBSCLK_CTRL (sheet 76, WKUP_CTRL_MMR0 8000h, proxy A000h): the
+ * MCU_OBSCLK output divider divides by CLK_DIV (bits 11:8) + 1, a value
+ * loaded by the pulse a 1 written to CLK_DIV_LD (bit 16) makes, as for
+ * USARTn_CLK_CTRL: a CLK_DIV write alone changes nothing. The divider's
+ * output is TISCI's MCU_OBSCLK_DIV_OUT0 (157/192), parent 0 of the
+ * MCU_OBSCLK0 pin mux (OUT_MUX_SEL 0).
+ */
+/* HW-VERIFY(clk): MCU_OBSCLK_CTRL CLK_DIV takes effect only on a 0 -> 1 write of CLK_DIV_LD (a 1 written while it reads 1 loads nothing), as the model does for USARTn_CLK_CTRL; TI: sheet 76 says writing 1 "will generate a load pulse to load the OBSCLK divider value" and that the bit must not be set in the write that changes clk_div, silent on a 1 written over a 1; check: MCU_OBSCLK_CTRL 0x43008000 = 0x00000203 (MCU_PLLCTL_OBSCLK, /3, LD 0) then 0x00010203, scope the MCU_OBSCLK0 pin (pinmux it first): a third of the source; write 0x00010003: unchanged; 0x00000003 then 0x00010003: the whole source */
+#define J784S4_MCU_OBSCLK_CTRL      0x8000
+#define J784S4_MCU_OBSCLK_PROXY     0xa000
+#define J784S4_MCU_OBSCLK_DIV_SHIFT 8
+#define J784S4_MCU_OBSCLK_DIV_MASK  (0xfu << J784S4_MCU_OBSCLK_DIV_SHIFT)
+
+/* A write of MCU_OBSCLK_CTRL or its proxy: load on CLK_DIV_LD 0 -> 1. */
+static void j784s4_mcu_obsclk_written(TIJ784S4State *s, hwaddr offset)
+{
+    uint32_t v = 0;
+    bool ld;
+
+    if (offset != J784S4_MCU_OBSCLK_CTRL &&
+        offset != J784S4_MCU_OBSCLK_PROXY) {
+        return;
+    }
+    ti_k3_ctrlmmr_rw_get(&s->wkup_ctrlmmr, J784S4_MCU_OBSCLK_CTRL, &v);
+    ld = v & J784S4_USART_CLK_DIV_LD;
+    if (ld && !s->mcu_obsclk_ld) {
+        s->mcu_obsclk_div = extract32(v, J784S4_MCU_OBSCLK_DIV_SHIFT, 4);
+    }
+    s->mcu_obsclk_ld = ld;
+    ti_dmsc_clk_regs_changed(&s->dmsc);
+}
+
 static void j784s4_main_clksel(void *opaque, hwaddr offset, uint32_t value)
 {
     TIJ784S4State *s = opaque;
@@ -5763,6 +5835,11 @@ static uint32_t j784s4_clk_reg_read(void *opaque, unsigned int dom,
         return v;
     case TI_DMSC_REG_WKUP_MMR:
         ti_k3_ctrlmmr_rw_get(&s->wkup_ctrlmmr, offset, &v);
+        if (offset == J784S4_MCU_OBSCLK_CTRL) {
+            /* MCU_OBSCLK_DIV_OUT0 runs on the loaded divider */
+            v = deposit32(v, J784S4_MCU_OBSCLK_DIV_SHIFT, 4,
+                          s->mcu_obsclk_div);
+        }
         return v;
     case TI_DMSC_REG_MAIN_PLL:
         return ti_k3_pll_get_reg(&s->main_pll, slot, offset);
@@ -5798,6 +5875,17 @@ static void j784s4_clk_reg_write(void *opaque, unsigned int dom,
     }
     if (dom == TI_DMSC_REG_WKUP_MMR) {
         ti_k3_ctrlmmr_rw_set(&s->wkup_ctrlmmr, offset, value, mask);
+        if (offset == J784S4_MCU_OBSCLK_CTRL &&
+            (mask & J784S4_MCU_OBSCLK_DIV_MASK)) {
+            /* TISCI SET_FREQ of 157/192: the divider loaded, LD reads 1 */
+            ti_k3_ctrlmmr_rw_get(&s->wkup_ctrlmmr, offset, &value);
+            s->mcu_obsclk_div = extract32(value,
+                                          J784S4_MCU_OBSCLK_DIV_SHIFT, 4);
+            s->mcu_obsclk_ld = true;
+            ti_k3_ctrlmmr_rw_set(&s->wkup_ctrlmmr, offset,
+                                 J784S4_USART_CLK_DIV_LD,
+                                 J784S4_USART_CLK_DIV_LD);
+        }
         return;
     }
     ti_k3_ctrlmmr_rw_set(TI_K3_CTRLMMR(dom == TI_DMSC_REG_MCU_MMR ?
@@ -7032,6 +7120,7 @@ static void j784s4_wkup_ctrlmmr_write(void *opaque, hwaddr offset,
     TIJ784S4State *s = opaque;
 
     ti_j784s4_pad_written(s, true, offset, value);      /* PADCONFIGn */
+    j784s4_mcu_obsclk_written(s, offset);               /* MCU_OBSCLK_CTRL */
     if (offset == J784S4_WKUP_DEEPSLEEP_CTRL) {
         ti_j784s4_pad_ds_sync(s, false);    /* FORCE_DS_MAIN / _WKUP */
     }
@@ -8452,8 +8541,8 @@ static bool ti_j784s4_realize_ctrlmmr(TIJ784S4State *s, Error **errp)
  * (ti_j784s4_clec_links()). WKUP_I2C0 has its CLKSTOP_WAKEUP output
  * (property "clkstop-wakeup", GPIO out "clkstop-wakeup"; TRM 5.5.19.1,
  * appendix: WKUP_TIFS0/HSM0 NVIC input 181), left unconnected: TIFS is
- * firmware, not a modelled core, and WKUP_I2C0's LPSC is always on (no
- * clock stop request wired). MCU_I2C0-1's is "not supported" (5.5.19.2),
+ * firmware, not a modelled core, and no clock stop request of WKUP_I2C0's
+ * LPSC (WKUP_PSC0 LPSC 3) is wired. MCU_I2C0-1's is "not supported" (5.5.19.2),
  * the MAIN I2Cs have none. The board's targets
  * are attached by the machines (ti_k3_i2c_bus()); an address without one NACKs.
  */
@@ -9422,12 +9511,17 @@ static bool ti_j784s4_mcspi_resets(TIJ784S4State *s, Error **errp)
  * usart_mod_g_rst_n, "Module Reset"; 5.2.2 Table 5-11: those are LPSC 43
  * UART0-1, 44 UART2-3, 45 UART4-9, PD_mcanss). The PSC's "lpsc-rst" pulse
  * (a GO into SwRstDisable or SyncReset) resets every UART of that LPSC as
- * a system reset does; a GO into Disable keeps them. MCU_UART0 (LPSC 0)
- * and WKUP_UART0 (LPSC 3) are on WKUP_PSC0 always-on LPSCs software cannot
- * take into reset (Table 5-13): nothing wired there.
+ * a system reset does; a GO into Disable keeps them. WKUP_UART0 likewise
+ * from WKUP_PSC0 LPSC 3 (Table 5-28: psc_mod_wklp_wkup_gpio_rst drives
+ * WKUP_UART_0 usart_mod_g_rst_n; Table 5-13: LPSC_wkup_gpio 3 "WKUP_GPIO0,
+ * WKUP_GPIO1, WKUP_I2C0, WKUP_UART0", beside the GPIO and I2C resets of
+ * that LPSC). MCU_UART0 is on WKUP_PSC0's always-on LPSC 0, which software
+ * cannot take into reset: nothing wired there.
  */
+/* HW-VERIFY(uart): a GO that takes WKUP PSC0 LPSC 3 to SwRstDisable resets every register of WKUP_UART0 to its reset value; TI: TRM SPRUJ52E Table 5-28 names psc_mod_wklp_wkup_gpio_rst as WKUP_UART_0's usart_mod_g_rst_n source, silent on which registers it reaches; check: on the EVM with WKUP LPSC 3 in Enable write SCR 0x42300040 = 0x5A, then MDCTL3 0x42000A0C NEXT = 0, PTCMD 0x42000120 = 1, NEXT = 3, PTCMD = 1, read SCR: 0 means the model is right */
 /* HW-VERIFY(uart): a GO that takes MAIN PSC0 LPSC 43/44/45 to SwRstDisable resets every register of UART0-1/2-3/4-9 to its reset value (MDR1 7, LCR 0, SCR 0, the divisor 0); TI: TRM SPRUJ52E Table 5-28 names psc_mod_mnlp_main_mcanss_9/10/11 as the usart_mod_g_rst_n source, Table 5-11 puts UART0-9 under LPSC 43-45, silent on which registers the module reset reaches; check: on the EVM (UART8 the console, so use UART2 at 0x02820000) with LPSC 44 in Enable write SCR 0x02820040 = 0x5A, then MDCTL44 0x00400AB0 NEXT = 0, PTCMD 0x00400120 = 2, NEXT = 3, PTCMD = 2, read SCR: 0 means the model is right */
 #define J784S4_UART_LPSC_FIRST  43
+#define J784S4_WKUP_UART0_LPSC  3       /* WKUP_PSC0 */
 
 static void ti_j784s4_uart_lpsc_rst(void *opaque, int n, int level)
 {
@@ -9435,6 +9529,10 @@ static void ti_j784s4_uart_lpsc_rst(void *opaque, int n, int level)
     static const uint8_t first[3] = { 0, 2, 4 }, num[3] = { 2, 2, 6 };
 
     if (!level) {
+        return;
+    }
+    if (n == 3) {
+        am64_uart_module_reset(&s->wkup_uart0);
         return;
     }
     for (int i = first[n]; i < first[n] + num[n] &&
@@ -9454,7 +9552,11 @@ static bool ti_j784s4_uart_lpsc(TIJ784S4State *s, Error **errp)
             return false;
         }
     }
-    return true;
+    return ti_j784s4_irq_add_sink(s, DEVICE(&s->wkup_psc), "lpsc-rst",
+                                  J784S4_WKUP_UART0_LPSC,
+                                  qemu_allocate_irq(ti_j784s4_uart_lpsc_rst,
+                                                    s, 3),
+                                  "wkup-uart-lpsc-rst", errp);
 }
 
 /*
@@ -9508,12 +9610,17 @@ static bool ti_j784s4_adc_lpsc(TIJ784S4State *s, Error **errp)
  * the MCAN: 12.4.4.3.3.8, the wrapper's "clkstop-req"/"clkstop-ack").
  * LPSC 43 UART0-1, 44 UART2-3, 45 UART4-9 (UART_SYSC.IDLEMODE), 46
  * I2C1-3 and 47 I2C4-6 (I2C_SYSC.IDLEMODE; the LPSCs of the module
- * resets, ti_j784s4_i2c_lpsc_rst()). MCU_MCAN0/1, MCU_SPI0-2 and the
- * MCU/WKUP UARTs and I2Cs are on WKUP_PSC0 LPSCs software cannot switch
- * off (Table 5-13), I2C0 on PSC0 LPSC 7 with other modules: no handshake
- * wired there. LPSC 3 MCASP0-4 (PWRIDLESYSCONFIG.IDLEMODE, 12.5.2.3.9).
+ * resets, ti_j784s4_i2c_lpsc_rst()). MCU_SPI0-2, MCU_UART0 and
+ * MCU_I2C0-1 are on WKUP_PSC0's always-on LPSC 0 (Table 5-13), I2C0 on
+ * PSC0 LPSC 7 with other modules: no handshake wired there. MCU_MCAN0/1
+ * (WKUP_PSC0 LPSC 8/9) and WKUP_UART0/WKUP_I2C0 (LPSC 3) can be switched
+ * off; their handshake with WKUP_PSC0 is not modelled (the GO does not
+ * wait), their module resets are (ti_j784s4_mcan_lpsc_rst(),
+ * ti_j784s4_uart_lpsc_rst()). LPSC 3 MCASP0-4 (PWRIDLESYSCONFIG.IDLEMODE,
+ * 12.5.2.3.9).
  */
 #define J784S4_MCAN0_LPSC       34
+#define J784S4_MCU_MCAN0_LPSC   8       /* WKUP_PSC0 */
 #define J784S4_UART0_LPSC       43
 #define J784S4_I2C1_LPSC        46
 #define J784S4_MCASP_LPSC       3       /* LPSC_per_audio: MCASP0-4 */
@@ -9536,15 +9643,20 @@ static void ti_j784s4_clkstop_wire(TIJ784S4State *s, unsigned lpsc,
  * Enable first waits for the clock stop acknowledge) resets each MCANSS
  * of the LPSC, wrapper, core and ECC aggregator (ti_mcanss_module_reset()):
  * registers, message RAM, a wakeup request still raised
- * (12.4.4.3.3.8.3). MCU_MCAN0/1 are on WKUP_PSC0 LPSCs software cannot
- * switch off (Table 5-13): nothing to wire.
+ * (12.4.4.3.3.8.3). MCU_MCAN0/1 likewise from WKUP_PSC0 (Table 5-28:
+ * psc_mod_wklp_mcu_mcan_0/1 drive MCU_MCANSS_0/1 mcanss_rst_mod_g_rst_n;
+ * Table 5-13: LPSC_mcu_mcan_0 8, LPSC_mcu_mcan_1 9, PD 0, which cannot be
+ * switched off while its LPSCs can).
+ * HW-VERIFY(mcan): a GO that takes WKUP PSC0 LPSC 8 to SwRstDisable resets MCU_MCAN0 as LPSC 34 resets MCAN0; TI: Table 5-28 names psc_mod_wklp_mcu_mcan_0 as the source of MCU_MCANSS_0 mcanss_rst_mod_g_rst_n, silent on what it reaches; check: with WKUP LPSC 8 in Enable write MCU_MCAN0's CCCR 0x40528018 = 0x3 and NBTP 0x4052801C = 0x02000A03, take LPSC 8 to SwRstDisable and back to Enable (MDCTL8 0x42000A20 = 0 then 3, PTCMD 0x42000120 = 0x1 each time) and read NBTP: 0x06000A03 is the model
  * HW-VERIFY(mcan): LPSC 38 resets MCAN4-9 and LPSC 39 MCAN10-17 as LPSC 34-37 reset MCAN0-3; TI: Table 5-11 puts MCAN4-9 under LPSC 38 and MCAN10-17 under LPSC 39, Table 5-28 lists module resets only for MAIN_MCANSS_0-3; check: with LPSC 38 in Enable write MCAN4's CCCR 0x02741018 = 0x3 and NBTP 0x0274101C = 0x02000A03, take LPSC 38 to SwRstDisable and back to Enable (MDCTL_38 0x00400A98 = 0 then 3, PTCMD 0x00400120 = 0x2 each time) and read NBTP: 0x06000A03 (its reset value) is the model
  */
 static void ti_j784s4_mcan_lpsc_rst(void *opaque, int n, int level)
 {
     TIJ784S4State *s = opaque;
-    int first = n < 4 ? n : n == 4 ? 4 : 10;
-    int last = n < 4 ? n : n == 4 ? 9 : TI_J784S4_MCAN_MAIN_NUM - 1;
+    int first = n < 4 ? n : n == 4 ? 4 : n == 5 ? 10 :
+                TI_J784S4_MCAN_MAIN_NUM + n - 6;    /* 6, 7: MCU_MCAN0/1 */
+    int last = n < 4 || n > 5 ? first : n == 4 ? 9 :
+               TI_J784S4_MCAN_MAIN_NUM - 1;
 
     if (!level) {
         return;
@@ -9561,6 +9673,17 @@ static bool ti_j784s4_mcan_resets(TIJ784S4State *s, Error **errp)
 
         if (!ti_j784s4_irq_add_sink(s, DEVICE(&s->main_psc), "lpsc-rst",
                                     J784S4_MCAN0_LPSC + k,
+                                    qemu_allocate_irq(ti_j784s4_mcan_lpsc_rst,
+                                                      s, k),
+                                    what, errp)) {
+            return false;
+        }
+    }
+    for (int k = 6; k < 8; k++) {
+        g_autofree char *what = g_strdup_printf("mcu-mcan-lpsc%d", k - 6);
+
+        if (!ti_j784s4_irq_add_sink(s, DEVICE(&s->wkup_psc), "lpsc-rst",
+                                    J784S4_MCU_MCAN0_LPSC + k - 6,
                                     qemu_allocate_irq(ti_j784s4_mcan_lpsc_rst,
                                                       s, k),
                                     what, errp)) {
@@ -11806,6 +11929,21 @@ static bool ti_j784s4_navss_dma_aliases(TIJ784S4State *s, Error **errp)
 /* HW-VERIFY(power): a GO that takes MAIN PSC0 LPSC 0 (LPSC_main_alwayson) to SwRstDisable resets the main UDMA, ring accelerator and UDMASS INTA; TI: TRM SPRUJ52E Table 5-28 (LPSC 0 drives MAIN_NAVSS_0 udmass mod_g_rst_n), Table 5-11 (PD 0 cannot be disabled, silent on LPSC 0 itself); check: with JTAG on an MCU R5F only, write RING_BA_LO of ring 10 (0x31080A40) = 0x80001000 and UTC_CTRL (0x3115001C) = 0xC800, then MDCTL_0 0x00400A00 = 0, PTCMD 0x00400120 = 1, MDCTL_0 = 3, PTCMD = 1: both reading 0 again means the model is right */
 #define J784S4_UDMASS_LPSC      0
 
+/*
+ * The same module reset (Table 5-28: MAIN_NAVSS_0 udmass_rst_mod_g_rst_n
+ * and modss_rst_mod_g_rst_n, both from psc_mod_mnlp_main_alwayson_rs)
+ * puts main NAVSS0's firewalls back at the workbook's resets (register
+ * workbook NAVSS0_UDMASS and NAVSS0_MODSS sheets: every row's "Reset
+ * Source" vd2gclk_mod_g_rst_n), without system firmware's boot
+ * configuration, and clears their _GLB loggers; the VIRTSS firewalls
+ * are left alone (no reset row of 5.3.2 names VIRTSS).
+ */
+/* HW-VERIFY(firewall): a GO that takes MAIN PSC0 LPSC 0 to SwRstDisable or SyncReset resets the main NAVSS firewall registers (UDMASS IDs 4128-4395, MODSS IDs 4608-4708 at 0x45000000 + 0x400 x ID) to the workbook's resets and clears NAVSS0_UDMASS_DMSC_GLB and NAVSS0_MODSS_DMSC_GLB; TI: the workbook gives vd2gclk_mod_g_rst_n as every row's reset source and TRM 5.3.2 Table 5-28 the main NAVSS module resets from the always-on LPSC, silent on whether the DMSC-side firewall registers follow that reset; check: from TIFS's context (JTAG) set 0x454257A0 (4224 channel 701 CONTROL) to 0xA, take MDCTL_0 0x00400A00 = 0, PTCMD 0x00400120 = 1, then MDCTL_0 = 3, PTCMD = 1, and read it again: 0 means the model is right */
+#define J784S4_MAIN_UDMASS_FWL_LO 4096
+#define J784S4_MAIN_UDMASS_FWL_HI 4607
+#define J784S4_MAIN_MODSS_FWL_LO  4608
+#define J784S4_MAIN_MODSS_FWL_HI  4711
+
 static void ti_j784s4_udmass_lpsc_rst(void *opaque, int line, int level)
 {
     TIJ784S4State *s = opaque;
@@ -11814,6 +11952,38 @@ static void ti_j784s4_udmass_lpsc_rst(void *opaque, int line, int level)
         device_cold_reset(DEVICE(&s->main_udmap));
         device_cold_reset(s->ringacc);
         device_cold_reset(s->inta);
+        ti_j784s4_fwl_module_reset(&s->fwl, "NAVSS0_UDMASS_DMSC_GLB",
+                                   J784S4_MAIN_UDMASS_FWL_LO,
+                                   J784S4_MAIN_UDMASS_FWL_HI);
+        ti_j784s4_fwl_module_reset(&s->fwl, "NAVSS0_MODSS_DMSC_GLB",
+                                   J784S4_MAIN_MODSS_FWL_LO,
+                                   J784S4_MAIN_MODSS_FWL_HI);
+    }
+}
+
+/*
+ * MCU NAVSS0's firewalls (register workbook sheet 184 MCU_NAVSS0_MODSS:
+ * the DMSC-side registers of firewalls 6146-6288, every row "Reset
+ * Source" vd2gclk_mod_g_rst_n) and its _GLB logger reset with the MCU
+ * NAVSS module reset, which TRM SPRUJ52E 5.3.2 Table 5-28 takes from
+ * WKUP_PSC_0 psc_mod_wklp_wkup_alwayson_rs (MCU_NAVSS_0
+ * modss_rst_mod_g_rst_n), the module reset of WKUP_PSC0 LPSC 0
+ * (LPSC_wkup_alwayson). Its "lpsc-rst" pulse (a GO into SwRstDisable or
+ * SyncReset) puts those firewalls back at the workbook's resets, without
+ * system firmware's boot configuration, and clears the logger.
+ */
+/* HW-VERIFY(firewall): a GO that takes WKUP_PSC0 LPSC 0 (LPSC_wkup_alwayson) to SwRstDisable or SyncReset resets the MCU NAVSS firewall registers (IDs 6146-6288 at 0x45000000 + 0x400 x ID) to the workbook's resets, losing system firmware's configuration, and clears MCU_NAVSS0_MODSS_DMSC_GLB; TI: workbook sheet 184 gives vd2gclk_mod_g_rst_n as every row's reset source and TRM 5.3.2 the MCU NAVSS module reset from the always-on LPSC, silent on whether the DMSC-side firewall registers follow that reset rather than the DMSC's own; check: from TIFS's context (JTAG) read 0x45602400 (6160 channel 0 CONTROL) after setting it to 0xA, take MDCTL_0 0x42000A00 = 0, PTCMD 0x42000120 = 1, then MDCTL_0 = 3, PTCMD = 1, and read it again: 0 means the model is right */
+#define J784S4_MCU_NAVSS_FWL_LO 6144
+#define J784S4_MCU_NAVSS_FWL_HI 6303
+
+static void ti_j784s4_mcu_navss_lpsc_rst(void *opaque, int line, int level)
+{
+    TIJ784S4State *s = opaque;
+
+    if (level) {
+        ti_j784s4_fwl_module_reset(&s->fwl, "MCU_NAVSS0_MODSS_DMSC_GLB",
+                                   J784S4_MCU_NAVSS_FWL_LO,
+                                   J784S4_MCU_NAVSS_FWL_HI);
     }
 }
 
@@ -18104,6 +18274,10 @@ static void ti_j784s4_realize_soc(DeviceState *dev, Error **errp)
         !ti_j784s4_connect_audio_lpsc(s, errp) ||
         !ti_j784s4_connect_spinlock_lpsc(s, errp) ||
         !ti_j784s4_connect_udmass_lpsc(s, errp) ||
+        !ti_j784s4_irq_add_sink(s, DEVICE(&s->wkup_psc), "lpsc-rst", 0,
+                                qemu_allocate_irq(ti_j784s4_mcu_navss_lpsc_rst,
+                                                  s, 0),
+                                "mcu-navss-fwl-lpsc", errp) ||
         !ti_j784s4_uart_lpsc(s, errp) ||
         !ti_j784s4_adc_lpsc(s, errp) ||
         !ti_j784s4_realize_vpac(s, errp) ||
@@ -18125,6 +18299,7 @@ static void ti_j784s4_realize_soc(DeviceState *dev, Error **errp)
         !ti_j784s4_realize_stog(s, errp) ||
         !ti_j784s4_realize_cbass_stubs(s, errp) ||
         !ti_j784s4_realize_dmpac_foco(s, errp) ||
+        !ti_j784s4_stog_ext_flush(s, errp) ||   /* after every lpsc-mrst */
         !ti_j784s4_router_inputs(s, errp) ||
         !ti_j784s4_realize_pads(s, errp) ||
         !ti_j784s4_realize_ccdebug(s, errp)) {
@@ -18294,6 +18469,9 @@ static void ti_j784s4_reset_hold(Object *obj, ResetType type)
     j784s4_mtog_reset(s, true);
     /* CTRL_MMR0 resets with the machine: every UART divider back at /4 */
     j784s4_usart_div_resync(s, true);
+    /* so does WKUP_CTRL_MMR0: MCU_OBSCLK_CTRL CLK_DIV 0, LD 0 */
+    s->mcu_obsclk_div = 0;
+    s->mcu_obsclk_ld = false;
 }
 
 /* The machine's reset, after every unit's own (the exit phase). */
@@ -18492,6 +18670,26 @@ static const VMStateDescription vmstate_ti_j784s4_usart_div = {
     },
 };
 
+/* The loaded MCU_OBSCLK divider, when off its reset. */
+static bool ti_j784s4_mcu_obsclk_needed(void *opaque)
+{
+    TIJ784S4State *s = opaque;
+
+    return s->mcu_obsclk_div || s->mcu_obsclk_ld;
+}
+
+static const VMStateDescription vmstate_ti_j784s4_mcu_obsclk = {
+    .name = "ti-j784s4/mcu-obsclk-div",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ti_j784s4_mcu_obsclk_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8(mcu_obsclk_div, TIJ784S4State),
+        VMSTATE_BOOL(mcu_obsclk_ld, TIJ784S4State),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static const VMStateDescription vmstate_ti_j784s4 = {
     .name = "ti-j784s4",
     .version_id = 1,
@@ -18537,6 +18735,7 @@ static const VMStateDescription vmstate_ti_j784s4 = {
         &vmstate_ti_j784s4_adc_trig,
         &vmstate_ti_j784s4_timer_genf,
         &vmstate_ti_j784s4_usart_div,
+        &vmstate_ti_j784s4_mcu_obsclk,
         NULL
     },
 };

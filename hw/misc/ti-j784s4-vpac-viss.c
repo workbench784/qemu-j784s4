@@ -31,6 +31,9 @@
  *   counted: the histogram itself is image processing (vision ruling).
  * - A VISS frame (HTS HWA0 pipeline, ti-j784s4-vpac.c): H3A_PCR BUSYAF /
  *   BUSYAEAWB from start to end and the AEW, AF and H3A events at the end;
+ *   OVF and the H3A buffer overflow event when no LSE H3A channel takes it;
+ *   FLEXCC_INT_STATUS OVERFLOW_IF_* and the FCC output overflow event for
+ *   each enabled FCC output interface no enabled LSE output channel takes;
  *   the LSE output frame-start event; LSE STATUS_IDLE_MODE shows the
  *   enabled channels active during the frame; the debug status events
  *   (SOF/SOL/EOL/EOF, VS/VE/HS/HE) that their DBG_CTL enables; GLBCE
@@ -66,6 +69,7 @@
 #define   NSF4V_EN              BIT(1)
 #define   CAC_EN                BIT(2)
 #define FCP2_CNTL               0x100040
+#define LSEOUT_MUX_CNTL         0x100044
 #define   FCP2_PIXCLK_EN        BIT(0)
 #define VISS_DBG_CTL            0x100080
 #define   PRTL_WR_EN            BIT(1)
@@ -115,6 +119,7 @@
 #define   H3A_BUSYAF            BIT(15)
 #define   H3A_AEW_EN            BIT(16)
 #define   H3A_BUSYAEAWB         BIT(18)
+#define   H3A_OVF               BIT(21)
 #define H3A_ADVANCED            0x12047c
 #define   H3A_ADV_AF_MODE       BIT(0)
 #define   H3A_ADV_AEW_MODE      BIT(4)
@@ -160,12 +165,14 @@
 #define EV_H3A_AEW              1
 #define EV_H3A_AF               2
 #define EV_H3A                  3
+#define EV_H3A_BUF_OVF          4
 #define EV_NSF4V_LINEMEM_ERR    5
 #define EV_GLBCE_CFG_ERR        8
 #define EV_GLBCE_FILT_START     9
 #define EV_GLBCE_FILT_DONE      10
 #define EV_FCFA_CFG_ERR         14
 #define EV_FCC_CFG_ERR          15
+#define EV_FCC_OUTIF_OVF        16
 #define EV_FCC_HIST_READ_ERR    17
 #define EV_EE_CFG_ERR           18
 #define EV_LSE_SL2_RD_ERR       21
@@ -605,6 +612,66 @@ static uint32_t viss_fcc_if_mask(TIJ784S4VpacState *s, hwaddr fcp)
     return m;
 }
 
+/*
+ * HW-VERIFY(vpac-viss): an FCC output interface (FLEXCC_CFG_1 Y12OUTEN, C12OUTEN, Y8R8OUTEN, C8G8OUTEN, S8B8OUTEN; FCP, and FCP2 with FCP2_CNTL.PIXCLK_EN) that no enabled LSE output channel takes overflows its FIFO in a frame: FLEXCC_INT_STATUS OVERFLOW_IF_<if> (R/W1TC) is set and VISS event 16 (FCC_OUTIF_OVF_ERR) fires at the frame's end. LSE output channel j (DST_BUF_BA_j.ENABLE) takes the interface LSEOUT_MUX_CNTL selects for it (Y12SEL / Y8SEL: FCP Y12, FCP2 Y12, FCP Y8, FCP2 Y8; UV12SEL / UV8SEL: FCP UV12, FCP2 UV12, FCP UV8, FCP2 UV8; S8SEL: FCP S8, FCP2 S8; Y8 = Y8R8, UV8 = C8G8, S8 = S8B8), channel 0 or 2 with YUV422_OUT_EN also channel 1's or 3's; an invalid select takes none; with the interface taken the model never overflows (no SL2 back-pressure); TI: sheet 248 FLEXCC_INT_STATUS OVERFLOW_IF_* "set when fifo overflows causing frame corruption", LSEOUT_MUX_CNTL, TRM 6.7.2.4 VISS event 16 "Merged all FCC output overflow error sources", what makes the FIFO overflow is silent; check: on an EVM with FLEXCC_CFG_1 (0x03910004) Y12OUTEN set and DST_BUF_BA_0 (0x0390045C) bit 31 clear run one PDK vhwa_viss_test frame, then read FLEXCC_INT_STATUS (0x03910068) bit 0 and STATUS_REG_LEVEL_VPAC_OUT_0_0 (0x03804500) bit 16
+ */
+static void viss_fcc_overflow(TIJ784S4VpacState *s)
+{
+    /* LSE channel j: select field position and its choices as (fcp2, if) */
+    static const struct {
+        uint8_t lsb, width, n;
+        uint8_t pick[4][2];
+    } mux[5] = {
+        { 0, 3, 4, { { 0, 0 }, { 1, 0 }, { 0, 2 }, { 1, 2 } } },   /* Y12SEL */
+        { 4, 3, 4, { { 0, 1 }, { 1, 1 }, { 0, 3 }, { 1, 3 } } },   /* UV12SEL */
+        { 8, 3, 4, { { 0, 0 }, { 1, 0 }, { 0, 2 }, { 1, 2 } } },   /* Y8SEL */
+        { 12, 3, 4, { { 0, 1 }, { 1, 1 }, { 0, 3 }, { 1, 3 } } },  /* UV8SEL */
+        { 16, 2, 2, { { 0, 4 }, { 1, 4 } } },                      /* S8SEL */
+    };
+    uint32_t sel = viss_rd(s, LSEOUT_MUX_CNTL);
+    uint32_t taken[2] = { 0, 0 };
+    bool ovf = false;
+
+    for (int j = 0; j < 5; j++) {
+        bool on = viss_rd(s, LSE_DST_BUF_BA(j)) & LSE_BUF_ENABLE;
+
+        if (!on && (j == 1 || j == 3)) {
+            on = (viss_rd(s, LSE_DST_BUF_BA(j - 1)) & LSE_BUF_ENABLE) &&
+                 (viss_rd(s, LSE_DST_BUF_CFG(j - 1)) & DST_YUV422_OUT_EN);
+        }
+        if (on) {
+            unsigned v = extract32(sel, mux[j].lsb, mux[j].width);
+
+            if (v < mux[j].n) {
+                taken[mux[j].pick[v][0]] |= BIT(mux[j].pick[v][1]);
+            }
+        }
+    }
+    for (int f = 0; f < 2; f++) {
+        hwaddr fcp = f ? FCP2 : 0;
+        uint32_t cfg = viss_rd(s, fcp + FCC_CFG_1);
+        uint32_t used = (cfg & BIT(11)) ? BIT(0) : 0;
+        uint32_t lost;
+
+        if (f && !viss_blk_on(s, BLK_FCP2)) {
+            continue;
+        }
+        for (int i = 0; i < 4; i++) {           /* UV12 Y8R8 C8G8 S8B8 */
+            if (extract32(cfg, 12 + 2 * i, 2)) {
+                used |= BIT(1 + i);
+            }
+        }
+        lost = used & ~taken[f];
+        if (lost) {
+            viss_set(s, fcp + FCC_INT_STATUS, lost);
+            ovf = true;
+        }
+    }
+    if (ovf) {
+        ti_vpac_event(s, EV_VISS, EV_FCC_OUTIF_OVF);
+    }
+}
+
 static void viss_dbg_events(TIJ784S4VpacState *s, bool start)
 {
     for (unsigned i = 0; i < ARRAY_SIZE(viss_dbg); i++) {
@@ -719,6 +786,13 @@ void ti_vpac_viss_frame(TIJ784S4VpacState *s, bool start)
     if (pcr & (H3A_AEW_EN | H3A_AF_EN)) {
         ti_vpac_event(s, EV_VISS, EV_H3A);
     }
+    /* HW-VERIFY(vpac-viss): a frame with an H3A engine on (PCR AF_EN or AEW_EN) while the LSE H3A output channel is off (H3A_BUF_BA.ENABLE 0) overflows the H3A output buffer: PCR.OVF is set (R/W1TC) and the RAWFE_H3A_BUF_OVRFLOW event fires at the frame's end; with the channel on the model never overflows (it does not model SL2 back-pressure); TI: sheet 248 H3A_PCR.OVF "H3A module overflow status bit ... while writing out the data", TRM 6.7.3.2.3.1 H3A_BUF_OVRFLOW_PULSE_INTR "Generated when an overflow occurs in the H3a output buffer" and 6.7.2.4 VISS event 4, what makes the buffer overflow and when OVF is set are silent; check: on an EVM with AEW_EN in H3A_PCR (0x03920404) and H3A_BUF_BA (0x039004F8) bit 31 clear run one PDK vhwa_viss_test frame, then read 0x03920404 bit 21 and STATUS_REG_LEVEL_VPAC_OUT_0_0 (0x03804500) bit 4 */
+    if ((pcr & (H3A_AEW_EN | H3A_AF_EN)) &&
+        !(viss_rd(s, LSE_H3A_BUF_BA) & LSE_BUF_ENABLE)) {
+        viss_set(s, H3A_PCR, H3A_OVF);
+        ti_vpac_event(s, EV_VISS, EV_H3A_BUF_OVF);
+    }
+    viss_fcc_overflow(s);
     /* HW-VERIFY(vpac-viss): with GLBCE on, GLBCE filters after each frame and that ends at once: GLBCE_INT_STAT FILT_START, FILT_DONE and their INTD events; TI: TRM 6.7.3.1.12.2 "active frame window is from VS_IN to Filter done", sheet 248 GLBCE_INT_STAT FILT_START / FILT_DONE, the filter's length is silent; check: on an EVM with GLBCE_EN run one VISS frame and read GLBCE_INT_STAT (0x03900108) */
     if (viss_blk_on(s, BLK_GLBCE)) {
         viss_set(s, GLBCE_INT_STAT, GLBCE_FILT_START | GLBCE_FILT_DONE);

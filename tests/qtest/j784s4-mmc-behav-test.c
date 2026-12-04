@@ -1103,6 +1103,158 @@ static void test_cmd_not_issued(void)
 }
 
 /*
+ * The bus faults of TRM 12.3.6.1 ("inject-error", no wire in the model):
+ * a response's CRC, end bit and index, a read block's CRC; the CRC and
+ * index checks only with COMMAND CMD_CRC_CHK_ENA / CMD_INDEX_CHK_ENA
+ */
+static void test_bus_faults(void)
+{
+    static const unsigned rsp[] = { 0x02, 0x04, 0x08 };
+    QTestState *q = start(false);
+
+    emmc_up(q);
+    for (int i = 0; i < 3; i++) {
+        clr(q);
+        inject(q, rsp[i]);
+        g_assert_cmphex(cmd(q, 13, 0x00010000, R1, 0) & 0x8000, ==, 0x8000);
+        g_assert_cmphex(qtest_readw(q, SD0 + ERRINTSTS), ==, rsp[i]);
+        g_assert_cmphex(qtest_readl(q, SD0 + PRNSTS) & PS_INH_CMD, ==,
+                        PS_INH_CMD);
+        qtest_writeb(q, SD0 + SWRST, 0x02);
+    }
+    /* checks off (COMMAND 0x02: 48-bit response only): taken as it is */
+    clr(q);
+    inject(q, 0x0a);
+    g_assert_cmphex(cmd(q, 13, 0x00010000, 0x02, 0) & 0x8001, ==, 0x0001);
+    g_assert_cmphex(qtest_readw(q, SD0 + ERRINTSTS), ==, 0);
+    g_assert_cmphex((qtest_readl(q, SD0 + RSP0) >> 9) & 0xf, ==, 4);
+    /* the end bit is checked whatever COMMAND says */
+    clr(q);
+    inject(q, 0x04);
+    cmd(q, 13, 0x00010000, 0x02, 0);
+    g_assert_cmphex(qtest_readw(q, SD0 + ERRINTSTS), ==, 0x04);
+    qtest_writeb(q, SD0 + SWRST, 0x02);
+    /* a read block with a bad CRC: Data CRC Error */
+    clr(q);
+    inject(q, 0x20);
+    qtest_writel(q, SD0 + BLKSIZE, 0x00010200);
+    cmd(q, 17, 0, R1 | DATA, 0x10);
+    g_assert_cmphex(qtest_readw(q, SD0 + ERRINTSTS), ==, 0x20);
+    g_assert_cmphex(qtest_readw(q, SD0 + NORINTSTS) & 0x8002, ==, 0x8000);
+    stop(q);
+}
+
+static void line_ns(QTestState *q, unsigned ns)
+{
+    qobject_unref(qtest_qmp_assert_success_ref(q,
+        "{'execute': 'qom-set', 'arguments': {'path': "
+        "'/machine/soc/main_sdhci0', 'property': 'cmd-line-ns', "
+        "'value': %u}}", ns));
+}
+
+/*
+ * Command Inhibit (CMD) is 1 while a command is on the CMD line (TRM
+ * 12.3.6.4.1.7.1.1); "cmd-line-ns" gives a command its time on the line
+ */
+static void test_cmd_on_line(void)
+{
+    QTestState *q = start(false);
+
+    emmc_up(q);
+    line_ns(q, 5 * US);
+    clr(q);
+    g_assert_cmphex(cmd(q, 13, 0x00010000, R1, 0) & 0x8001, ==, 0);
+    g_assert_cmphex(qtest_readl(q, SD0 + PRNSTS) & PS_INH_CMD, ==,
+                    PS_INH_CMD);
+    /* a CMD7 deselect and a new argument written meanwhile: no effect */
+    g_assert_cmphex(cmd(q, 7, 0, 0, 0) & 0x8001, ==, 0);
+    qtest_clock_step(q, 4 * US);
+    g_assert_cmphex(qtest_readl(q, SD0 + PRNSTS) & PS_INH_CMD, ==,
+                    PS_INH_CMD);
+    g_assert_cmphex(qtest_readw(q, SD0 + NORINTSTS) & 0x0001, ==, 0);
+    /* off the line: Command Complete, CMD13's own response (tran) */
+    qtest_clock_step(q, 1 * US);
+    g_assert_cmphex(qtest_readl(q, SD0 + PRNSTS) & PS_INH_CMD, ==, 0);
+    g_assert_cmphex(qtest_readw(q, SD0 + NORINTSTS) & 0x8001, ==, 0x0001);
+    g_assert_cmphex((qtest_readl(q, SD0 + RSP0) >> 9) & 0xf, ==, 4);
+    g_assert_cmphex(qtest_readl(q, SD0 + ARGUMENT), ==, 0);
+    /* Software Reset For CMD Line abandons the command on the line */
+    clr(q);
+    cmd(q, 13, 0x00010000, R1, 0);
+    qtest_writeb(q, SD0 + SWRST, 0x02);
+    g_assert_cmphex(qtest_readl(q, SD0 + PRNSTS) & PS_INH_CMD, ==, 0);
+    qtest_clock_step(q, 10 * US);
+    g_assert_cmphex(qtest_readw(q, SD0 + NORINTSTS) & 0x0001, ==, 0);
+    /* 0 (the default): a command ends at its write */
+    line_ns(q, 0);
+    g_assert_cmphex(card_state(q), ==, 4);
+    g_assert_cmphex(qtest_readw(q, SD0 + NORINTSTS) & 0x0001, ==, 0x0001);
+    stop(q);
+}
+
+/* a CMD18 of one block with Auto CMD12, read out by PIO */
+static void read_acmd12(QTestState *q)
+{
+    qtest_writel(q, SD0 + BLKSIZE, 0x00010200);
+    cmd(q, 18, 0, R1 | DATA, 0x36);
+    qtest_clock_step(q, 5 * US);            /* CMD18 leaves the line */
+    for (int i = 0; i < 512; i += 4) {
+        qtest_readl(q, SD0 + BDATA);
+    }
+    qtest_writew(q, SD0 + NORINTSTS, 0xffff);  /* CMD18's own statuses */
+}
+
+/*
+ * TRM 12.3.6.4.1.10.2 and AUTOCMD_ERR_STS CMD_NOT_ISSUED: a command without
+ * data written while the Auto CMD12 is on the CMD line ("cmd-line-ns") is
+ * not issued after an Auto CMD12 error; it holds Command Inhibit (CMD) until
+ * Software Reset For CMD Line. Without the error it goes after the Auto
+ * CMD12.
+ */
+static void test_acmd_cmd_not_issued(void)
+{
+    QTestState *q = start(false);
+
+    emmc_up(q);
+    line_ns(q, 5 * US);
+    clr(q);
+    inject(q, 0x100 | (0x04 << 16));        /* Auto CMD12: response CRC */
+    read_acmd12(q);
+    /* the Auto CMD12 is on the line: no error yet, Command Inhibit 0 */
+    g_assert_cmphex(qtest_readw(q, SD0 + ERRINTSTS), ==, 0);
+    g_assert_cmphex(qtest_readl(q, SD0 + PRNSTS) & PS_INH_CMD, ==, 0);
+    cmd(q, 13, 0x00010000, R1, 0);          /* CMD_wo_DAT */
+    g_assert_cmphex(qtest_readl(q, SD0 + PRNSTS) & PS_INH_CMD, ==,
+                    PS_INH_CMD);
+    qtest_clock_step(q, 5 * US);
+    g_assert_cmphex(qtest_readw(q, SD0 + ERRINTSTS), ==, 0x100);
+    g_assert_cmphex(qtest_readw(q, SD0 + ACMDERR), ==, 0x84);
+    g_assert_cmphex(qtest_readl(q, SD0 + PRNSTS) & PS_INH_CMD, ==,
+                    PS_INH_CMD);
+    qtest_clock_step(q, 20 * US);
+    g_assert_cmphex(qtest_readw(q, SD0 + NORINTSTS) & 0x0001, ==, 0);
+    /* Software Reset For CMD Line clears CMD_NOT_ISSUED and the hold */
+    qtest_writeb(q, SD0 + SWRST, 0x02);
+    g_assert_cmphex(qtest_readw(q, SD0 + ACMDERR), ==, 0x04);
+    g_assert_cmphex(qtest_readl(q, SD0 + PRNSTS) & PS_INH_CMD, ==, 0);
+
+    /* no Auto CMD12 error: the waiting CMD13 goes after it */
+    clr(q);
+    read_acmd12(q);
+    cmd(q, 13, 0x00010000, R1, 0);
+    qtest_clock_step(q, 5 * US);            /* Auto CMD12 off, CMD13 on */
+    g_assert_cmphex(qtest_readw(q, SD0 + ACMDERR), ==, 0);
+    g_assert_cmphex(qtest_readl(q, SD0 + PRNSTS) & PS_INH_CMD, ==,
+                    PS_INH_CMD);
+    g_assert_cmphex(qtest_readw(q, SD0 + NORINTSTS) & 0x0001, ==, 0);
+    qtest_clock_step(q, 5 * US);
+    g_assert_cmphex(qtest_readl(q, SD0 + PRNSTS) & PS_INH_CMD, ==, 0);
+    g_assert_cmphex(qtest_readw(q, SD0 + NORINTSTS) & 0x8001, ==, 0x0001);
+    g_assert_cmphex((qtest_readl(q, SD0 + RSP0) >> 9) & 0xf, ==, 4);
+    stop(q);
+}
+
+/*
  * SWRST_FOR_CMD (4.10) clears the response errors of Command Inhibit
  * (CMD): ERROR_INTR_STS 3:0 and Response Error; the others stay
  */
@@ -1207,6 +1359,10 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-mmc-behav/cmd-not-issued-by-error",
                    test_cmd_not_issued);
     qtest_add_func("/j784s4-mmc-behav/block-gap-write", test_gap_write);
+    qtest_add_func("/j784s4-mmc-behav/bus-faults", test_bus_faults);
+    qtest_add_func("/j784s4-mmc-behav/cmd-on-line", test_cmd_on_line);
+    qtest_add_func("/j784s4-mmc-behav/acmd-cmd-not-issued",
+                   test_acmd_cmd_not_issued);
     qtest_add_func("/j784s4-mmc-behav/phy-time", test_phy_time);
     qtest_add_func("/j784s4-mmc-behav/iomux-gating", test_iomux_gating);
     qtest_add_func("/j784s4-mmc-behav/module-reset", test_module_reset);

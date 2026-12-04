@@ -44,6 +44,11 @@
  * - HTS PROD_DEC (HWA12/HWA13 PROD0_CONTROL bit 30, write-only): a 1
  *   takes BUF_CONTROL COUNT_DEC off the socket's COUNT at once, not
  *   below 0; SET_PEND (CONS0_CONTROL bit 30) is stored nowhere.
+ * - HTS block pend: an HWA scheduler's producer socket with
+ *   BLOCK_PEND_EN reads BLOCK_PEND_STATUS 1 after its pipeline's end and
+ *   counts no task done until software or, with BLOCK_PEND_AUTOCLR_EN, the
+ *   hts event HTS_EVENT_GEN[BLOCK_PEND_CLRSELECT] selects (hwa_init,
+ *   hwa_eop, pipeline_eop) clears it.
  * - While a pipeline runs, a UTC channel's LOCALOUT (TR end) is a task
  *   done of the DMA scheduler whose DMA_CHANNEL_NO names it: TDONE_COUNT
  *   and the producer COUNT (up to DEPTH) count it (vpac_utc_local_in).
@@ -130,6 +135,7 @@ QEMU_BUILD_BUG_ON(TI_VPAC_NWORDS != TI_VPAC_NWORDS_GEN);
 #define   SCH_EN                BIT(0)
 #define   SCH_PAUSE             BIT(6)
 #define   SCH_START_LOOP_BACK   BIT(23) /* HWA12-21, 26, 27 */
+#define   SCH_CHANNEL_LINK_EN   BIT(25) /* HWA12-21, 26, 27 */
 #define   SCH_STATE_SHIFT       7
 #define   SCH_STATE_MASK        (0xfu << 7)
 #define   SCH_DMA_CH_SHIFT      13      /* DMA schedulers: DMA_CHANNEL_NO */
@@ -137,6 +143,19 @@ QEMU_BUILD_BUG_ON(TI_VPAC_NWORDS != TI_VPAC_NWORDS_GEN);
 #define   HOP_HOP               BIT(0)
 #define   HOP_TDONE_COUNT_EN    BIT(16)
 #define   PROD_EN               BIT(0)
+#define   PROD_SKIP_PEND_EN     BIT(17) /* HWA12-21, 26, 27 */
+#define   PROD_BLOCK_PEND_EN    BIT(15) /* HWA schedulers */
+#define   PROD_BLOCK_PEND_STATUS BIT(14)
+#define   PROD_BLOCK_CLRSEL_SHIFT 11
+#define   PROD_BLOCK_AUTOCLR_EN BIT(10)
+#define HTS_EVENT_GEN(k)        (0x010054 + (k) * 4)
+#define HTS_NUM_EVENT_GEN       8
+/* the hts_event bus EVENT_GENk.EVT_SELECT indexes (sheet 248 HTS_EVENT_GEN0) */
+#define HTS_EVT_HWA_INIT(n)     (n)
+#define HTS_EVT_HWA_EOP(n)      (11 + (n))
+#define HTS_EVT_PIPE_EOP(p)     (24 + (p))
+#define HTS_SKIP_CONTROL(ctl)   ((ctl) + 0x10)  /* HWA0/1, 12-21, 26, 27 */
+#define HTS_CHANNEL_COUNT_SET(ctl, k) ((ctl) + 0x20 + (k) * 4) /* HWA12-27 */
 #define HTS_PA_CONTROL(pc)      ((pc) + 0xc)
 #define   PA_ENABLE             BIT(0)
 #define   PA_BUF_CNTL           BIT(2)
@@ -149,6 +168,12 @@ QEMU_BUILD_BUG_ON(TI_VPAC_NWORDS != TI_VPAC_NWORDS_GEN);
 #define   WDT_STATUS            BIT(1)
 #define   WDT_MODE              BIT(2)
 #define HTS_WDTIMER(ctl)        ((ctl) + 8)     /* HWA0-8 */
+#define HTS_BW_LIMITER(ctl)     ((ctl) + 0xc)   /* HWA0-8 */
+#define   BW_LIMITER_EN         BIT(0)
+#define   BW_TOKEN_SHIFT        1
+#define   BW_TOKEN_LEN          4
+#define   BW_CYCLE_SHIFT        8
+#define   BW_CYCLE_LEN          15
 #define LDC_CTRL                0x020008
 #define   LDC_EN                BIT(0)
 #define   LDC_BUSY              BIT(2)
@@ -274,6 +299,8 @@ uint32_t *ti_vpac_reg(TIJ784S4VpacState *s, hwaddr off)
 
 #define V(off) (*vpac_reg(s, (off)))
 
+static void vpac_link_restart(TIJ784S4VpacState *s, const TIVpacHtsSched *h);
+
 /* ---- INTD ---------------------------------------------------------- */
 
 static bool vpac_intd_clr_view(hwaddr off)
@@ -364,6 +391,8 @@ static void vpac_intd_event_in(void *opaque, int n, int level)
     }
 }
 
+static int64_t vpac_frame_span_ns(TIJ784S4VpacState *s, int p);
+
 #include "ti-j784s4-vpac-top.c.inc"
 
 /* ---- HTS ------------------------------------------------------------ */
@@ -374,6 +403,62 @@ static bool vpac_sched_in(TIJ784S4VpacState *s, const TIVpacHtsSched *h,
     uint32_t c = V(h->ctl);
 
     return (c & SCH_EN) && extract32(c, 1, 3) == p;
+}
+
+/*
+ * The tasks of scheduler @h in a frame of pipeline @p: its own
+ * HOP_THREAD_COUNT as a head of pipe, else the largest of the pipeline's
+ * heads (as vpac_pipe_finish stores TDONE_COUNT).
+ */
+static uint32_t vpac_sched_tasks(TIJ784S4VpacState *s,
+                                 const TIVpacHtsSched *h, int p)
+{
+    uint32_t n = 0;
+
+    if (h->hop && (V(h->hop) & HOP_HOP)) {
+        return extract32(V(h->hop), 1, 13);
+    }
+    for (unsigned j = 0; j < ARRAY_SIZE(ti_vpac_hts_sched); j++) {
+        const TIVpacHtsSched *g = &ti_vpac_hts_sched[j];
+
+        if (g->hop && vpac_sched_in(s, g, p) && (V(g->hop) & HOP_HOP)) {
+            n = MAX(n, extract32(V(g->hop), 1, 13));
+        }
+    }
+    return n;
+}
+
+/*
+ * How long a frame of pipeline @p runs: frame-ns, or longer where an HWA
+ * scheduler of it (HWA0-8) has BW_LIMITER_EN: its tasks after the first
+ * BW_TOKEN_COUNT start BW_CYCLE_COUNT VPAC cycles apart on average.
+ * HW-VERIFY(vpac): with HWAn_BW_LIMITER BW_LIMITER_EN set, a frame of n tasks lasts at least (n - BW_TOKEN_COUNT) x BW_CYCLE_COUNT cycles of the VPAC MAIN_CLK (720 MHz): the token bucket starts full, holds BW_TOKEN_COUNT tokens and gains one every BW_CYCLE_COUNT cycles, a task start takes one; BW_CYCLE_COUNT 0 or n <= BW_TOKEN_COUNT limit nothing; TI: sheet 248 HWAn_BW_LIMITER "Processing unit level BW control", BW_CYCLE_COUNT "Average Cycle count between successive Task Start", BW_TOKEN_COUNT "Max Token count to create average BW", the bucket's start and refill are silent; check: on an EVM run a PDK vhwa_nf_test frame of 1080 lines with HWA6_BW_LIMITER (0x03810F4C) = 0x1C2001 (BW_CYCLE_COUNT 7200, no tokens) and time the pipeline done: about 10.8 ms means the model is right
+ */
+static int64_t vpac_frame_span_ns(TIJ784S4VpacState *s, int p)
+{
+    int64_t span = s->frame_ns;
+
+    for (unsigned i = 0; i < ARRAY_SIZE(ti_vpac_hts_sched); i++) {
+        const TIVpacHtsSched *h = &ti_vpac_hts_sched[i];
+        uint32_t bw, n, tok, cyc;
+
+        if (h->dma || h->num > 8 || !vpac_sched_in(s, h, p)) {
+            continue;
+        }
+        bw = V(HTS_BW_LIMITER(h->ctl));
+        if (!(bw & BW_LIMITER_EN)) {
+            continue;
+        }
+        n = vpac_sched_tasks(s, h, p);
+        tok = extract32(bw, BW_TOKEN_SHIFT, BW_TOKEN_LEN);
+        cyc = extract32(bw, BW_CYCLE_SHIFT, BW_CYCLE_LEN);
+        if (n > tok) {
+            span = MAX(span, (int64_t)muldiv64((uint64_t)(n - tok) * cyc,
+                                               NANOSECONDS_PER_SECOND,
+                                               s->clk_hz));
+        }
+    }
+    return span;
 }
 
 static const TIVpacHtsSched *vpac_hwa_sched(int hwa)
@@ -494,6 +579,51 @@ static bool vpac_pipe_held(TIJ784S4VpacState *s, int p)
 
 #include "ti-j784s4-vpac-nf.c.inc"
 
+/*
+ * Block pend (sheet 248 HWAn_PRODm_CONTROL): a producer socket of an HWA
+ * scheduler with PROD_EN and BLOCK_PEND_EN blocks its pend at the end of
+ * the HWA's frame (eop): BLOCK_PEND_STATUS 1.  While it is 1 the socket's
+ * COUNT takes no task done (vpac_utc_local_in).  Software clears it by
+ * writing 0; with BLOCK_PEND_AUTOCLR_EN the internal HTS event that
+ * HTS_EVENT_GEN[BLOCK_PEND_CLRSELECT] selects clears it: of the event bus
+ * the model raises hwa_init[n] (index n) at a pipeline start and
+ * hwa_eop[n] (11 + n) and pipeline_eop[p] (24 + p) at its end, for HWA0-8.
+ * HW-VERIFY(vpac): BLOCK_PEND_STATUS is set at the end of the frame of the pipeline the HWA scheduler runs in, after that frame's own hwa_eop / pipeline_eop events were taken (so only another pipeline's event, the super pipeline's, or software clears it), and a blocked producer's COUNT does not rise on its task dones; TI: sheet 248 PRODm_CONTROL BLOCK_PEND_EN "block pend at the end of hwa eop", BLOCK_PEND_STATUS "block pend status", BLOCK_PEND_AUTOCLR_EN and BLOCK_PEND_CLRSELECT "hts_event_gen[block_pend_clrselect] will be used to clear blocked pend in super pipeline", HTS_EVENT_GEN0 the event bus "3'b0,pipeline_eop[6:0],1'b0,start_frame_evt,2'b0,hwa_eop[8:0],2'b0,hwa_init[8:0]"; the order of set and clear at one eop, what a blocked pend does to COUNT and start_frame_evt are silent; check: on an EVM set HWA14_PROD0_CONTROL (0x03812360) = 0x9401 (CLRSELECT 2), HTS_EVENT_GEN2 (0x0381005C) = 26 (pipeline_eop[2]), run pipeline 1 with HWA14 and read 0x03812360 bit 14 (1), then run pipeline 2 and read it again (0)
+ */
+static void vpac_hts_event(TIJ784S4VpacState *s, unsigned idx)
+{
+    for (int k = 0; k < HTS_NUM_EVENT_GEN; k++) {
+        if (extract32(V(HTS_EVENT_GEN(k)), 0, 6) != idx) {
+            continue;
+        }
+        for (unsigned i = 0; i < ARRAY_SIZE(ti_vpac_hts_sched); i++) {
+            const TIVpacHtsSched *h = &ti_vpac_hts_sched[i];
+
+            for (int m = 0; !h->dma && m < h->nprod; m++) {
+                uint32_t c = V(h->prod_ctl[m]);
+
+                if ((c & PROD_BLOCK_AUTOCLR_EN) &&
+                    extract32(c, PROD_BLOCK_CLRSEL_SHIFT, 3) == k) {
+                    V(h->prod_ctl[m]) = c & ~PROD_BLOCK_PEND_STATUS;
+                }
+            }
+        }
+    }
+}
+
+/* the hwa_init or hwa_eop events of pipeline p's HWA0-8 schedulers */
+static void vpac_hts_hwa_events(TIJ784S4VpacState *s, int p, bool eop)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(ti_vpac_hts_sched); i++) {
+        const TIVpacHtsSched *h = &ti_vpac_hts_sched[i];
+
+        if (!h->dma && h->num <= 8 && vpac_sched_in(s, h, p)) {
+            vpac_hts_event(s, eop ? HTS_EVT_HWA_EOP(h->num)
+                                  : HTS_EVT_HWA_INIT(h->num));
+        }
+    }
+}
+
 static void vpac_pipe_start(TIJ784S4VpacState *s, int p)
 {
     const TIVpacHtsSched *ldc = vpac_hwa_sched(2);
@@ -511,6 +641,7 @@ static void vpac_pipe_start(TIJ784S4VpacState *s, int p)
         }
         /* HW-VERIFY(vpac): a scheduler of a running pipeline reads SCHEDULER_CONTROL.STATE 1 and 0 when idle again; TI: sheet 248 STATE "Current state of ... Scheduler", the encoding is silent (PDK checks only STATE == 0 after a frame, vhwa_m2mNfApi.c:4060); check: on an EVM read 0x03810F40 (HWA6 SCHEDULER_CONTROL) while a PDK vhwa_nf_test frame runs: bits 10:7 */
         vpac_set_state(s, h, VPAC_STATE_RUNNING);
+        vpac_link_restart(s, h);
         for (int m = 0; m < h->nprod; m++) {
             if (V(h->prod_ctl[m]) & PROD_EN) {
                 vpac_prod_load(s, h, m, false);
@@ -518,6 +649,7 @@ static void vpac_pipe_start(TIJ784S4VpacState *s, int p)
         }
         vpac_spare_start(s, h, true);
     }
+    vpac_hts_hwa_events(s, p, false);
     if (ldc && vpac_sched_in(s, ldc, p) && (V(LDC_CTRL) & LDC_EN)) {
         V(LDC_CTRL) |= LDC_BUSY;
         ti_vpac_ldc_start(s);
@@ -526,7 +658,8 @@ static void vpac_pipe_start(TIJ784S4VpacState *s, int p)
         ti_vpac_viss_frame(s, true);
     }
     timer_mod_ns(&s->pipe_timer[p],
-                 qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + s->frame_ns);
+                 qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                 vpac_frame_span_ns(s, p));
     vpac_top_pipe_started(s, p);
 }
 
@@ -561,6 +694,20 @@ static void vpac_pipe_finish(TIJ784S4VpacState *s, int p)
 
             /* HW-VERIFY(vpac): at the end of a frame a scheduler's TDONE_COUNT is its own HOP_THREAD_COUNT if it is a head of pipe, else the largest HOP_THREAD_COUNT of the pipeline's head-of-pipe schedulers (one task per input line or block, no pattern-adapter M:N scaling); TI: sheet 248 HOP "TDONE_COUNT ... count of tdone", PDK expects HWA6 TDONE_COUNT = NF input height = DMA48 HOP_THREAD_COUNT (vhwa_m2mNfApi.c:3855-3910), silent for MSC outputs with scaling; check: after a PDK vhwa_msc_test frame with 2:1 downscale read HWA4_HOP (0x03810A84) TDONE_COUNT (bits 29:17) against the input and output heights */
             V(h->hop) = deposit32(hop, 17, 13, n);
+        }
+    }
+    vpac_hts_hwa_events(s, p, true);
+    vpac_hts_event(s, HTS_EVT_PIPE_EOP(p));
+    for (unsigned i = 0; i < ARRAY_SIZE(ti_vpac_hts_sched); i++) {
+        const TIVpacHtsSched *h = &ti_vpac_hts_sched[i];
+
+        for (int m = 0; !h->dma && vpac_sched_in(s, h, p) && m < h->nprod;
+             m++) {
+            uint32_t c = V(h->prod_ctl[m]);
+
+            if ((c & PROD_EN) && (c & PROD_BLOCK_PEND_EN)) {
+                V(h->prod_ctl[m]) = c | PROD_BLOCK_PEND_STATUS;
+            }
         }
     }
     for (unsigned i = 0; i < ARRAY_SIZE(vpac_hwas); i++) {
@@ -770,6 +917,51 @@ static uint32_t vpac_ecc_read(TIJ784S4VpacState *s, hwaddr off, uint32_t v)
 }
 
 /*
+ * CHANNEL_LINK_EN (SCHEDULER_CONTROL bit 25, HWA12-21, 26, 27): the
+ * scheduler's task triggers walk DMA_CHANNEL_NO + 0 .. + 11, channel
+ * DMA_CHANNEL_NO + 2k for CHANNEL_COUNT_SETk.COUNT0 triggers, then + 2k + 1
+ * for COUNT1, set 5 wrapping to set 0, until the triggers reach the HOP
+ * thread count. No UTC channel start is modelled (UTC TRs come over
+ * PSI-L), so the walk shows in which channel's LOCALOUT the scheduler
+ * takes as its next task done (vpac_utc_local_in).
+ * HW-VERIFY(vpac): with CHANNEL_LINK_EN the n-th task done (n from 0 at the pipeline's start or the scheduler's join) is taken only from channel DMA_CHANNEL_NO + j, j the slot of n modulo the sum of the twelve counts in the order set0.COUNT0, set0.COUNT1, set1.COUNT0 ..., set5.COUNT1, zero counts skipped; all counts 0 behaves as DMA_CHANNEL_NO alone; once n reaches a non-zero HOP thread count (HOP bits 13:1) no further done is taken; LOCALOUTs of other channels change nothing; TI: sheet 248 HWA12_SCHEDULER_CONTROL CHANNEL_LINK_EN "Trigger dma_channel_no for chanel_count_set0.count0 times --> Trigger dma_channel_no+1 for chanel_count_set0.count1 times ... repeat till either total count reaches HOP or dma_channel_no+11 wraps to dma_channel_no", CHANNEL_COUNT_SETk COUNT0/COUNT1 "trigger dma_channel_no+2k(+1) ... times before linking"; silent on where the done returns, on zero counts and on the channel number passing the UTC's last channel; check: on an EVM set HWA14_SCHEDULER_CONTROL (0x038122C0) = 0x2000000 | (4 << 13) | (1 << 1) | 1 with HWA14_CHANNEL_COUNT_SET0 (0x038122E0) = 0x00010002, HWA14_HOP (0x038122C4) TDONE_COUNT_EN and thread count 8, start pipeline 1 and read HWA14_HOP bits 29:17 after TRs on UTC1 channels 4, 5, 4, 4, 5: 1, 1, 2, 3, 3 means the model is right
+ */
+static void vpac_link_restart(TIJ784S4VpacState *s, const TIVpacHtsSched *h)
+{
+    if (!h->dma && h->num >= 12 && h->num - 12 < ARRAY_SIZE(s->link_n)) {
+        s->link_n[h->num - 12] = 0;
+    }
+}
+
+/* The channel offset (0-11) a linked scheduler takes its next done from;
+ * -1 once its triggers reached the HOP thread count. */
+static int vpac_link_slot(TIJ784S4VpacState *s, const TIVpacHtsSched *h)
+{
+    uint32_t cnt[12], total = 0, pos = s->link_n[h->num - 12];
+    uint32_t threads = h->hop ? extract32(V(h->hop), 1, 13) : 0;
+
+    if (threads && pos >= threads) {
+        return -1;
+    }
+    for (int k = 0; k < 12; k++) {
+        cnt[k] = extract32(V(HTS_CHANNEL_COUNT_SET(h->ctl, k / 2)),
+                           (k & 1) * 16, 13);
+        total += cnt[k];
+    }
+    if (!total) {
+        return 0;
+    }
+    pos %= total;
+    for (int k = 0; k < 12; k++) {
+        if (pos < cnt[k]) {
+            return k;
+        }
+        pos -= cnt[k];
+    }
+    return 0;
+}
+
+/*
  * A UTC channel's LOCALOUT event (the end of its TR; channel_number
  * 64-95 UTC0 channel 0-31, 0-63 UTC1 channel 0-63, TRM 6.7.2.6) is a
  * task done of the DMA schedulers whose DMA_CHANNEL_NO names it, while
@@ -779,6 +971,12 @@ static uint32_t vpac_ecc_read(TIJ784S4VpacState *s, hwaddr off, uint32_t v)
  * is either loaded from DDR or stored into DDR"). The frame's end
  * (vpac_pipe_finish) still loads COUNT_POSTLOAD and the frame's
  * TDONE_COUNT.
+ * The HWA12-21, HWA26 and HWA27 schedulers carry DMA_CHANNEL_NO too (sheet
+ * 248 SCHEDULER_CONTROL bits 20:13) and take the same task done. Their
+ * SKIP_CONTROL (ctl + 0x10) drops a task done from pend generation in
+ * each producer socket with SKIP_PEND_EN (PRODn_CONTROL bit 17): the done
+ * still counts in TDONE_COUNT but the socket's COUNT does not rise.
+ * HW-VERIFY(vpac): with TDONE_COUNT_EN set, a task done of an HWA12-21/26/27 scheduler whose new TDONE_COUNT t (1 for the first done) satisfies t <= SKIP_TOP, or SKIP_BOT != 0 and t >= SKIP_BOT, leaves COUNT of each SKIP_PEND_EN producer socket unchanged while TDONE_COUNT still rises; without TDONE_COUNT_EN nothing is skipped; SKIP_TASK_EN (SCHEDULER_CONTROL bit 24) is not needed; TI: sheet 248 HWA14_SKIP_CONTROL SKIP_TOP "skip/ignore tdone from tdone_count=0 till tdone_count=skip_top value in HWA14 scheduler skip-enabled prod socket", SKIP_BOT "skip/ignore tdone from tdone_count=skip_bot till eop", PRODn_CONTROL SKIP_PEND_EN "Producer socket skip enable", SKIP_TASK_EN "task skip enable"; whether tdone_count is taken before or after the done, what SKIP_BOT 0 (the reset) means and what SKIP_TASK_EN adds are silent; check: on an EVM set HWA14_SCHEDULER_CONTROL (0x038122C0) DMA_CHANNEL_NO to a UTC1 channel, HWA14_HOP (0x038122C4) TDONE_COUNT_EN, HWA14_PROD0_CONTROL (0x03812360) = 0x20001, HWA14_SKIP_CONTROL (0x038122D0) = 2, PROD0_BUF_CONTROL DEPTH 8, run the pipeline and three TRs on that channel, then read 0x038122C4 bits 29:17 (3) and HWA14_PROD0_COUNT (0x03812368) bits 31:19 (1)
  * HW-VERIFY(vpac): a UTC channel's LOCALOUT is the task done of the HTS DMA scheduler with that DMA_CHANNEL_NO (UTC0 channel n = 64 + n, UTC1 channel n = n) while it is enabled and its pipeline is active: TDONE_COUNT + 1 if TDONE_COUNT_EN, each PROD_EN producer's COUNT + 1, never above DEPTH; outside a running pipeline it changes nothing; TI: 6.7.2.6 gives the channel numbering, 6.7.2.13.2.1 "The HTS module manages start of UTC channels", sheet 248 DMA_CHANNEL_NO "DMA channel number for thread scheduler", HOP TDONE_COUNT "current tdone count value", PRODn_BUF_CONTROL DEPTH "Maximum number of producer buffer count"; which UTC output returns the done and when the producer count rises is silent; check: on an EVM run a PDK vhwa_nf_test frame with DMA48 HOP_THREAD_COUNT set above the frame height so the pipeline stays active, then read DMA48_HOP (0x03816344) TDONE_COUNT (bits 29:17) and DMA48_PROD0_COUNT (0x03816368) COUNT (bits 31:19): TDONE_COUNT equal to the lines fetched and COUNT at most DEPTH means the model is right
  */
 static void vpac_utc_local_in(void *opaque, int n, int level)
@@ -793,10 +991,28 @@ static void vpac_utc_local_in(void *opaque, int n, int level)
         uint32_t c = V(h->ctl);
         int p = extract32(c, 1, 3);
 
-        if (!h->dma || !(c & SCH_EN) ||
-            extract32(c, SCH_DMA_CH_SHIFT, SCH_DMA_CH_LEN) != n ||
+        bool skip = false;
+        bool link = !h->dma && (c & SCH_CHANNEL_LINK_EN) &&
+                    h->num - 12 < ARRAY_SIZE(s->link_n);
+        int ch = extract32(c, SCH_DMA_CH_SHIFT, SCH_DMA_CH_LEN);
+
+        if (!(h->dma || h->num >= 12) || !(c & SCH_EN) ||
             p >= TI_VPAC_NUM_PIPES || !(s->pipe_active & BIT(p))) {
             continue;
+        }
+        if (link) {
+            int k = vpac_link_slot(s, h);
+
+            if (k < 0) {
+                continue;
+            }
+            ch += k;
+        }
+        if (ch != n) {
+            continue;
+        }
+        if (link) {
+            s->link_n[h->num - 12]++;
         }
         trace_ti_vpac_pipe(s->instance, p, "utc task done");
         if (h->hop && (V(h->hop) & HOP_TDONE_COUNT_EN)) {
@@ -804,13 +1020,22 @@ static void vpac_utc_local_in(void *opaque, int n, int level)
             uint32_t t = extract32(hop, 17, 13);
 
             if (t < 0x1fff) {
-                V(h->hop) = deposit32(hop, 17, 13, t + 1);
+                t++;
+                V(h->hop) = deposit32(hop, 17, 13, t);
+            }
+            if (!h->dma) {
+                uint32_t sk = V(HTS_SKIP_CONTROL(h->ctl));
+                uint32_t bot = extract32(sk, 16, 13);
+
+                skip = t <= extract32(sk, 0, 13) || (bot && t >= bot);
             }
         }
         for (int m = 0; m < h->nprod; m++) {
             uint32_t cnt, depth;
 
-            if (!(V(h->prod_ctl[m]) & PROD_EN)) {
+            if (!(V(h->prod_ctl[m]) & PROD_EN) ||
+                (!h->dma && (V(h->prod_ctl[m]) & PROD_BLOCK_PEND_STATUS)) ||
+                (skip && (V(h->prod_ctl[m]) & PROD_SKIP_PEND_EN))) {
                 continue;
             }
             cnt = V(h->prod_cnt[m]);
@@ -846,6 +1071,7 @@ static void vpac_hts_write(TIJ784S4VpacState *s, hwaddr off, uint32_t old,
                 (s->pipe_active & BIT(p))) {
                 trace_ti_vpac_pipe(s->instance, p, "scheduler joins");
                 vpac_set_state(s, h, VPAC_STATE_RUNNING);
+                vpac_link_restart(s, h);
                 for (int m = 0; m < h->nprod; m++) {
                     if (V(h->prod_ctl[m]) & PROD_EN) {
                         vpac_prod_load(s, h, m, false);
@@ -876,8 +1102,9 @@ static void vpac_hts_write(TIJ784S4VpacState *s, hwaddr off, uint32_t old,
  * An HWA scheduler's HOP TDONE_COUNT while its pipeline runs: the tasks
  * done so far, in proportion to the part of the frame that has run (the
  * model has no lines or blocks: a frame is one span of frame-ns); at the
- * frame end vpac_pipe_finish stores the whole count.
- * HW-VERIFY(vpac): an HWA scheduler with TDONE_COUNT_EN reads TDONE_COUNT rising task by task over a frame, from 0 at the start to its task count (own HOP_THREAD_COUNT as head of pipe, else the largest of the pipeline's heads) at the end, evenly in time; held (a gated block or PAUSE) it reads 0 and the release runs the whole frame, halted by debug it keeps what it had and the resume runs the rest; TI: TRM 6.7.1.1 "HTS: schedules the threads and tasks", sheet 248 HOP TDONE_COUNT "current tdone count value", how fast it rises inside a frame is silent; check: on an EVM read HWA6_HOP (0x03810F44) bits 29:17 several times during a long PDK vhwa_nf_test frame: values between 0 and the input height, rising, mean the model is right
+ * frame end vpac_pipe_finish stores the whole count. HWA12-21, 26 and 27
+ * (DMA_CHANNEL_NO schedulers) read what vpac_utc_local_in counted.
+ * HW-VERIFY(vpac): an HWA0-8 scheduler with TDONE_COUNT_EN reads TDONE_COUNT rising task by task over a frame, from 0 at the start to its task count (own HOP_THREAD_COUNT as head of pipe, else the largest of the pipeline's heads) at the end, evenly in time; held (a gated block or PAUSE) it reads 0 and the release runs the whole frame, halted by debug it keeps what it had and the resume runs the rest; TI: TRM 6.7.1.1 "HTS: schedules the threads and tasks", sheet 248 HOP TDONE_COUNT "current tdone count value", how fast it rises inside a frame is silent; check: on an EVM read HWA6_HOP (0x03810F44) bits 29:17 several times during a long PDK vhwa_nf_test frame: values between 0 and the input height, rising, mean the model is right
  */
 static uint32_t vpac_hwa_tdone_read(TIJ784S4VpacState *s, hwaddr off,
                                     uint32_t v)
@@ -885,10 +1112,11 @@ static uint32_t vpac_hwa_tdone_read(TIJ784S4VpacState *s, hwaddr off,
     for (unsigned i = 0; i < ARRAY_SIZE(ti_vpac_hts_sched); i++) {
         const TIVpacHtsSched *h = &ti_vpac_hts_sched[i];
         uint32_t n = 0;
-        int64_t left;
+        int64_t left, span;
         int p;
 
-        if (h->dma || !h->hop || h->hop != off ||
+        /* HWA12-21/26/27 count their UTC channel's task dones */
+        if (h->dma || h->num >= 12 || !h->hop || h->hop != off ||
             !(v & HOP_TDONE_COUNT_EN) || !(V(h->ctl) & SCH_EN)) {
             continue;
         }
@@ -909,17 +1137,18 @@ static uint32_t vpac_hwa_tdone_read(TIJ784S4VpacState *s, hwaddr off,
                 }
             }
         }
+        span = vpac_frame_span_ns(s, p);
         if (s->pipe_frozen & BIT(p)) {
             left = s->pipe_left_ns[p];
         } else if ((s->pipe_stalled & BIT(p)) || vpac_pipe_held(s, p) ||
                    !timer_pending(&s->pipe_timer[p])) {
-            left = s->frame_ns;
+            left = span;
         } else {
             left = timer_expire_time_ns(&s->pipe_timer[p]) -
                    qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
         }
-        left = MIN(MAX(left, 0), (int64_t)s->frame_ns);
-        n = muldiv64(n, s->frame_ns - left, s->frame_ns);
+        left = MIN(MAX(left, 0), span);
+        n = muldiv64(n, span - left, span);
         return deposit32(v, 17, 13, n);
     }
     return v;
@@ -1111,6 +1340,7 @@ static void vpac_reset(DeviceState *dev)
         qemu_set_irq(s->spare_start[n], 0);
     }
     s->pipe_stalled = 0;
+    memset(s->link_n, 0, sizeof(s->link_n));
     ti_vpac_ldc_reset(s);
     ti_vpac_viss_reset(s);
     vpac_intd_update(s);
@@ -1179,7 +1409,7 @@ static const Property vpac_properties[] = {
 
 static const VMStateDescription vmstate_vpac = {
     .name = TYPE_TI_J784S4_VPAC,
-    .version_id = 3,
+    .version_id = 4,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(vals, TIJ784S4VpacState, TI_VPAC_NWORDS),
@@ -1191,6 +1421,7 @@ static const VMStateDescription vmstate_vpac = {
         VMSTATE_UINT32_V(dbg_in, TIJ784S4VpacState, 2),
         VMSTATE_UINT32_V(spare_pend, TIJ784S4VpacState, 3),
         VMSTATE_UINT32_V(pipe_frozen, TIJ784S4VpacState, 3),
+        VMSTATE_UINT32_ARRAY_V(link_n, TIJ784S4VpacState, 16, 4),
         VMSTATE_INT64_ARRAY_V(pipe_left_ns, TIJ784S4VpacState,
                               TI_VPAC_NUM_PIPES, 3),
         VMSTATE_END_OF_LIST()

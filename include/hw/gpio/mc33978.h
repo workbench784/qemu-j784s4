@@ -13,6 +13,9 @@
 #include "qom/object.h"
 
 #define TYPE_MC33978 "mc33978"
+/* MC34978: the same device for a wider temperature range */
+#define TYPE_MC34978 "mc34978"
+#define TYPE_MC33CD1020 "mc33cd1020"   /* NXP CD1020, a variant */
 OBJECT_DECLARE_SIMPLE_TYPE(MC33978State, MC33978)
 
 #define MC33978_NUM_SG      14
@@ -21,6 +24,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(MC33978State, MC33978)
 
 struct MC33978State {
     SSIPeripheral parent_obj;
+
+    /* the variant's write masks by SPI address; 0 = no such register */
+    const uint32_t *wmask;
 
     /* configuration registers, by SPI address */
     uint32_t regs[MC33978_NUM_REGS];

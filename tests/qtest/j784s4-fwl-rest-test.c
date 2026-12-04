@@ -1178,6 +1178,74 @@ static void test_debugss(void)
     qtest_quit(qts);
 }
 
+/*
+ * Debug transactions on the ring accelerator and MSRAM firewalls of the
+ * main NAVSS (TRM 3.2.4.2.1, 3.2.4.2.2.1 "just like for a region based
+ * firewall"; Table 3-2 code 5): on a channel of the ring FIFO window
+ * 4128 (channels 100 and 900, under 4160's boot region, whose everyone
+ * slot holds every DEBUG bit), of the ring configuration 4224 (RT
+ * channels 50, 600, 700, under 4288's boot region over CFG_RT, everyone
+ * rwcd) and on 4161's region over NAVSS0 MSRAM0 (no boot configuration):
+ * a slot of the master's Priv-ID with read rights and no DEBUG bit lets
+ * the plain read through and gives the debug read code 5 with DATA2 bit
+ * 11; its NONSEC_SUPV_DEBUG bit alone lets the debug write through, the
+ * plain write still code 7. 4288's boot region over RINGACC0_CFG, whose
+ * everyone slot holds only the read bits (system firmware's "everyone,r"),
+ * gives a debug read code 5 at boot, as does 4224's CFG_MON channel 1024
+ * (its boot channel slot: everyone, read bits only).
+ */
+static void test_debug_navss(void)
+{
+    static const struct {
+        int id, ch;
+        uint64_t a;
+    } c[] = {
+        { 4128, 100, 0x38000000 + 100 * PG + 0x400 },
+        { 4128, 900, 0x38000000 + 900 * PG + 0x400 },
+        { 4224, 50, 0x3c000000 + 50 * PG + 0x18 },
+        { 4224, 600, 0x3c000000 + 600 * PG + 0x18 },
+        { 4224, 700, 0x3c000000 + 700 * PG + 0x18 },
+        { 4161, 0, 0x30000000 + 0x100 },
+    };
+    const uint64_t cfg = 0x31080000;            /* 4288 boot region 0 */
+    const uint64_t mon = 0x32000000;            /* 4224 channel 1024 */
+    QTestState *qts = start();
+
+    for (int i = 0; i < ARRAY_SIZE(c); i++) {
+        const int id = c[i].id, ch = c[i].ch;
+        const uint64_t a = c[i].a;
+
+        tifs(qts);
+        set_perms(qts, id, ch, P_ID1_NS_READ, 0, 0);
+        qtest_writel(qts, REG(id, ch, CONTROL), CTL_EN);
+        linux_read(qts, a, false);
+        debug_access(qts, a, false, true);
+        expect_log(qts, GLB_UDMASS, id, 5, a, D2_READ | 0x800);
+
+        tifs(qts);
+        set_perms(qts, id, ch, 0x010800, 0, 0);
+        debug_access(qts, a, true, false);
+        linux_write(qts, a, 0, true);
+        expect_log(qts, GLB_UDMASS, id, 7, a, D2_WRITE);
+
+        tifs(qts);
+        qtest_writel(qts, REG(id, ch, CONTROL), 0);
+        set_perms(qts, id, ch, 0, 0, 0);
+    }
+
+    /* 4288 region 0 at boot: everyone read only, so a debug read is 5 */
+    tifs(qts);
+    g_assert_cmphex(qtest_readl(qts, REG(4288, 0, PERM2)), ==, 0xc32222);
+    linux_read(qts, cfg, false);
+    debug_access(qts, cfg, false, true);
+    expect_log(qts, GLB_UDMASS, 4288, 5, cfg, D2_READ | 0x800);
+    g_assert_cmphex(qtest_readl(qts, REG(4224, 1024, PERM0)), ==, 0xc32222);
+    linux_read(qts, mon, false);
+    debug_access(qts, mon, false, true);
+    expect_log(qts, GLB_UDMASS, 4224, 5, mon, D2_READ | 0x800);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -1195,5 +1263,6 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-fwl-rest/udmass-resets", test_udmass_resets);
     qtest_add_func("/j784s4-fwl-rest/debug", test_debug);
     qtest_add_func("/j784s4-fwl-rest/debugss", test_debugss);
+    qtest_add_func("/j784s4-fwl-rest/debug-navss", test_debug_navss);
     return g_test_run();
 }

@@ -223,7 +223,8 @@ static void test_rom_standin(void)
  * 4-67, 4-71, 4-72; 4.7.2 Table 4-82): index 0 at 0x41cfdbfc, table 0
  * (primary mode) at 0x41cfdc00, table 1 (backup mode) at 0x41cfde00:
  * length, checksum 0, peripheral id, magic 0x01AD0911, and the mode's
- * part with TI's defaults and the pins' values (4.3). xSPI has no id in
+ * part with TI's defaults and the pins' values (4.3); Fast-xSPI Table
+ * 4-68 (4.4.6). xSPI has no id in
  * Table 4-59: no table. MCU_MSRAM0 is 1 MB (4.7.1): its last word is RAM.
  */
 #define PTAB(n)             (0x41cfdc00 + (n) * 0x200)
@@ -350,6 +351,36 @@ static void test_rom_param_tables(void)
     /* eMMC with backup MMC/SD on MMCSD1 (BOOTMODE 3:1 = 5, 7 = 1) */
     qts = start_r5_path_pins(",main-bootmode=0x8b");
     check_ptab_mmcsd(qts, 1, false, 1, 0, 0x1144d091);
+    qtest_quit(qts);
+
+    /*
+     * Fast-xSPI (MCU_BOOTMODE 5:3 = 3, BOOTMODE 0 = 1; 4.3.9 no config
+     * pins, no backup): Table 4-68 for 8D-8D-8D SFDP boot, id 160
+     */
+    qts = start_r5_path_pins(",mcu-bootmode=0x18,main-bootmode=0x01");
+    check_ptab_header(qts, 0, 306, 160);
+    {
+        static const uint8_t b[][2] = {
+            { 0, 0 }, { 1, 0 }, { 2, 8 }, { 3, 8 }, { 4, 8 }, { 5, 24 },
+            { 6, 0 }, { 7, 0 }, { 8, 0xee }, { 9, 0 }, { 10, 20 },
+            { 11, 0 }, { 12, 0 }, { 13, 1 }, { 24, 1 }, { 25, 0 },
+        };
+        for (size_t k = 0; k < ARRAY_SIZE(b); k++) {
+            g_assert_cmphex(qtest_readb(qts, t + 256 + b[k][0]), ==,
+                            b[k][1]);
+        }
+    }
+    g_assert_cmpuint(qtest_readw(qts, t + 270), ==, 0);        /* module */
+    g_assert_cmpuint(qtest_readl(qts, t + 272), ==, 100000);
+    g_assert_cmphex(qtest_readl(qts, t + 276), ==, 0x08080808);
+    g_assert_cmphex(qtest_readl(qts, t + 282), ==, 0xffffffff);
+    g_assert_cmpuint(qtest_readl(qts, t + 286), ==, 0);        /* int clk */
+    g_assert_cmpuint(qtest_readl(qts, t + 290), ==, 0);        /* indac */
+    g_assert_cmpuint(qtest_readl(qts, t + 294), ==, 0);        /* index */
+    g_assert_cmphex(qtest_readl(qts, t + 298), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, t + 302), ==, 0x400000);
+    g_assert_cmphex(qtest_readl(qts, t + 306), ==, 0);         /* beyond */
+    g_assert_cmphex(qtest_readl(qts, PTAB(1) + 12), ==, 0);    /* no backup */
     qtest_quit(qts);
 
     /* xSPI: no peripheral id in Table 4-59, no table */

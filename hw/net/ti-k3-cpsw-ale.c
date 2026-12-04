@@ -1487,10 +1487,12 @@ void ti_k3_cpsw_ale_lookup(TIK3CpswAle *ale, unsigned src_port,
     /*
      * OAM loopback (TRM 12.2.2.3.6.1.7.2): a frame is sent back when its
      * port is in OAM loopback and forwarding, the frame is not supervisory
-     * and DA != SA; looped-back traffic learns no address.
+     * and DA != SA; looped-back traffic learns no address. An errored or
+     * MAC control frame the port passes is handled as if the port were
+     * not in OAM loopback: copied to the host only.
      */
     oam = (ale->oam_lb_ctrl & (1u << src_port)) && !super && sa != dst &&
-          in_state == TI_K3_ALE_PORT_STATE_FWD;
+          in_state == TI_K3_ALE_PORT_STATE_FWD && !ale->err_frame;
 
     /* HW-VERIFY(cpsw): a frame the ALE drops (destination BLOCK entry, SECURE source violation, DA = SA, empty port mask) still has its source address learned, updated or touched; TI: TRM 12.2.2.3.6.1.17.4 says the learning, updating and touching processes apply to each receive packet that is not aborted and run concurrently with forwarding, and for DA = SA says the address is learned and the packet dropped, without saying whether an ALE drop counts as aborted (the last check of the independent case 9g/switch/block-secure reads it the other way); check: on the EVM's CPSW9G with two link partners and no bridge on it: write a unicast entry for address X with BLOCK through ALE_TBLW2/1/0 (0x0C03E034, 0x0C03E038, 0x0C03E03C) and ALE_TBLCTL (0x0C03E020, bit 31 = write), send a frame with DA X and a new SA Y into port 1, then read the table back (TBLCTL = index, read TBLW0-2) for all 1024 indices: an entry for Y on port 1 means dropped frames learn */
     /*
