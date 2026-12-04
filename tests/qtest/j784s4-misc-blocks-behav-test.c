@@ -625,6 +625,8 @@ static void test_ospi_indirect_any_master(void)
 
 #define MAIN_UART8      0x02880000ULL
 #define MAIN_UART8_PATH "/machine/soc/main-uart[8]"
+#define MAIN_UART0      0x02800000ULL
+#define MAIN_UART0_PATH "/machine/soc/main-uart[0]"
 
 enum {
     U_DLL = 0x00, U_IER = 0x04, U_DLH = 0x04, U_IIR = 0x08, U_EFR = 0x08,
@@ -669,8 +671,10 @@ static bool has_prop(QTestState *q, const char *path, const char *prop)
  * reads 00h with nothing driven; DSR*, DCD* and RI* driven active move
  * neither MSR nor the modem status interrupt (IER[3]), and there is no
  * DTR* pin; CTS* moves MSR[4] and its change bit and raises the interrupt
- * until MSR is read; MCR[1] moves the RTS* pin. On a MAIN instance
- * (main_uart8) DSR* does move MSR and the DTR* pin exists
+ * until MSR is read; MCR[1] moves the RTS* pin. TRM 5.5.33.1: full modem
+ * handshaking only on MAIN UART0 (the data sheet pins DCDn, DSRn, DTRn,
+ * RIn for UART0 alone): on main_uart8 DSR* moves nothing and there is no
+ * DTR* pin; on main_uart0 DSR* moves MSR and the DTR* pin exists
  * (/j784s4-uart-func/modem-inputs shows all four inputs there).
  */
 static void test_uart_modem_mcu_wkup(void)
@@ -737,12 +741,21 @@ static void test_uart_modem_mcu_wkup(void)
         g_assert_false(qtest_get_irq(q, 0));
         uwr(q, b, U_MCR, 0x00);
 
-        /* a MAIN instance in the same machine: DSR* is there, and DTR* */
+        /* MAIN UART8: no DSR*, DCD*, RI*, no DTR* either */
         uart_up(q, MAIN_UART8);
         urd(q, MAIN_UART8, U_MSR);
-        qtest_qom_set_bool(q, MAIN_UART8_PATH, "dsr", true);
-        g_assert_cmphex(urd(q, MAIN_UART8, U_MSR) & 0x22, ==, 0x22);
-        g_assert_true(has_prop(q, MAIN_UART8_PATH, "dtr-n[0]"));
+        for (int k = 0; k < ARRAY_SIZE(ext); k++) {
+            qtest_qom_set_bool(q, MAIN_UART8_PATH, ext[k], true);
+            g_assert_cmphex(urd(q, MAIN_UART8, U_MSR) & 0xee, ==, 0x00);
+        }
+        g_assert_false(has_prop(q, MAIN_UART8_PATH, "dtr-n[0]"));
+
+        /* MAIN UART0: DSR* is there, and DTR* */
+        uart_up(q, MAIN_UART0);
+        urd(q, MAIN_UART0, U_MSR);
+        qtest_qom_set_bool(q, MAIN_UART0_PATH, "dsr", true);
+        g_assert_cmphex(urd(q, MAIN_UART0, U_MSR) & 0x22, ==, 0x22);
+        g_assert_true(has_prop(q, MAIN_UART0_PATH, "dtr-n[0]"));
         qtest_quit(q);
     }
 }
@@ -835,6 +848,7 @@ static void test_ddrss_lp_no_timeout(void)
     /* the contrast: the interface stuck with a command pending */
     ddrss_input(qts, "test-axi-hang", 1);
     g_assert_cmphex(qtest_readl(qts, DDR + 0x1000), ==, 0);
+    qtest_clock_step(qts, 3842);    /* BUS_TIMER 100h x 16 DDR clocks */
     g_assert_cmphex(qtest_readl(qts, DDR_SS0 + V2A_INT_RAW), ==, V2A_TOERR);
     g_assert_true(qtest_get_irq(qts, SPI_V2A_ERR0));
     ddrss_input(qts, "test-axi-hang", 0);

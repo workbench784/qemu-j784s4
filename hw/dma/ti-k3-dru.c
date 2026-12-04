@@ -62,8 +62,8 @@
  * What is modelled
  * ----------------
  * - The configuration space: PID, CAPABILITIES, PRI_MASK0, QUEUE_CFG_j
- *   (stored), QUEUE_STATUS_j (0: the model has no work in flight between
- *   runs), the per-channel CFG / CHOES0 / CHST_SCHED (a write to an
+ *   (stored), QUEUE_STATUS_j (the channels whose head TR waits in the
+ *   queue: queue_status()), the per-channel CFG / CHOES0 / CHST_SCHED (a write to an
  *   enabled channel, or to a channel that does not exist, is an address
  *   error and changes nothing: 10.4.3.1.2.1), CHRT_CTL, CHRT_SWTRIG,
  *   CHRT_STATUS_DET / STATUS_CNT, DRU_CAUSE_y.
@@ -138,7 +138,9 @@
  * ------------
  * - (Modelled since: PSI-L TR submission from the UDMA's external
  *   channels, CHAN_TYPE_OWNER 1, with the "udmap" link: psil_tr(); such a
- *   channel takes no direct TR, address error as the TRM says.)
+ *   channel takes no direct TR, address error as the TRM says; a PSI-L TR
+ *   for a channel the UDMA does not own is answered at once with a
+ *   submission error, INFO 2.)
  * - FMTFLAGS values DRU_CAPABILITIES allows other than the ones above:
  *   ELTYPE 8-Bh (elements of one size read, of another written: Table
  *   10-70 gives the two sizes, no TI text the bits kept, added or their
@@ -250,6 +252,8 @@ static const TIK3DruMmuReg dru_mmu_regs[] = {
 #define ST_SUBMISSION           3
 #define ST_UNSUPPORTED          4
 #define ERR_CODE(type, info)    ((uint8_t)((info) << 4 | (type)))
+#define INFO_SUB_FULL           1       /* Table 10-88 */
+#define INFO_SUB_OWNER          2
 #define INFO_READ               8       /* 10.1.2.4.1.1.1: the read bit */
 /* HW-VERIFY(dma): a bus error the DRU gets reports CBA status 1 in the low 3 bits of the transfer error's INFO (bit 3 is the TRM's read bit): 91h in STATUS_DET 7:0 for a read, 11h for a write; TI: TRM 10.1.2.4.1.1.1 gives the INFO layout (3-bit CBA status, read bit) but no CBA status values; check: DRU0 channel 0 enabled, one type 8 TR reading the unmapped 0x0000_0800 (nonatomic set 2, word 0 last at 0x6D0A0080), read 0x6D060010 bits 7:0; then one writing there */
 #define INFO_CBA_ERR            1
@@ -516,6 +520,8 @@ static bool mem_rw(TIK3DruState *s, uint64_t addr, void *buf, uint64_t len,
 
     if (s->route_id) {
         attrs = ti_k3_routeid_attrs(attrs, s->route_id);
+    } else if (s->initiator_tag) {
+        attrs = ti_k3_initiator_attrs(attrs, s->initiator_tag);
     }
     return (is_write ?
             dma_memory_write(&address_space_memory, addr, buf, len, attrs) :
@@ -1050,9 +1056,15 @@ static bool submit(TIK3DruState *s, uint32_t ch, const uint8_t *tr)
  * channel the UDMA owns (CHNRT CFG CHAN_TYPE_OWNER 1), enabled and not
  * tearing down. The DRU checks the TR when it runs it (tr_check(): an
  * unsupported type or a zero ICNT0 is answered with its error code).
- * HW-VERIFY(dma): a PSI-L TR for a DRU channel that is not UDMA-owned (OWNER 0), not enabled or tearing down is not taken: the UDMA holds it and sends it again once the channel is enabled; TI: TRM 10.4.3.1.2 and the CFG OWNER field text give the owner, not what a TR for a channel in the wrong state meets; check: DRU0 channel 0 with OWNER 1 and CHRT_CTL 0, a TR on echan 0 (UTC_CTRL 0xC800): read the echan's PCNT and TCREDIT, then write CHRT_CTL ENABLE and see the TR run
+ * TRM 10.4.3.1.3.2: a TR that fails "channel ownership or FIFO fullness
+ * check" gets "an immediate TR response" with the cause: submission error
+ * (type 3) INFO 2 on a channel the UDMA does not own (CHAN_TYPE_OWNER 0,
+ * a direct channel), INFO 1 on a full FIFO (Table 10-88). (An echan sends
+ * its next TR only after the last one's response, so its DRU channel's
+ * FIFO holds one PSI-L TR at most: INFO 1 is not reached from the UDMA.)
+ * HW-VERIFY(dma): a PSI-L TR for a UDMA-owned DRU channel that is not enabled or tearing down is not taken: the UDMA holds it and sends it again once the channel is enabled; TI: TRM 10.4.3.1.3.2 names the ownership and FIFO checks only, the CHRT_CTL ENABLE text and 10.4.3.1.2 do not say what a TR for a disabled channel meets; check: DRU0 channel 0 with OWNER 1 and CHRT_CTL 0, a TR on echan 0 (UTC_CTRL 0xC800): read the echan's PCNT and TCREDIT, then write CHRT_CTL ENABLE and see the TR run
  */
-static bool psil_tr(void *opaque, uint32_t thread, const uint8_t *tr)
+static int psil_tr(void *opaque, uint32_t thread, const uint8_t *tr)
 {
     TIK3DruState *s = opaque;
     uint32_t ch = (thread - s->psil_thread) & 0x7fff;
@@ -1060,28 +1072,35 @@ static bool psil_tr(void *opaque, uint32_t thread, const uint8_t *tr)
     const char *why = NULL;
 
     if (ch >= s->num_chans) {
-        return false;
+        return TI_K3_UTC_TR_HELD;
     }
     c = &s->chan[ch];
     if (!(c->cfg & CFG_OWNER)) {
-        why = "not owned by the UDMA (CHAN_TYPE_OWNER 0)";
-    } else if (!(c->ctl & CTL_ENABLE)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "%s: PSI-L TR for channel %u "
+                      "refused: not owned by the UDMA (CHAN_TYPE_OWNER 0), "
+                      "submission error\n", s->name, ch);
+        return ERR_CODE(ST_SUBMISSION, INFO_SUB_OWNER);
+    }
+    if (c->fifo_len >= TI_K3_DRU_FIFO) {
+        qemu_log_mask(LOG_GUEST_ERROR, "%s: PSI-L TR for channel %u "
+                      "refused: FIFO full, submission error\n", s->name, ch);
+        return ERR_CODE(ST_SUBMISSION, INFO_SUB_FULL);
+    }
+    if (!(c->ctl & CTL_ENABLE)) {
         why = "not enabled";
     } else if (c->ctl & (CTL_TEARDOWN | CTL_FTDOWN)) {
         why = "tearing down";
-    } else if (c->fifo_len >= TI_K3_DRU_FIFO) {
-        why = "full";
     }
     if (why) {
         qemu_log_mask(LOG_GUEST_ERROR, "%s: PSI-L TR for channel %u held: "
                       "%s\n", s->name, ch, why);
-        return false;
+        return TI_K3_UTC_TR_HELD;
     }
     memcpy(fifo_entry(c, c->fifo_len), tr, TI_K3_DRU_TR_SIZE);
     c->fifo_len++;
     trace_ti_k3_dru_submit(s->name, ch, TR_TYPE(ldl_le_p(tr)), c->fifo_len);
     kick(s);
-    return true;
+    return TI_K3_UTC_TR_TAKEN;
 }
 
 static void ctl_write(TIK3DruState *s, uint32_t ch, uint32_t v)
@@ -1140,6 +1159,32 @@ static void swtrig_write(TIK3DruState *s, uint32_t ch, uint64_t v)
         }
     }
     kick(s);
+}
+
+/*
+ * QUEUE_STATUS_j: RD_TOTAL (35:27) and WR_TOTAL (17:9) count the channels
+ * of queue j (CHST_SCHED QUEUE) whose head TR is in the queue, RD_TOP
+ * (26:18) and WR_TOP (8:0) name the one the queue works on: the lowest
+ * such channel, the one ti_k3_dru_run() serves first. A queue with no TR
+ * reads 0.
+ * HW-VERIFY(dma): QUEUE_STATUS_j's TOTAL fields count the channels of queue j holding a TR (one each: the head TR, as CHRT_STATUS_DET TR_IN_QUEUE_CNT reads 1), its TOP fields name the lowest of them, the read and write halves alike since the model moves a TR's data in one step; a channel's TR counts while it waits for a trigger, a disabled or paused channel's too; TI: the workbook gives TOP as "the channel that the read/write half is currently working on" and the same text for both TOTAL fields, TRM 10.4.3.1.1 "Every TR that is active is placed in one of the DRU queues", what TOTAL counts and what TOP reads with no TR is not said; check: DRU0 channels 2 and 5 on queue 3 (CHST_SCHED 0x6D040260 / 0x6D040560 = 3), enabled, a type 8 TR each gated by TRIGGER0 global 0 (FLAGS 0x108), read QUEUE_STATUS_3 at 0x6D008058, then GLOBAL_TRIGGER0 channel 2 (0x6D060208 = 1) and read it again
+ */
+static uint64_t queue_status(TIK3DruState *s, uint32_t q)
+{
+    uint64_t n = 0, top = 0;
+
+    for (uint32_t ch = 0; ch < s->num_chans; ch++) {
+        TIK3DruChan *c = &s->chan[ch];
+
+        if ((c->chst_sched & 7) == q && c->fifo_len) {
+            if (!n++) {
+                top = ch;
+            }
+        }
+    }
+    n &= 0x1ff;
+    top &= 0x1ff;
+    return n << 27 | top << 18 | n << 9 | top;
 }
 
 static uint64_t cause_read(TIK3DruState *s, uint32_t y)
@@ -1263,8 +1308,10 @@ static bool reg_read(TIK3DruState *s, hwaddr off, uint64_t *v)
         off -= R_QUEUE;
         if (off < 8 * s->num_queues) {
             *v = s->queue_cfg[off / 8];
+        } else if (off >= 0x40 && off < 0x40 + 8 * s->num_queues) {
+            *v = queue_status(s, (off - 0x40) / 8);
         }
-        return true;                        /* STATUS_j: idle, 0 */
+        return true;
     }
     if (off < R_CHNRT) {
         int i = s->cpu_submit ? mmu_slot(off, NULL) : -1;
@@ -1657,6 +1704,8 @@ static const Property ti_k3_dru_properties[] = {
     DEFINE_PROP_UINT32("num-chans", TIK3DruState, num_chans, 32),
     /* the DRU's Route ID on its data accesses (firewalls); 0: none */
     DEFINE_PROP_UINT16("route-id", TIK3DruState, route_id, 0),
+    /* without a Route ID: its TI_K3_INITIATOR_* number; 0: none */
+    DEFINE_PROP_UINT16("initiator-tag", TIK3DruState, initiator_tag, 0),
     DEFINE_PROP_STRING("name", TIK3DruState, name),
     /*
      * The instance's DRU_PID, DRU_CAPABILITIES (TR types the nonatomic

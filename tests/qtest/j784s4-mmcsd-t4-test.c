@@ -66,6 +66,7 @@
 #define NI_REM          0x0080
 #define NI_ERR          0x8000
 #define EI_CMD_TIMEOUT  0x0001
+#define EI_DATA_TIMEOUT 0x0010
 #define EI_DATA_CRC     0x0020
 #define EI_AUTO_CMD     0x0100
 
@@ -312,6 +313,15 @@ static void inject(QTestState *q, unsigned bits)
     qobject_unref(qtest_qmp_assert_success_ref(q,
         "{'execute': 'qom-set', 'arguments': {'path': "
         "'/machine/soc/main_sdhci0', 'property': 'inject-error', "
+        "'value': %u}}", bits));
+}
+
+/* the same on MMCSD1 */
+static void inject1(QTestState *q, unsigned bits)
+{
+    qobject_unref(qtest_qmp_assert_success_ref(q,
+        "{'execute': 'qom-set', 'arguments': {'path': "
+        "'/machine/soc/main_sdhci1', 'property': 'inject-error', "
         "'value': %u}}", bits));
 }
 
@@ -617,6 +627,108 @@ static void test_acmd_err_kept(void)
     stop(q);
 }
 
+/*
+ * The card in its data state, as step 8 finds it: a multiple block read
+ * with no Auto CMD12 failed on a data CRC error, the lines reset (the
+ * host's error ends its DMA, not the card's transfer: P20)
+ */
+static void card_in_data_state(QTestState *q)
+{
+    clr(q, SD0);
+    inject(q, EI_DATA_CRC);
+    qtest_writel(q, SD0 + BLKSIZE, 0x00040200);
+    cmd(q, SD0, 18, 0, R1 | DATA, TM_BCNT | TM_READ | TM_MULTI);
+    g_assert_true(wait_reg(q, SD0 + ERRINTSTS, 2, EI_DATA_CRC, EI_DATA_CRC,
+                           10 * MS));
+    qtest_writeb(q, SD0 + SWRST, 0x06);
+    g_assert_true(wait_reg(q, SD0 + SWRST, 1, 0x06, 0, 10 * MS));
+    clr(q, SD0);
+}
+
+/*
+ * Step 5 tells the recovery CMD12's outcome: a CMD-line error (D03-00)
+ * is non-recoverable, a Data Timeout Error alone (D04: the card's busy
+ * not released in time) is recoverable. The host gives both outcomes of
+ * an R1b CMD12 (the bus faults by "inject-error"): a bad response CRC
+ * gives Command CRC Error with no Transfer Complete; a busy past the
+ * timeout gives Command Complete and Data Timeout Error alone, no
+ * Transfer Complete. After the line resets the card answers in tran.
+ */
+static void test_recovery_cmd12_outcome(void)
+{
+    QTestState *q = start_img(0, 24 * 1024 * 1024);
+
+    emmc_up(q);
+    /* CMD-line error: non-recoverable */
+    card_in_data_state(q);
+    inject(q, 0x02);                                /* Command CRC */
+    g_assert_cmphex(cmd(q, SD0, 12, 0, R1B | ABORT, 0) &
+                    (NI_XFER | NI_ERR), ==, NI_ERR);
+    g_assert_cmphex(qtest_readw(q, SD0 + ERRINTSTS), ==, 0x02);
+    qtest_writeb(q, SD0 + SWRST, 0x02);
+    g_assert_true(wait_reg(q, SD0 + SWRST, 1, 0x02, 0, 10 * MS));
+    g_assert_cmpuint(card_state(q, SD0, RCA), ==, 4);
+    /* Data Timeout Error alone: recoverable */
+    card_in_data_state(q);
+    inject(q, EI_DATA_TIMEOUT);
+    g_assert_cmphex(cmd(q, SD0, 12, 0, R1B | ABORT, 0) &
+                    (NI_CMD | NI_XFER | NI_ERR), ==, NI_CMD | NI_ERR);
+    g_assert_cmphex(qtest_readw(q, SD0 + ERRINTSTS), ==, EI_DATA_TIMEOUT);
+    qtest_writeb(q, SD0 + SWRST, 0x06);
+    g_assert_true(wait_reg(q, SD0 + SWRST, 1, 0x06, 0, 10 * MS));
+    g_assert_cmpuint(card_state(q, SD0, RCA), ==, 4);
+    /* the fault is used once: the next CMD12 ends in Transfer Complete */
+    card_in_data_state(q);
+    g_assert_cmphex(cmd(q, SD0, 12, 0, R1B | ABORT, 0) &
+                    (NI_CMD | NI_XFER | NI_ERR), ==, NI_CMD | NI_XFER);
+    g_assert_cmpuint(card_state(q, SD0, RCA), ==, 4);
+    stop(q);
+}
+
+/* ---- 12.3.6.4.1.6 SD memory card identification ---- */
+
+/*
+ * Step 4: the host checks the CRC of the CMD8 response, a bad CRC giving
+ * Command CRC Error; it does so with COMMAND CMD_CRC_CHK_ENA 1 (sheet 159
+ * COMMAND), and likewise the index with CMD_INDEX_CHK_ENA. A bad CRC
+ * (the bus fault by "inject-error") with the check on: Command CRC Error;
+ * with CMD_CRC_CHK_ENA 0 the response is taken, R7
+ * echoes the check pattern. A bad index with CMD_INDEX_CHK_ENA 0: no
+ * error either. MMCSD1's SD card after CMD0.
+ */
+static void test_sd_cmd8_crc_check(void)
+{
+    QTestState *q = start_img(1, 64 * 1024 * 1024);
+
+    qtest_writel(q, SS1 + PHY_CTRL1, 0);            /* pads to MMCSD1 */
+    host_up(q, SD1, 0x0f);
+    qtest_writew(q, SD1 + CLKCON, CC_INT_CLK_ENA);
+    clock_on(q, SD1, 0x8000);
+    cmd(q, SD1, 0, 0, 0, 0);
+    clr(q, SD1);
+    inject1(q, 0x02);
+    g_assert_cmphex(cmd(q, SD1, 8, 0x1aa, R1, 0) & NI_ERR, ==, NI_ERR);
+    g_assert_cmphex(qtest_readw(q, SD1 + ERRINTSTS), ==, 0x02);
+    qtest_writeb(q, SD1 + SWRST, 0x02);
+    g_assert_true(wait_reg(q, SD1 + SWRST, 1, 0x02, 0, 10 * MS));
+    clr(q, SD1);
+    inject1(q, 0x02);
+    g_assert_cmphex(cmd(q, SD1, 8, 0x1aa, R1 & ~0x08, 0) &
+                    (NI_CMD | NI_ERR), ==, NI_CMD);
+    g_assert_cmphex(qtest_readw(q, SD1 + ERRINTSTS), ==, 0);
+    g_assert_cmphex(qtest_readl(q, SD1 + RSP0) & 0xfff, ==, 0x1aa);
+    clr(q, SD1);
+    inject1(q, 0x08);                               /* Command Index */
+    g_assert_cmphex(cmd(q, SD1, 8, 0x1aa, R1 & ~0x10, 0) &
+                    (NI_CMD | NI_ERR), ==, NI_CMD);
+    g_assert_cmphex(qtest_readw(q, SD1 + ERRINTSTS), ==, 0);
+    clr(q, SD1);
+    inject1(q, 0x08);
+    g_assert_cmphex(cmd(q, SD1, 8, 0x1aa, R1, 0) & NI_ERR, ==, NI_ERR);
+    g_assert_cmphex(qtest_readw(q, SD1 + ERRINTSTS), ==, 0x08);
+    stop(q);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -631,5 +743,9 @@ int main(int argc, char **argv)
                    test_adma_response_check);
     qtest_add_func("/j784s4-mmcsd-t4/recovery/acmd-err-kept",
                    test_acmd_err_kept);
+    qtest_add_func("/j784s4-mmcsd-t4/recovery/cmd12-outcome",
+                   test_recovery_cmd12_outcome);
+    qtest_add_func("/j784s4-mmcsd-t4/sd/cmd8-crc-check",
+                   test_sd_cmd8_crc_check);
     return g_test_run();
 }

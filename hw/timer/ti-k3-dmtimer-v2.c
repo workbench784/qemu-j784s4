@@ -59,7 +59,8 @@
  * - Posted writes (12.9.3.3.12.1.1): with TSICR POSTED, a write to TCLR,
  *   TCRR, TLDR, TTGR, TMAR, TPIR, TNIR, TCVR, TOCR or TOWR sets its TWPS
  *   W_PEND bit for 3 functional clock cycles (TRM: 2.5 to 3.5); the write
- *   itself takes effect at once. A TPIR or TNIR write while a TCVR write
+ *   itself takes effect at once, except that a start (TCLR ST 0 to 1)
+ *   begins counting when that bit clears (12.9.3.3.10 ST latency). A TPIR or TNIR write while a TCVR write
  *   is pending discards the TCVR write: TCVR goes back to its value from
  *   before it (12.9.3.3.12.1.1 Note).
  * - TIOCP_CFG SOFTRESET (12.9.3.3.3) resets the module and reads 0; TSICR
@@ -67,14 +68,17 @@
  *   TNIR, TCVR, TOCR, TOWR, the capture logic, the PWM line); TTGR reads
  *   0xFFFFFFFF (sheet); TSICR READ_MODE and READ_AFTER_IDLE are write-only
  *   (sheet access W, read 0) and change read timing only.
+ * - Emulation (12.9.3.3.11): input "suspend" (PI_SUSPEND, high while a
+ *   debugger halts the core) freezes the prescaler and counter when
+ *   TIOCP_CFG EMUFREE is 0, so no overflow or match comes; EMUFREE 1 runs
+ *   on. Nothing on the SoC drives it: QEMU's gdb stop halts the whole
+ *   virtual clock, which is EMUFREE 0's freeze for every timer at once.
  *
  * Not modelled (stored, -d unimp once)
  * ------------------------------------
  * - TIOCP_CFG IDLEMODE: the clock-stop handshake with the PSC (the PSC
  *   model asks no module). IRQWAKEEN is stored: smart-idle with wake-up is
  *   not supported on this device (TRM 12.9.3.1.2), so it has no function.
- * - TIOCP_CFG EMUFREE: no PI_SUSPEND (debugger halt) input; a gdb stop
- *   halts the whole machine's virtual clock, which is EMUFREE 0's freeze.
  * - Timing below one access: the ST resynchronization latency and
  *   non-posted stalls. A write made while one is pending to the same
  *   register replaces it (TRM: the previous one is discarded), which a
@@ -185,9 +189,22 @@
 /* Events taken in one catch-up before the counter is rebased (a storm). */
 #define DMTIMER_MAX_EVENTS  (1u << 20)
 
+/* The event time of a cascaded timer: its PT 0 pulse has no width. */
+#define DMTIMER_NO_WIDTH    INT64_MIN
+
+/*
+ * Emulation suspend (12.9.3.3.11): with EMUFREE 0 the prescaler and the
+ * counter are frozen while the "suspend" input is high; with EMUFREE 1 the
+ * timer runs on.
+ */
+static bool dmtimer_frozen(TIK3DmTimerV2State *s)
+{
+    return s->suspend && !(s->tiocp_cfg & TIOCP_EMUFREE);
+}
+
 static bool dmtimer_counting(TIK3DmTimerV2State *s)
 {
-    return (s->tclr & TCLR_ST) && !s->cascade_en;
+    return (s->tclr & TCLR_ST) && !s->cascade_en && !dmtimer_frozen(s);
 }
 
 /* The functional clock: the clock input if connected, else the property. */
@@ -280,14 +297,59 @@ static void dmtimer_set_pwm(TIK3DmTimerV2State *s, bool level)
     }
 }
 
+/* The end of a PT 0 pulse: the line back at its idle level. */
+static void dmtimer_pulse_done(void *opaque)
+{
+    TIK3DmTimerV2State *s = opaque;
+
+    if (s->pulse_pending) {
+        s->pulse_pending = false;
+        dmtimer_set_pwm(s, s->pulse_idle);
+    }
+}
+
+static void dmtimer_pulse_cancel(TIK3DmTimerV2State *s)
+{
+    timer_del(s->pulse_timer);
+    s->pulse_pending = false;
+}
+
 /*
- * An overflow (@ovf) or match event on the PWM output (12.9.3.3.9).
+ * A PT 0 pulse from event time @t (12.9.3.3.5, 12.9.3.3.7): an overflow
+ * pulse lasts one prescaler period (PS functional clocks), a match pulse
+ * one functional clock. A pulse due while one is still out ends that one
+ * and starts again, so each event gives the line a rising edge; a pulse
+ * already over by now (events taken late, or a cascaded timer) is a rise
+ * and a fall at once.
+ */
+static void dmtimer_pwm_pulse(TIK3DmTimerV2State *s, bool ovf, int64_t t)
+{
+    uint64_t fclk = dmtimer_fclk_hz(s);
+    uint64_t clks = ovf ? dmtimer_ps(s) : 1;
+    int64_t end = t == DMTIMER_NO_WIDTH ? t :
+                  t + (int64_t)((clks * NS + fclk - 1) / fclk);
+    bool idle = s->pulse_pending ? s->pulse_idle : s->pwm_level;
+
+    dmtimer_pulse_cancel(s);
+    dmtimer_set_pwm(s, idle);
+    dmtimer_set_pwm(s, !idle);
+    if (end <= dmtimer_now()) {
+        dmtimer_set_pwm(s, idle);
+        return;
+    }
+    s->pulse_idle = idle;
+    s->pulse_pending = true;
+    timer_mod(s->pulse_timer, end);
+}
+
+/*
+ * An overflow (@ovf) or match event at @t on the PWM output (12.9.3.3.9).
  *
  * HW-VERIFY(dmtimer): TRG cleared while the timer runs holds the line until the next overflow, then the line takes SCPWM; TI: 12.9.3.3.9, "Modulation synchronously stops when the TRG bit field is cleared and overflow occurs", the level after it not said; check: PWM on a TIMER_IO pin with TRG 2 / PT 1, clear TRG mid-period, watch the pin on a scope.
  * HW-VERIFY(dmtimer): TRG 3 gives no trigger; TI: sheet 241 TCLR TRG lists 0, 1 and 2 only, 3 silent; check: TRG 3 with PT 1, watch the pin.
- * HW-VERIFY(dmtimer): a PT 0 pulse goes away from the line's current level (a low pulse when SCPWM is 1) and has no width here; TI: 12.9.3.3.5 and 12.9.3.3.7, "one positive pulse (prescaler duration)" / "(timer clock duration)", Figure 12-562 (SCPWM 1) not readable as text; check: PT 0 with SCPWM 0 and 1, measure the pulse's polarity and width on the pin.
+ * HW-VERIFY(dmtimer): a PT 0 pulse goes away from the line's current level (a low pulse when SCPWM is 1) and lasts PS functional clocks (overflow) or one functional clock (match); TI: 12.9.3.3.5 and 12.9.3.3.7, "one positive pulse (prescaler duration)" / "(timer clock duration)", Figure 12-562 (SCPWM 1) not readable as text; check: PT 0 with SCPWM 0 and 1, measure the pulse's polarity and width on the pin.
  */
-static void dmtimer_pwm_event(TIK3DmTimerV2State *s, bool ovf)
+static void dmtimer_pwm_event(TIK3DmTimerV2State *s, bool ovf, int64_t t)
 {
     unsigned trg = (s->tclr & TCLR_TRG_MASK) >> TCLR_TRG_SHIFT;
 
@@ -306,24 +368,21 @@ static void dmtimer_pwm_event(TIK3DmTimerV2State *s, bool ovf)
             dmtimer_set_pwm(s, !s->pwm_level);
         }
     } else {
-        bool idle = s->pwm_level;
-
-        dmtimer_set_pwm(s, !idle);
-        dmtimer_set_pwm(s, idle);
+        dmtimer_pwm_pulse(s, ovf, t);
     }
     if (ovf) {
         s->pwm_ovf_seen = true;
     }
 }
 
-static void dmtimer_match_event(TIK3DmTimerV2State *s)
+static void dmtimer_match_event(TIK3DmTimerV2State *s, int64_t t)
 {
     dmtimer_event(s, IRQ_MAT);
-    dmtimer_pwm_event(s, false);
+    dmtimer_pwm_event(s, false, t);
 }
 
 /* The counter reached 0xFFFFFFFF. */
-static void dmtimer_overflow_event(TIK3DmTimerV2State *s)
+static void dmtimer_overflow_event(TIK3DmTimerV2State *s, int64_t t)
 {
     /* TOWR masks that many overflows before each interrupt. */
     if ((s->tocr & TOCR_MASK) == (s->towr & TOCR_MASK)) {
@@ -332,7 +391,7 @@ static void dmtimer_overflow_event(TIK3DmTimerV2State *s)
     } else {
         s->tocr = (s->tocr + 1) & TOCR_MASK;
     }
-    dmtimer_pwm_event(s, true);
+    dmtimer_pwm_event(s, true, t);
 }
 
 /*
@@ -372,7 +431,7 @@ static void dmtimer_seg_start(TIK3DmTimerV2State *s, int64_t t, uint32_t cnt,
 /* Take every event due by now. */
 static void dmtimer_sync(TIK3DmTimerV2State *s)
 {
-    int64_t now;
+    int64_t now, et;
     uint64_t kn;
     unsigned n = 0;
 
@@ -403,11 +462,12 @@ static void dmtimer_sync(TIK3DmTimerV2State *s)
         match = (s->tclr & TCLR_CE) && s->tmar >= s->seg_cnt &&
                 s->tmar - s->seg_cnt == e;
         s->next_k = e + 1;
+        et = dmtimer_time_of(s, e);
         if (match) {
-            dmtimer_match_event(s);
+            dmtimer_match_event(s, et);
         }
         if (e == ovf) {
-            dmtimer_overflow_event(s);
+            dmtimer_overflow_event(s, et);
         }
         if (e == ovf + 1) {
             int64_t t = dmtimer_time_of(s, e);
@@ -485,7 +545,7 @@ static void dmtimer_load(TIK3DmTimerV2State *s, uint32_t cnt)
 static void dmtimer_check_match_now(TIK3DmTimerV2State *s)
 {
     if ((s->tclr & TCLR_CE) && dmtimer_count(s) == s->tmar) {
-        dmtimer_match_event(s);
+        dmtimer_match_event(s, dmtimer_now());
     }
 }
 
@@ -504,19 +564,19 @@ static void dmtimer_ext_tick(TIK3DmTimerV2State *s)
         }
         s->tcrr = dmtimer_reload(s);
         if ((s->tclr & TCLR_CE) && s->tcrr == s->tmar) {
-            dmtimer_match_event(s);
+            dmtimer_match_event(s, DMTIMER_NO_WIDTH);
         }
         if (s->tcrr == 0xffffffffu) {
-            dmtimer_overflow_event(s);
+            dmtimer_overflow_event(s, DMTIMER_NO_WIDTH);
         }
         return;
     }
     s->tcrr++;
     if ((s->tclr & TCLR_CE) && s->tcrr == s->tmar) {
-        dmtimer_match_event(s);
+        dmtimer_match_event(s, DMTIMER_NO_WIDTH);
     }
     if (s->tcrr == 0xffffffffu) {
-        dmtimer_overflow_event(s);
+        dmtimer_overflow_event(s, DMTIMER_NO_WIDTH);
     }
 }
 
@@ -526,7 +586,8 @@ static void dmtimer_cascade_clk(void *opaque, int n, int level)
     bool rise = level && !s->cascade_clk;
 
     s->cascade_clk = level;
-    if (!rise || !s->cascade_en || !(s->tclr & TCLR_ST)) {
+    if (!rise || !s->cascade_en || !(s->tclr & TCLR_ST) ||
+        dmtimer_frozen(s)) {
         return;
     }
     if (++s->presc_cnt < dmtimer_ps(s)) {
@@ -534,6 +595,36 @@ static void dmtimer_cascade_clk(void *opaque, int n, int level)
     }
     s->presc_cnt = 0;
     dmtimer_ext_tick(s);
+}
+
+/*
+ * Enter or leave the frozen state: the count is kept, counting resumes
+ * from it.
+ *
+ * HW-VERIFY(dmtimer): on leaving the emulation suspend the counter goes on from the frozen count with a fresh prescaler period (the part of a prescaler period done before the freeze is lost) and a pending posted write is not held; TI: 12.9.3.3.11, "the prescaler and timer are frozen and both resume on exit from emulation mode", the prescaler's phase and TWPS silent; check: TIMER2 PRE 1 PTV 7, EMUFREE 0, halt the R5F or A72 core the timer suspends with (CCS), resume, time the next count.
+ */
+static void dmtimer_set_frozen(TIK3DmTimerV2State *s, bool suspend,
+                               uint32_t tiocp_cfg)
+{
+    dmtimer_sync(s);
+    dmtimer_freeze(s);
+    s->suspend = suspend;
+    s->tiocp_cfg = tiocp_cfg;
+    if (dmtimer_counting(s)) {
+        dmtimer_seg_start(s, dmtimer_now(), s->tcrr, false);
+    }
+    dmtimer_schedule(s, false);
+}
+
+/* The PI_SUSPEND input: high while the debugger halts the core. */
+static void dmtimer_suspend_in(void *opaque, int n, int level)
+{
+    TIK3DmTimerV2State *s = opaque;
+
+    if (s->suspend == !!level) {
+        return;
+    }
+    dmtimer_set_frozen(s, level, s->tiocp_cfg);
 }
 
 static void dmtimer_cascade_en(void *opaque, int n, int level)
@@ -649,6 +740,7 @@ static void dmtimer_reset_functional(TIK3DmTimerV2State *s)
     s->pwm_stop_pending = false;
     timer_del(s->timer);
     timer_del(s->wp_timer);
+    dmtimer_pulse_cancel(s);
     dmtimer_set_pwm(s, false);
     qemu_set_irq(s->gpocfg, 0);
 }
@@ -818,6 +910,24 @@ static uint64_t dmtimer_read(void *opaque, hwaddr addr, unsigned size)
     return val;
 }
 
+/*
+ * TRM 12.9.3.3.10 CAUTION: internal resynchronisation gives a TCLR ST
+ * write 2.5 to 3.5 functional clock cycles of latency. In posted mode the
+ * counter starts WP_CYCLES (3) cycles after the write, while TWPS
+ * W_PEND_TCLR is set; the counter holds TCRR until then.
+ *
+ * HW-VERIFY(dmtimer): the start latency is applied in posted mode only and is a fixed 3 functional clocks; a stop acts at the write; TI: 12.9.3.3.10 gives 2.5-3.5 cycles for any ST write, and 12.9.3.3.12.1.2 has a non-posted write stall the interconnect until it is synchronised, so the issuer sees the start at the write's completion; check: POSTED 1, 32 kHz clock, TCRR 0, write ST, read TCRR at once and after 100 us (model: 0, then 2).
+ */
+static void dmtimer_start_latency(TIK3DmTimerV2State *s)
+{
+    uint32_t hz = dmtimer_fclk_hz(s);
+
+    if (!(s->tsicr & TSICR_POSTED) || !dmtimer_counting(s)) {
+        return;
+    }
+    s->seg_ns += ((uint64_t)WP_CYCLES * NS + hz - 1) / hz;
+}
+
 static void dmtimer_write_tclr(TIK3DmTimerV2State *s, uint32_t val)
 {
     uint32_t old = s->tclr;
@@ -832,6 +942,7 @@ static void dmtimer_write_tclr(TIK3DmTimerV2State *s, uint32_t val)
         s->pwm_ovf_seen = false;
         s->pwm_stop_pending = false;
         dmtimer_load(s, s->tcrr);
+        dmtimer_start_latency(s);
     } else if (was_counting && dmtimer_counting(s) &&
                ((old ^ val) & TCLR_RATE_BITS)) {
         /*
@@ -844,6 +955,7 @@ static void dmtimer_write_tclr(TIK3DmTimerV2State *s, uint32_t val)
     /* The PWM line (12.9.3.3.9). */
     if (!(val & TCLR_ST)) {
         s->pwm_stop_pending = false;
+        dmtimer_pulse_cancel(s);
         dmtimer_set_pwm(s, val & TCLR_SCPWM);
     } else if (trg == 0) {
         if (old_trg != 0 && (old & TCLR_ST)) {
@@ -894,13 +1006,7 @@ static void dmtimer_write_reg(TIK3DmTimerV2State *s, hwaddr addr,
                           (val & TIOCP_IDLEMODE) >> 2);
             s->unimp_idle_logged = true;
         }
-        if ((val & TIOCP_EMUFREE) && !s->unimp_emu_logged) {
-            qemu_log_mask(LOG_UNIMP, "%s: TIOCP_CFG EMUFREE: no debug "
-                          "suspend input is modelled (stored only)\n",
-                          s->name);
-            s->unimp_emu_logged = true;
-        }
-        s->tiocp_cfg = val & TIOCP_MASK;
+        dmtimer_set_frozen(s, s->suspend, val & TIOCP_MASK);
         break;
     case A_IRQ_EOI:
         s->irq_eoi = val & 1;
@@ -1076,6 +1182,8 @@ static void dmtimer_init(Object *obj)
                             TI_K3_DMTIMER_V2_CASCADE_EN, 1);
     qdev_init_gpio_in_named(dev, dmtimer_mod_rst,
                             TI_K3_DMTIMER_V2_MOD_RST, 1);
+    qdev_init_gpio_in_named(dev, dmtimer_suspend_in,
+                            TI_K3_DMTIMER_V2_SUSPEND, 1);
 }
 
 static void dmtimer_realize(DeviceState *dev, Error **errp)
@@ -1093,6 +1201,7 @@ static void dmtimer_realize(DeviceState *dev, Error **errp)
     }
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, dmtimer_cb, s);
     s->wp_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, dmtimer_wp_done, s);
+    s->pulse_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, dmtimer_pulse_done, s);
 }
 
 static void dmtimer_unrealize(DeviceState *dev)
@@ -1101,15 +1210,35 @@ static void dmtimer_unrealize(DeviceState *dev)
 
     timer_free(s->timer);
     timer_free(s->wp_timer);
+    timer_free(s->pulse_timer);
 }
+
+static bool dmtimer_suspend_needed(void *opaque)
+{
+    TIK3DmTimerV2State *s = opaque;
+
+    return s->suspend;
+}
+
+static const VMStateDescription vmstate_dmtimer_suspend = {
+    .name = TYPE_TI_K3_DMTIMER_V2 "/suspend",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = dmtimer_suspend_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(suspend, TIK3DmTimerV2State),
+        VMSTATE_END_OF_LIST()
+    }
+};
 
 static const VMStateDescription vmstate_dmtimer = {
     .name = TYPE_TI_K3_DMTIMER_V2,
-    .version_id = 4,
-    .minimum_version_id = 4,
+    .version_id = 5,
+    .minimum_version_id = 5,
     .fields = (const VMStateField[]) {
         VMSTATE_TIMER_PTR(timer, TIK3DmTimerV2State),
         VMSTATE_TIMER_PTR(wp_timer, TIK3DmTimerV2State),
+        VMSTATE_TIMER_PTR(pulse_timer, TIK3DmTimerV2State),
         VMSTATE_UINT32(tiocp_cfg, TIK3DmTimerV2State),
         VMSTATE_UINT32(irq_eoi, TIK3DmTimerV2State),
         VMSTATE_UINT32(irq_raw, TIK3DmTimerV2State),
@@ -1137,6 +1266,8 @@ static const VMStateDescription vmstate_dmtimer = {
         VMSTATE_BOOL(pwm_level, TIK3DmTimerV2State),
         VMSTATE_BOOL(pwm_ovf_seen, TIK3DmTimerV2State),
         VMSTATE_BOOL(pwm_stop_pending, TIK3DmTimerV2State),
+        VMSTATE_BOOL(pulse_pending, TIK3DmTimerV2State),
+        VMSTATE_BOOL(pulse_idle, TIK3DmTimerV2State),
         VMSTATE_BOOL(cap_level, TIK3DmTimerV2State),
         VMSTATE_UINT8(cap_count, TIK3DmTimerV2State),
         VMSTATE_BOOL(cascade_en, TIK3DmTimerV2State),
@@ -1148,6 +1279,10 @@ static const VMStateDescription vmstate_dmtimer = {
         VMSTATE_UINT16(wr_lsb_reg, TIK3DmTimerV2State),
         VMSTATE_CLOCK(clk, TIK3DmTimerV2State),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_dmtimer_suspend,
+        NULL
     }
 };
 

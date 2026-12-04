@@ -7,7 +7,9 @@
  * 7.3.6.1), EN, SWEN and the soft start to PG (6.5 td(EN)2, td(RAMP),
  * Table 7-7), the STATUS flags from the board-side properties (current
  * limit per part, hiccup, thermal warning/shutdown with hysteresis, power
- * bad) latched until read (section 8.5), and CONTROL1 RESET (7.5.4).
+ * bad) latched until read (section 8.5), CONTROL1 RESET (7.5.4) and the
+ * 40 us PG deglitch on a window fault (6.5 td(PG)), and the DVS ramp at the
+ * VRAMP slew rate with PG blanking (7.3.6.4, Table 7-6, 7.3.14.1).
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -40,6 +42,8 @@
 
 #define TD_EN2      (100 * SCALE_US)
 #define TD_RAMP_1MS (1000 * SCALE_US)   /* SSTIME 01b, the default */
+#define TD_PG       (40 * SCALE_US)     /* td(PG), PG falling-edge deglitch */
+#define T_SETTLE    (3000 * SCALE_US)   /* past any DVS ramp at VRAMP 10b */
 
 static void reg_wr(QTestState *q, uint8_t addr, uint8_t reg, uint8_t v)
 {
@@ -152,20 +156,25 @@ static void test_vset(void)
     QTestState *q = init();
 
     reg_wr(q, R72, VSET, 0x64);
+    qtest_clock_step(q, T_SETTLE);                  /* DVS ramp */
     g_assert_cmphex(reg_rd(q, R72, VSET), ==, 0x64);
     g_assert_cmpuint(uv(q, P72), ==, 900000);       /* 0.4 V + 100 * 5 mV */
     g_assert_cmpuint(uv(q, P73), ==, 875000);
     reg_wr(q, R72, CONTROL2, 0x0d);                 /* VRANGE 11b */
     g_assert_cmpuint(uv(q, P72), ==, 900000);
     reg_wr(q, R72, VSET, 0x0a);
+    qtest_clock_step(q, T_SETTLE);                  /* DVS ramp */
     g_assert_cmpuint(uv(q, P72), ==, 900000);       /* 0.8 V + 10 * 10 mV */
     reg_wr(q, R72, VSET, 0xff);
+    qtest_clock_step(q, T_SETTLE);                  /* DVS ramp */
     g_assert_cmpuint(uv(q, P72), ==, 3350000);
     reg_wr(q, R72, CONTROL2, 0x01);                 /* VRANGE 00b */
     reg_wr(q, R72, VSET, 0xff);
+    qtest_clock_step(q, T_SETTLE);                  /* DVS ramp */
     g_assert_cmpuint(uv(q, P72), ==, 718750);       /* 0.4 V + 255 * 1.25 */
     reg_wr(q, R72, CONTROL2, 0x05);                 /* VRANGE 01b */
     reg_wr(q, R72, VSET, 0x10);
+    qtest_clock_step(q, T_SETTLE);                  /* DVS ramp */
     g_assert_cmpuint(uv(q, P72), ==, 440000);       /* 0.4 V + 16 * 2.5 */
     /* PG stays high through all of it */
     g_assert_cmpuint(qtest_get_irq_raises(q, 0), ==, 0);
@@ -198,6 +207,9 @@ static void test_enable(void)
     g_assert_cmphex(reg_rd(q, R72, STATUS), ==, 0x02);
     qtest_clock_step(q, 1);
     g_assert_true(qtest_get_irq(q, 0));
+    /* then it ramps 50 mV at VRAMP 10b, 1.25 mV/us: 40 us */
+    g_assert_cmpuint(uv(q, P72), ==, 800000);
+    qtest_clock_step(q, 40 * SCALE_US);
     g_assert_cmpuint(uv(q, P72), ==, 850000);
     g_assert_cmphex(reg_rd(q, R72, STATUS), ==, 0x02);  /* latched */
     g_assert_cmphex(reg_rd(q, R72, STATUS), ==, 0x00);
@@ -286,11 +298,13 @@ static void test_power_bad(void)
 
     reg_rd(q, R72, STATUS);
     qtest_qom_set_bool(q, P72, "output-ov", true);
+    qtest_clock_step(q, TD_PG);
     g_assert_false(qtest_get_irq(q, 0));
     g_assert_cmphex(reg_rd(q, R72, STATUS), ==, 0x01);
     qtest_qom_set_bool(q, P72, "output-ov", false);
     g_assert_true(qtest_get_irq(q, 0));
     qtest_qom_set_bool(q, P72, "output-uv", true);
+    qtest_clock_step(q, TD_PG);
     g_assert_false(qtest_get_irq(q, 0));
     g_assert_cmphex(reg_rd(q, R72, STATUS), ==, 0x03);
     g_assert_cmphex(reg_rd(q, R72, STATUS), ==, 0x02);
@@ -302,6 +316,152 @@ static void test_power_bad(void)
 }
 
 /* 7.5.4: CONTROL1 RESET restores the defaults and starts up again */
+/*
+ * 6.5 td(PG): a window fault reaches PG only after 40 us; a shorter one
+ * leaves PG high but latches its flag; PG rises at once; EN low pulls PG
+ * low at once (no deglitch when the converter stops).
+ */
+static void test_pg_deglitch(void)
+{
+    QTestState *q = init();
+
+    /* the intercept learns PG's level from its edges: one fault first */
+    qtest_qom_set_bool(q, P72, "output-ov", true);
+    qtest_clock_step(q, TD_PG);
+    qtest_qom_set_bool(q, P72, "output-ov", false);
+    g_assert_true(qtest_get_irq(q, 0));
+    g_assert_cmpuint(qtest_get_irq_raises(q, 0), ==, 1);
+    reg_rd(q, R72, STATUS);
+    reg_rd(q, R72, STATUS);
+    /* 39.999 us of under voltage: filtered */
+    qtest_qom_set_bool(q, P72, "output-uv", true);
+    qtest_clock_step(q, TD_PG - 1);
+    g_assert_true(qtest_get_irq(q, 0));
+    qtest_qom_set_bool(q, P72, "output-uv", false);
+    qtest_clock_step(q, 2 * TD_PG);
+    g_assert_true(qtest_get_irq(q, 0));
+    g_assert_cmpuint(qtest_get_irq_raises(q, 0), ==, 1);
+    g_assert_cmphex(reg_rd(q, R72, STATUS), ==, 0x02);
+    g_assert_cmphex(reg_rd(q, R72, STATUS), ==, 0x00);
+    /* over voltage lasting 40 us: PG low at td(PG), high at once after */
+    qtest_qom_set_bool(q, P72, "output-ov", true);
+    qtest_clock_step(q, TD_PG - 1);
+    g_assert_true(qtest_get_irq(q, 0));
+    qtest_clock_step(q, 1);
+    g_assert_false(qtest_get_irq(q, 0));
+    g_assert_cmpuint(qtest_get_irq_raises(q, 0), ==, 1);
+    qtest_qom_set_bool(q, P72, "output-ov", false);
+    g_assert_true(qtest_get_irq(q, 0));
+    /* two faults back to back: the deglitch counts from the first */
+    qtest_qom_set_bool(q, P72, "output-uv", true);
+    qtest_clock_step(q, TD_PG / 2);
+    qtest_qom_set_bool(q, P72, "output-ov", true);
+    qtest_clock_step(q, TD_PG / 2);
+    g_assert_false(qtest_get_irq(q, 0));
+    qtest_qom_set_bool(q, P72, "output-uv", false);
+    qtest_qom_set_bool(q, P72, "output-ov", false);
+    g_assert_true(qtest_get_irq(q, 0));
+    /* a pending deglitch, then EN low: PG low at once, no late edge */
+    qtest_qom_set_bool(q, P72, "output-uv", true);
+    qtest_clock_step(q, TD_PG / 2);
+    qtest_set_irq_in(q, P72, "en", 0, 0);
+    g_assert_false(qtest_get_irq(q, 0));
+    qtest_qom_set_bool(q, P72, "output-uv", false);
+    qtest_clock_step(q, 2 * TD_PG);
+    g_assert_false(qtest_get_irq(q, 0));
+    g_assert_cmpuint(qtest_get_irq_raises(q, 0), ==, 3);
+    qtest_quit(q);
+}
+
+/* DVS: the VRAMP slew rates (Table 7-6) and PGBLNKDVS (7.3.14.1) */
+static void test_dvs(void)
+{
+    QTestState *q = init();
+
+    reg_wr(q, R72, VSET, 0x50);                     /* 0.8 V */
+    qtest_clock_step(q, T_SETTLE);
+    g_assert_cmpuint(uv(q, P72), ==, 800000);
+    /* VRAMP 10b (reset), 1.25 mV/us: 50 mV up in 40 us */
+    reg_wr(q, R72, VSET, 0x5a);
+    g_assert_cmpuint(uv(q, P72), ==, 800000);
+    qtest_clock_step(q, 20 * SCALE_US);
+    g_assert_cmpuint(uv(q, P72), ==, 825000);
+    qtest_clock_step(q, 20 * SCALE_US);
+    g_assert_cmpuint(uv(q, P72), ==, 850000);
+    /* VRAMP 00b, 10 mV/us: 50 mV down in 5 us */
+    reg_wr(q, R72, CONTROL1, 0x28);
+    reg_wr(q, R72, VSET, 0x50);
+    qtest_clock_step(q, 2 * SCALE_US);
+    g_assert_cmpuint(uv(q, P72), ==, 830000);
+    qtest_clock_step(q, 3 * SCALE_US);
+    g_assert_cmpuint(uv(q, P72), ==, 800000);
+    /* VRAMP 11b, 0.5 mV/us: 50 mV up in 100 us */
+    reg_wr(q, R72, CONTROL1, 0x2b);
+    reg_wr(q, R72, VSET, 0x5a);
+    qtest_clock_step(q, 50 * SCALE_US);
+    g_assert_cmpuint(uv(q, P72), ==, 825000);
+    qtest_clock_step(q, 50 * SCALE_US);
+    g_assert_cmpuint(uv(q, P72), ==, 850000);
+    qtest_clock_step(q, 50 * SCALE_US);
+    g_assert_cmpuint(uv(q, P72), ==, 850000);
+    /* VRAMP 01b, 5 mV/us; a new VSET mid-ramp ramps on from there */
+    reg_wr(q, R72, CONTROL1, 0x29);
+    reg_wr(q, R72, VSET, 0x6e);                     /* 0.95 V: 30 us */
+    qtest_clock_step(q, 10 * SCALE_US);
+    g_assert_cmpuint(uv(q, P72), ==, 900000);
+    reg_wr(q, R72, VSET, 0x50);
+    qtest_clock_step(q, 4 * SCALE_US);
+    g_assert_cmpuint(uv(q, P72), ==, 880000);
+    qtest_clock_step(q, 16 * SCALE_US);
+    g_assert_cmpuint(uv(q, P72), ==, 800000);
+    reg_rd(q, R72, STATUS);
+    reg_rd(q, R72, STATUS);
+    g_assert_cmpuint(qtest_get_irq_raises(q, 0), ==, 0);
+
+    /* PGBLNKDVS 0: a window fault in the ramp pulls PG low after td(PG) */
+    reg_wr(q, R72, CONTROL1, 0x2b);                 /* VRAMP 11b */
+    reg_wr(q, R72, VSET, 0x64);                     /* 100 mV: 200 us */
+    qtest_qom_set_bool(q, P72, "output-uv", true);
+    qtest_clock_step(q, TD_PG);
+    g_assert_false(qtest_get_irq(q, 0));
+    qtest_qom_set_bool(q, P72, "output-uv", false);
+    g_assert_true(qtest_get_irq(q, 0));
+    qtest_clock_step(q, T_SETTLE);
+    g_assert_cmpuint(uv(q, P72), ==, 900000);
+    reg_rd(q, R72, STATUS);
+    reg_rd(q, R72, STATUS);
+    /* PGBLNKDVS 1: PG high for the 200 us ramp, the flag still latched */
+    reg_wr(q, R72, CONTROL3, 0x01);
+    reg_wr(q, R72, VSET, 0x50);
+    qtest_qom_set_bool(q, P72, "output-uv", true);
+    qtest_clock_step(q, 200 * SCALE_US - 1);
+    g_assert_true(qtest_get_irq(q, 0));
+    g_assert_cmphex(reg_rd(q, R72, STATUS), ==, 0x02);
+    qtest_clock_step(q, 1);                         /* ramp done */
+    g_assert_cmpuint(uv(q, P72), ==, 800000);
+    g_assert_true(qtest_get_irq(q, 0));
+    qtest_clock_step(q, TD_PG - 1);
+    g_assert_true(qtest_get_irq(q, 0));
+    qtest_clock_step(q, 1);
+    g_assert_false(qtest_get_irq(q, 0));
+    /* a ramp starting with PG low lets it high at once */
+    reg_wr(q, R72, VSET, 0x5a);
+    g_assert_true(qtest_get_irq(q, 0));
+    qtest_qom_set_bool(q, P72, "output-uv", false);
+    qtest_clock_step(q, T_SETTLE);
+    g_assert_true(qtest_get_irq(q, 0));
+    g_assert_cmpuint(qtest_get_irq_raises(q, 0), ==, 2);
+
+    /* EN low mid-ramp: off, and the next start-up goes to VSET */
+    reg_wr(q, R72, VSET, 0x64);
+    qtest_clock_step(q, 10 * SCALE_US);
+    qtest_set_irq_in(q, P72, "en", 0, 0);
+    g_assert_cmpuint(uv(q, P72), ==, 0);
+    qtest_set_irq_in(q, P72, "en", 0, 1);
+    g_assert_cmpuint(uv(q, P72), ==, 900000);
+    qtest_quit(q);
+}
+
 static void test_reset_bit(void)
 {
     QTestState *q = init();
@@ -334,5 +494,7 @@ int main(int argc, char **argv)
     qtest_add_func("/tps6287x/thermal", test_thermal);
     qtest_add_func("/tps6287x/power-bad", test_power_bad);
     qtest_add_func("/tps6287x/reset-bit", test_reset_bit);
+    qtest_add_func("/tps6287x/pg-deglitch", test_pg_deglitch);
+    qtest_add_func("/tps6287x/dvs", test_dvs);
     return g_test_run();
 }

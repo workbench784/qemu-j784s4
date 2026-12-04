@@ -484,6 +484,11 @@ bool ti_k3_psc_module_reset_iso(const TIK3PscState *s, unsigned lpsc)
     return lpsc < s->num_lpsc && (s->mdctl[lpsc] & MDCTL_RESETISO);
 }
 
+void ti_k3_psc_next_reset_warm(TIK3PscState *s)
+{
+    s->warm_next = true;
+}
+
 void ti_k3_psc_set_refresh(TIK3PscState *s, void (*fn)(void *opaque),
                            void *opaque)
 {
@@ -659,9 +664,37 @@ static const MemoryRegionOps ti_k3_psc_ops = {
  */
 static void ti_k3_psc_reset_on(TIK3PscState *s, unsigned m);
 
+/*
+ * A warm reset with reset isolation (ti_k3_psc_next_reset_warm(), TRM
+ * SPRUJ52E 5.3.7.5 step 3 and its Note): "Power domains are not reset by
+ * RESET_REQz if-and-only-if a LPSC in the power domain is configured to be
+ * reset isolated"; the isolated LPSCs' "resets and clocks are not
+ * affected", while the other LPSCs of that domain are reset (the Note's
+ * LPSC 95 next to isolated 93 and 94). So an LPSC with MDCTL.RESETISO
+ * keeps MDCTL, MDSTAT and its clock stop handshake, its domain keeps
+ * PDCTL and PDSTAT, and its "lpsc-on" does not move (hold phase); every
+ * other LPSC and domain takes the reset as before.
+ */
+/* HW-VERIFY(clk): a MAIN warm reset (RESET_REQz, SW_MAIN_WARMRST) leaves a PSC0 LPSC whose MDCTL.RESETISO (bit 12) is set exactly as it was (MDCTL including NEXT and RESETISO, MDSTAT state) and its power domain on, in any module state (Enable as well as Disable), while another LPSC of the same domain goes back to SwRstDisable; a MAIN power-on reset (PORz, SW_MAIN_POR) resets them all; TI: TRM SPRUJ52E 5.3.7.5 step 3 and its Note (PD_R5FSS_0, LPSCs 93-95) for RESET_REQz; the Note's "Power Domain 24 cannot be reset when the LPSCs are active" leaves open whether an isolated LPSC in Disable or SwRstDisable also keeps its domain, and the "PSC0 LPSC Features" table it cites (which LPSCs can isolate) is not in SPRUJ52E, so the model honours RESETISO on every LPSC; check: on the EVM from the MCU R5 with WKUP partition 6 unlocked (0x43019008 = 0x68ef3490, 0x4301900c = 0xd172bc5a), MAIN R5FSS0 idle: PSC0 PDCTL_24 0x00400360 = 1, MDCTL_93 0x00400B74 = 0x1003, MDCTL_95 0x00400B7C = 3, PTCMD 0x00400120 = 0x01000000; then 0x43018174 = 0x00060000 (SW_MAIN_WARMRST), wait for 0x43018178 bit 0; read 0x00400B74 (model 0x1003), 0x00400974 (MDSTAT_93, model state 3), 0x0040097C (MDSTAT_95, model state 0), 0x00400260 (PDSTAT_24, model state 1) */
 static void ti_k3_psc_reset_enter(Object *obj, ResetType type)
 {
     TIK3PscState *s = TI_K3_PSC(obj);
+    uint32_t pdctl[TI_K3_PSC_MAX_PD], pdstat[TI_K3_PSC_MAX_PD];
+    uint32_t mdctl[TI_K3_PSC_MAX_LPSC], mdstat[TI_K3_PSC_MAX_LPSC];
+    uint8_t cs_wait[TI_K3_PSC_MAX_LPSC], cs_req_up[TI_K3_PSC_MAX_LPSC];
+    bool warm = s->warm_next;
+
+    s->warm_next = false;
+    memset(s->iso_kept, 0, sizeof(s->iso_kept));
+    for (unsigned m = 0; warm && m < s->num_lpsc; m++) {
+        s->iso_kept[m] = !!(s->mdctl[m] & MDCTL_RESETISO);
+    }
+    memcpy(pdctl, s->pdctl, sizeof(pdctl));
+    memcpy(pdstat, s->pdstat, sizeof(pdstat));
+    memcpy(mdctl, s->mdctl, sizeof(mdctl));
+    memcpy(mdstat, s->mdstat, sizeof(mdstat));
+    memcpy(cs_wait, s->cs_wait, sizeof(cs_wait));
+    memcpy(cs_req_up, s->cs_req_up, sizeof(cs_req_up));
 
     memset(s->pdctl, 0, sizeof(s->pdctl));
     memset(s->pdstat, 0, sizeof(s->pdstat));
@@ -741,6 +774,19 @@ static void ti_k3_psc_reset_enter(Object *obj, ResetType type)
             ti_k3_psc_reset_on(s, s->on_lpsc[i]);
         }
     }
+    /* the reset-isolated LPSCs and their domains, as they were */
+    for (unsigned m = 0; m < s->num_lpsc; m++) {
+        if (s->iso_kept[m]) {
+            unsigned pd = s->lpsc_pd[m];
+
+            s->pdctl[pd] = pdctl[pd];
+            s->pdstat[pd] = pdstat[pd];
+            s->mdctl[m] = mdctl[m];
+            s->mdstat[m] = mdstat[m];
+            s->cs_wait[m] = cs_wait[m];
+            s->cs_req_up[m] = cs_req_up[m];
+        }
+    }
 }
 
 /* LPSC @m and its power domain on, as a GO to Enable leaves them */
@@ -760,6 +806,9 @@ static void ti_k3_psc_reset_hold(Object *obj, ResetType type)
     TIK3PscState *s = TI_K3_PSC(obj);
 
     for (unsigned m = 0; m < s->num_lpsc; m++) {
+        if (s->iso_kept[m]) {
+            continue;       /* reset-isolated: its outputs do not move */
+        }
         qemu_set_irq(s->lpsc_on[m], (s->mdstat[m] & 0x1f) == 3);
         s->cs_req_up[m] = 1;            /* forces the lines low */
         ti_k3_psc_cs_request(s, m, false);

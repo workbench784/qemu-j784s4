@@ -473,6 +473,25 @@ static void test_boot(void)
     qtest_quit(qts);
 }
 
+
+/* one 4-byte debug access (other-debug) as the Linux master: blocked or not */
+static void debug_access(QTestState *qts, uint64_t a, bool write,
+                         bool expect_blocked)
+{
+    uint64_t b;
+
+    linux_ns(qts);
+    b = blocked(qts);
+    qtest_qom_set_bool(qts, "/machine/soc/fwl", "other-debug", true);
+    if (write) {
+        qtest_writel(qts, a, 0);
+    } else {
+        qtest_readl(qts, a);
+    }
+    qtest_qom_set_bool(qts, "/machine/soc/fwl", "other-debug", false);
+    g_assert_cmpuint(blocked(qts), ==, b + expect_blocked);
+}
+
 /*
  * A channelized firewall checks an access against the channel its
  * address falls in (one channel a 4 KB page of the protected interface,
@@ -529,6 +548,20 @@ static void test_channels(void)
         tifs(qts);
         set_chan(qts, id, ch, CTL_EN | CTL_CACHE_MODE, P_ID1_NS_READ);
         linux_read(qts, a, false);
+        linux_write_blocked(qts, a);
+        expect_log(qts, id, 7, a, D2_WRITE);
+
+        /*
+         * A debug access: the slot without a DEBUG bit gives a debug
+         * error (code 5, DATA2 DEBUG bit 11) though it allows the read;
+         * NONSEC_SUPV_DEBUG alone lets the debug read and write through,
+         * not the plain write.
+         */
+        debug_access(qts, a, false, true);
+        expect_log(qts, id, 5, a, D2_READ | 0x800);
+        set_chan(qts, id, ch, CTL_EN | CTL_CACHE_MODE, 0x010800);
+        debug_access(qts, a, true, false);
+        debug_access(qts, a, false, false);
         linux_write_blocked(qts, a);
         expect_log(qts, id, 7, a, D2_WRITE);
 
@@ -815,6 +848,112 @@ static void test_h_words(void)
     qtest_quit(qts);
 }
 
+/*
+ * The workbook's resets with system firmware's boot configuration left
+ * out (ti-dmsc fwl-boot off, the state the boot ROM leaves): every
+ * region and channel of the unit's firewalls is disabled with no
+ * permission (CONTROL ENABLE 0, BACKGROUND 0, PERMISSION_0-2 0), and the
+ * regions the boot configuration renumbers come out of reset in the
+ * register sheet's order: 6176 (MCU RINGACC0 configuration) r0 GCFG
+ * 285D0000h, r1 CFG 28440000h, r2 RT 2B800000h, r3 MON 2A280000h; 6288
+ * (MCU RINGACC0 FIFOs) r0 2B000000h-2B3FFFFFh; H words 0, END_L 11:0
+ * FFFh.
+ */
+static void test_unbooted_resets(void)
+{
+    static const struct { int id, r; uint32_t lo, hi; } rg[] = {
+        { 6176, 0, 0x285d0000, 0x285d0fff },    /* RINGACC0 GCFG */
+        { 6176, 1, 0x28440000, 0x2847ffff },    /* RINGACC0 CFG */
+        { 6176, 2, 0x2b800000, 0x2bbfffff },    /* RINGACC0 RT */
+        { 6176, 3, 0x2a280000, 0x2a29ffff },    /* RINGACC0 MON */
+        { 6288, 0, 0x2b000000, 0x2b3fffff },    /* RINGACC0 FIFOs */
+    };
+    static const uint32_t zero[4] = { 0 };
+    QTestState *qts = qtest_init("-machine j784s4-evm "
+                                 "-global ti-dmsc.fwl-boot=off");
+
+    tifs(qts);
+    for (int i = 0; i < ARRAY_SIZE(fws); i++) {
+        for (int r = 0; r < fws[i].n; r++) {
+            expect_words(qts, fws[i].id, r, 4, zero);
+        }
+    }
+    for (int i = 0; i < ARRAY_SIZE(rg); i++) {
+        const uint32_t w[8] = { 0, 0, 0, 0, rg[i].lo, 0, rg[i].hi, 0 };
+
+        expect_words(qts, rg[i].id, rg[i].r, 8, w);
+    }
+    qtest_quit(qts);
+}
+
+/*
+ * The same for the main NAVSS's other firewalls (sheet 163_NAVSS0, the
+ * ring accelerator's configuration, the interrupt aggregator, UDMAP,
+ * BCDMA, ECC aggregator, PSIL), which system firmware's boot
+ * configuration rewrites on a booted machine: with it left out every
+ * region and channel reads CONTROL and PERMISSION_0-2 0 (channels: 4224
+ * CFG_RT 1024 + CFG_MON 32, 4320 INTR 256 + GCNTRTI 512, 4368 TCHANRT
+ * 341 + RCHANRT 82, 4388 TCHANRT 16 + RCHANRT 32) and every region's
+ * START/END the workbook's reset range in the register sheet's order
+ * (4288 r0 GCFG 31160000h, r1 CFG 31080000h, r2 RT 3C000000h, r3 MON
+ * 32000000h; 4384 r0 UDMAP0 CFG 31150000h; ...), H words 0.
+ */
+static void test_unbooted_navss0(void)
+{
+    static const Fw nf[] = {
+        { 4224, 1056, true }, { 4288, 4, false }, { 4320, 768, true },
+        { 4352, 8, false }, { 4368, 423, true }, { 4384, 6, false },
+        { 4388, 48, true }, { 4392, 7, false }, { 4393, 1, false },
+        { 4394, 1, false }, { 4395, 1, false },
+    };
+    static const struct { int id, r; uint32_t lo, hi; } rg[] = {
+        { 4288, 0, 0x31160000, 0x31160fff },
+        { 4288, 1, 0x31080000, 0x310bffff },
+        { 4288, 2, 0x3c000000, 0x3c3fffff },
+        { 4288, 3, 0x32000000, 0x3201ffff },
+        { 4352, 0, 0x30802000, 0x30802fff },
+        { 4352, 1, 0x30940000, 0x3094ffff },
+        { 4352, 2, 0x33d00000, 0x33dfffff },
+        { 4352, 3, 0x31100000, 0x31101fff },
+        { 4352, 4, 0x31110000, 0x31113fff },
+        { 4352, 5, 0x31040000, 0x31043fff },
+        { 4352, 6, 0x33800000, 0x339fffff },
+        { 4352, 7, 0x30880000, 0x3088ffff },
+        { 4384, 0, 0x31150000, 0x31150fff },
+        { 4384, 1, 0x30d00000, 0x30d03fff },
+        { 4384, 2, 0x30b00000, 0x30b1ffff },
+        { 4384, 3, 0x30c00000, 0x30c07fff },
+        { 4384, 4, 0x35000000, 0x351fffff },
+        { 4384, 5, 0x34000000, 0x3407ffff },
+        { 4392, 0, 0x311a0000, 0x311a0fff },
+        { 4392, 1, 0x35840000, 0x35840fff },
+        { 4392, 2, 0x35880000, 0x35881fff },
+        { 4392, 3, 0x35c00000, 0x35c0ffff },
+        { 4392, 4, 0x35d00000, 0x35d1ffff },
+        { 4392, 5, 0x35e00000, 0x35e7ffff },
+        { 4392, 6, 0x35900000, 0x35903fff },
+        { 4393, 0, 0x31001000, 0x31001fff },
+        { 4394, 0, 0x31f78000, 0x31f78fff },
+        { 4395, 0, 0x31170000, 0x31170fff },
+    };
+    static const uint32_t zero[4] = { 0 };
+    QTestState *qts = qtest_init("-machine j784s4-evm "
+                                 "-global ti-dmsc.fwl-boot=off");
+
+    tifs(qts);
+    for (int i = 0; i < ARRAY_SIZE(nf); i++) {
+        for (int r = 0; r < nf[i].n; r++) {
+            expect_words(qts, nf[i].id, r, 4, zero);
+        }
+    }
+    for (int i = 0; i < ARRAY_SIZE(rg); i++) {
+        const uint32_t w[8] = { 0, 0, 0, 0, rg[i].lo, 0, rg[i].hi, 0 };
+
+        expect_words(qts, rg[i].id, rg[i].r, 8, w);
+    }
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -827,5 +966,9 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-modss-fwl/regions", test_regions);
     qtest_add_func("/j784s4-modss-fwl/multi-regions", test_multi_regions);
     qtest_add_func("/j784s4-modss-fwl/lock-reset", test_lock_reset);
+    qtest_add_func("/j784s4-modss-fwl/unbooted-resets",
+                   test_unbooted_resets);
+    qtest_add_func("/j784s4-modss-fwl/unbooted-navss0",
+                   test_unbooted_navss0);
     return g_test_run();
 }

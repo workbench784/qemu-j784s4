@@ -882,6 +882,70 @@ static void test_halt_boundary(void)
     qtest_quit(q);
 }
 
+/*
+ * TRM 6.7.1.1 (the HTS schedules the accelerators' tasks), sheet 248 HOP
+ * TDONE_COUNT "current tdone count value": an HWA scheduler's count rises
+ * task by task over its frame (frame-ns 100 us, 480 tasks), stays where a
+ * debug halt stopped it, and reads 0 while a gated block holds the frame.
+ */
+static void test_hwa_task_progress(void)
+{
+    QTestState *q = start();
+    uint32_t hop;
+
+    nf_frame_setup(q);
+    wr(q, VPAC0, PIPE_CTL(1), 1);
+    g_assert_cmphex(extract32(rd(q, VPAC0, HWA6_HOP), 17, 13), ==, 0);
+    qtest_clock_step(q, 25000);
+    g_assert_cmphex(extract32(rd(q, VPAC0, HWA6_HOP), 17, 13), ==, 120);
+    qtest_clock_step(q, 25000);
+    g_assert_cmphex(extract32(rd(q, VPAC0, HWA6_HOP), 17, 13), ==, 240);
+    qtest_clock_step(q, 100000);
+    g_assert_cmphex(rd(q, VPAC0, PIPE_CTL(1)), ==, 0);
+    g_assert_cmphex(extract32(rd(q, VPAC0, HWA6_HOP), 17, 13), ==, 480);
+
+    /* a debug halt keeps the count; the resume runs the rest */
+    wr(q, VPAC0, PIPE_CTL(1), 1);
+    g_assert_cmphex(extract32(rd(q, VPAC0, HWA6_HOP), 17, 13), ==, 0);
+    qtest_clock_step(q, 30000);
+    wr(q, VPAC0, DBG_CNTL, 1);                          /* user halt */
+    qtest_clock_step(q, 100000);
+    g_assert_cmphex(rd(q, VPAC0, PIPE_CTL(1)), ==, 1);
+    g_assert_cmphex(extract32(rd(q, VPAC0, HWA6_HOP), 17, 13), ==, 144);
+    wr(q, VPAC0, DBG_CNTL, 0);                          /* resume */
+    g_assert_cmphex(extract32(rd(q, VPAC0, HWA6_HOP), 17, 13), ==, 144);
+    qtest_clock_step(q, 35000);
+    g_assert_cmphex(extract32(rd(q, VPAC0, HWA6_HOP), 17, 13), ==, 312);
+    qtest_clock_step(q, 50000);
+    g_assert_cmphex(rd(q, VPAC0, PIPE_CTL(1)), ==, 0);
+    g_assert_cmphex(extract32(rd(q, VPAC0, HWA6_HOP), 17, 13), ==, 480);
+
+    /* NF gated: held at 0; the release runs the whole frame */
+    wr(q, VPAC0, ENABLE, 0);
+    wr(q, VPAC0, PIPE_CTL(1), 1);
+    qtest_clock_step(q, 50000);
+    g_assert_cmphex(extract32(rd(q, VPAC0, HWA6_HOP), 17, 13), ==, 0);
+    qtest_clock_step(q, 100000);
+    g_assert_cmphex(rd(q, VPAC0, PIPE_CTL(1)), ==, 1);
+    g_assert_cmphex(extract32(rd(q, VPAC0, HWA6_HOP), 17, 13), ==, 0);
+    wr(q, VPAC0, ENABLE, BIT(5));                       /* NF */
+    qtest_clock_step(q, 50000);
+    g_assert_cmphex(extract32(rd(q, VPAC0, HWA6_HOP), 17, 13), ==, 240);
+    qtest_clock_step(q, 60000);
+    g_assert_cmphex(rd(q, VPAC0, PIPE_CTL(1)), ==, 0);
+    g_assert_cmphex(extract32(rd(q, VPAC0, HWA6_HOP), 17, 13), ==, 480);
+
+    /* without TDONE_COUNT_EN the count is not touched */
+    wr(q, VPAC0, HWA6_HOP, 480 << 1);
+    hop = rd(q, VPAC0, HWA6_HOP);
+    wr(q, VPAC0, PIPE_CTL(1), 1);
+    qtest_clock_step(q, 50000);
+    g_assert_cmphex(rd(q, VPAC0, HWA6_HOP), ==, hop);
+    qtest_clock_step(q, 100000);
+    g_assert_cmphex(rd(q, VPAC0, PIPE_CTL(1)), ==, 0);
+    qtest_quit(q);
+}
+
 /* TRM Table 2-1, 6.7.2.5: each VPAC's SL2, 512 KB of RAM */
 static void test_sl2(void)
 {
@@ -920,6 +984,7 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-vpac/abort-debug", test_abort_debug);
     qtest_add_func("/j784s4-vpac/ctset-count", test_ctset_count);
     qtest_add_func("/j784s4-vpac/halt-boundary", test_halt_boundary);
+    qtest_add_func("/j784s4-vpac/hwa-task-progress", test_hwa_task_progress);
     qtest_add_func("/j784s4-vpac/sl2", test_sl2);
     return g_test_run();
 }

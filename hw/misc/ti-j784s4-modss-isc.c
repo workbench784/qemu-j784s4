@@ -29,7 +29,9 @@
  * privilege of an access by the port's master (TRM 3.2.3.1: PRIV_ID
  * unless PASS, SEC = Ah sets secure, NONSEC clears it, PRIV / NOPRIV set
  * / clear the priv bits; REGION_0 when enabled in address mode and the
- * address in START..END, else DEF_CONTROL), for the firewalls and
+ * address in START..END, or enabled in channel mode (CH_MODE) and the
+ * access's channel number (a ring access: its ring) equal to
+ * START_ADDRESS_L 11:0, else DEF_CONTROL), for the firewalls and
  * null-error loggers downstream (ti_j784s4_unmod_who()). The masters by
  * TI Route ID (appendix 20250628 sheet 008): MCU_NAVSS0 PROXY0 DST 3616,
  * SEC_PROXY0 DST 3640, RINGACC0_DST 3624; NAVSS0 PROXY_0 DST 160,
@@ -101,9 +103,10 @@ static const struct {
     { ISC_NO_ROUTE, false },
 };
 
-/* HW-VERIFY(navss): the MCU ring accelerator's ring memory accesses (Route ID 3624) leave through MCU_NAVSS0 MODSS DMSC ISC RINGACC0_DST (0x45818800) and take its Priv-ID, secure and priv rewrite, REGION_0 by address (CH_MODE 1 never matches: the model gives a ring access no channel number) else DEF_CONTROL, after any per-ring rewrite of MCU_NAVSS0_UDMASS_RINGACC0_ISC (0x45820000, not applied by the model); TI: the appendix ISC sheet (003) gives RINGACC0_DST's ISC at 0x45818800 with Priv-ID 0x52 and the Route ID sheet (008) RINGACC0_DST 3624, TRM 3.2.3.1 the fields; silent on how the per-ring ISC and the port ISC combine and on the channel number of a ring access; check: on the EVM from TIFS-privileged code set a firewall region over 4 KB of MCU MSRAM allowing only Priv-ID 0x55, aim an MCU ring at it and push one element (MCU UDMA or a CPU push to 0x2B000000 + 0x1000 r + 0x3F8): blocked with DATA2 PRIV_ID 0x52; then 0x45818820 = 0x00005500 (DEF_CONTROL PRIV_ID 0x55) and push again: the element lands */
+/* HW-VERIFY(navss): the MCU ring accelerator's ring memory accesses (Route ID 3624) leave through MCU_NAVSS0 MODSS DMSC ISC RINGACC0_DST (0x45818800) and take its Priv-ID, secure and priv rewrite, REGION_0 by address, or in channel mode (CH_MODE 1) by the ring number as channel ID (START_ADDRESS_L 11:0; HW-VERIFY(navss) mark in hw/dma/ti-k3-ringacc.c), else DEF_CONTROL, after any per-ring rewrite of MCU_NAVSS0_UDMASS_RINGACC0_ISC (0x45820000, not applied by the model); TI: the appendix ISC sheet (003) gives RINGACC0_DST's ISC at 0x45818800 with Priv-ID 0x52 and the Route ID sheet (008) RINGACC0_DST 3624, TRM 3.2.3.1 the fields; silent on how the per-ring ISC and the port ISC combine and on the channel number of a ring access; check: on the EVM from TIFS-privileged code set a firewall region over 4 KB of MCU MSRAM allowing only Priv-ID 0x55, aim an MCU ring at it and push one element (MCU UDMA or a CPU push to 0x2B000000 + 0x1000 r + 0x3F8): blocked with DATA2 PRIV_ID 0x52; then 0x45818820 = 0x00005500 (DEF_CONTROL PRIV_ID 0x55) and push again: the element lands */
 bool ti_j784s4_modss_isc_apply(TIJ784S4ModssIsc *s, uint16_t routeid,
-                               uint64_t addr, TIK3CbassIscAttrs *a)
+                               uint64_t addr, int chan,
+                               TIK3CbassIscAttrs *a)
 {
     const uint32_t *r;
     uint32_t c, p;
@@ -123,7 +126,12 @@ bool ti_j784s4_modss_isc_apply(TIJ784S4ModssIsc *s, uint16_t routeid,
     r = s->regs[ep];
     c = r[W_DEF];
     if ((r[W_CONTROL] & CTL_ENABLE_MASK) == 0xa &&
-        !(r[W_CONTROL] & CTL_CH_MODE)) {
+        (r[W_CONTROL] & CTL_CH_MODE)) {
+        /* channel mode: START_ADDRESS_L 11:0 is the channel number */
+        if (chan >= 0 && (uint32_t)chan == (r[W_START_L] & 0xfff)) {
+            c = r[W_CONTROL];
+        }
+    } else if ((r[W_CONTROL] & CTL_ENABLE_MASK) == 0xa) {
         uint64_t lo = ((uint64_t)r[W_START_H] << 32 | r[W_START_L]) &
                       ~0xfffULL;
         uint64_t hi = (uint64_t)r[W_END_H] << 32 | r[W_END_L];

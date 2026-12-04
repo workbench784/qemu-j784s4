@@ -167,9 +167,9 @@ def add_vpac_scr(fw):
 # Master paths (TI_J784S4_FWL_PATH_*): which masters cross a firewall.
 # NAVSS0's VIRTSS data CBASS ports (north bridge NB_SLVn to MSMC and DDR,
 # AC_SLVn to the SoC) carry NAVSS0's own masters only; an initiator
-# firewall checks its own cluster only; the C7x and DRU initiators are not
-# modelled masters.
-INITIATOR_PATH = {257: "A72SS0", 259: "A72SS1"}
+# firewall checks its own cluster only (DRU0: its tagged accesses); the
+# C7x and DRU1-4 initiators are not modelled masters.
+INITIATOR_PATH = {257: "A72SS0", 259: "A72SS1", 284: "DRU0"}
 
 # Workbook-only firewalls whose targets the register workbook places: their
 # protected ranges are the distinct (merged) ranges of their regions'
@@ -212,6 +212,25 @@ WORKBOOK_COVER.update({
     2115: ("CBASS_IPPHY_SAFE0", "ISLAVE_SAFETY_GASKET_MAIN_IPPHY_0", "CFG"),
     2444: ("CBASS_CSI0", "IK3_PBIST_8C28P_WRAP_MAIN_CSI", "CFG"),
     2586: ("CBASS_HC_CFG0", "IVUSR_DUAL_MAIN_0", "V1_CTL_ECC"),
+})
+
+# The workbook-only firewalls of MCU_CBASS0 and WKUP_CBASS0 (one region
+# each), as WORKBOOK_COVER above.
+# HW-VERIFY(bus): these firewalls guard the ranges of their region resets;
+# TI: the appendix's firewall sheets do not list them, the workbook gives
+# only region 0's resets (1269 0x40731000, 1270 0x40732000, 179
+# 0x42900000: 4 KB each, the config blocks of the source safety gaskets
+# MCU_vdc_infra_vbusp_32b_src_safeg0, MCU_vdc_soc_fw_vbusp_32b_src_safeg1
+# and WKUP_vdc_infra_vbusp_32b_src_safeg0, register workbook sheets
+# 246/247); check: as for WORKBOOK_COVER, with MCU_CBASS0_GLB 0x45B06000
+# and WKUP_CBASS0_GLB 0x45B02000.
+WORKBOOK_COVER.update({
+    179: ("WKUP_CBASS0", "IVDC_INFRA_SAFEG_VBUSP_32B_REF_WKUP2MAIN_INFRA_SAFEG",
+          "CFG"),
+    1269: ("MCU_CBASS0", "IVDC_INFRA_SAFEG_VBUSP_32B_REF_MCU2MAIN_INFRA_SAFEG",
+           "CFG"),
+    1270: ("MCU_CBASS0", "IVDC_SOC_FW_SAFEG_VBUSP_32B_REF_FWMCU2MAIN_SAFEG",
+           "CFG"),
 })
 
 

@@ -1710,6 +1710,36 @@ static void test_lbist_exit(void)
     qtest_quit(q);
 }
 
+/*
+ * TRM 12.10.4.2.4.2 step 6 and sheet 76 LBIST_STAT: OUT_MUX_CTL (9:8) and
+ * MISR_MUX_CTL (7:0) choose what LBIST_MISR shows. After a run, only
+ * OUT_MUX_CTL 1x (2 and 3) with MISR_MUX_CTL 0 gives the compacted MISR;
+ * the PID (00), the CTRL ID (01) and the segments 1-32 do not (the model
+ * reads 0 for them: TI gives no values, HW-VERIFY). TI U-Boot's
+ * lbist_get_misr() writes STAT 0x200 and reads LBIST_MISR at once.
+ */
+static void test_lbist_out_mux(void)
+{
+    QTestState *q = start(true);
+    uint32_t b = LB_C7X0;
+    static const uint32_t other[] = { 0x000, 0x100, 0x201, 0x220, 0x2ff,
+                                      0x101 };
+
+    lbist_run(q, b);
+    g_assert_cmphex(qtest_readl(q, b + LB_STAT) & LB_DONE, ==, LB_DONE);
+    qtest_writel(q, b + LB_STAT, 0x200);       /* U-Boot: no STAT read */
+    g_assert_cmphex(qtest_readl(q, b + LB_MISR), ==, C7X0_MISR);
+    for (int i = 0; i < ARRAY_SIZE(other); i++) {
+        qtest_writel(q, b + LB_STAT, other[i]);
+        g_assert_cmphex(qtest_readl(q, b + LB_STAT), ==, LB_DONE | other[i]);
+        g_assert_cmphex(qtest_readl(q, b + LB_MISR), !=, C7X0_MISR);
+    }
+    qtest_writel(q, b + LB_STAT, 0x300);       /* 1x: 3 selects it too */
+    (void)qtest_readl(q, b + LB_STAT);
+    g_assert_cmphex(qtest_readl(q, b + LB_MISR), ==, C7X0_MISR);
+    qtest_quit(q);
+}
+
 /* ---- PBIST (sheet 216; TRM 12.10.5.5, 5.5.27.1.1) ---- */
 
 #define PBIST3          0x03370000u
@@ -1971,6 +2001,7 @@ int main(int argc, char **argv)
         { "mcrc/full-cpu-no-sectors", test_mcrc_full_cpu_no_sectors },
         { "mcrc/crc-reg-mid-sector", test_mcrc_crc_reg_mid_sector },
         { "lbist/exit", test_lbist_exit },
+        { "lbist/out-mux", test_lbist_out_mux },
         { "lbist/running", test_lbist_running },
         { "pbist/rom-two-vectors", test_pbist_rom_two_vectors },
         { "pbist/positive-two-vectors", test_pbist_positive_two_vectors },

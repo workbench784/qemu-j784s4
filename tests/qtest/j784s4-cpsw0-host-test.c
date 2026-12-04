@@ -11,7 +11,10 @@
  * supervisory exemptions of OUI accept mode (12.2.2.3.6.1.3); the 32-bit
  * preamble and the write turnaround of a bit-banged MDIO frame
  * (12.2.2.3.9.1, the frames on MDIO_MANUAL_IF as TI Linux's
- * davinci_mdio.c drives them).
+ * davinci_mdio.c drives them); host packets with PASS_CRC and the host
+ * egress CRC_TYPE (12.2.2.3.8.2, 12.2.2.3.6.4) and the host ingress
+ * switch priority remaps (12.2.2.3.6.3), as on the CPSW2G
+ * (ti-k3-cpsw2g-host-test.c).
  *
  * Copyright (c) 2026 Vectorfield
  *
@@ -35,8 +38,10 @@
 #define CPSW9G          0x0C000000ULL
 #define MAIN_CPSW1      0x0C200000ULL
 #define NU_CONTROL      0x20004
+#define   NU_CTL_S_CN_SWITCH    (1u << 0)
 #define   NU_CTL_VLAN_AWARE     (1u << 1)
 #define   NU_CTL_P0_ENABLE      (1u << 2)
+#define   NU_CTL_P0_RX_PAD      (1u << 14)
 #define   NU_CTL_P0_TX_CRC_REMOVE (1u << 13)
 #define NU_STAT_PORT_EN 0x20014
 #define P0(off)         (0x21000 + (off))
@@ -301,7 +306,8 @@ static bool psil_pair(H *h, uint32_t src, uint32_t dst)
 static void host_up(H *h, const Inst *in, uint32_t nuctl, uint32_t alectl)
 {
     h_start(h, in);
-    cwr(h, NU_CONTROL, NU_CTL_P0_ENABLE | NU_CTL_P0_TX_CRC_REMOVE | nuctl);
+    cwr(h, NU_CONTROL, NU_CTL_P0_ENABLE | NU_CTL_P0_RX_PAD |
+        NU_CTL_P0_TX_CRC_REMOVE | nuctl);
     cwr(h, NU_STAT_PORT_EN, 0x1ff);
     for (unsigned p = 1; p <= in->nports; p++) {
         cwr(h, PN(p, PN_MAC_CONTROL), MAC_UP);
@@ -360,8 +366,18 @@ static void host_up(H *h, const Inst *in, uint32_t nuctl, uint32_t alectl)
  */
 #define PD_PSCNT(n)     ((uint32_t)(n) << 22)
 
+static void host_tx_w1(H *h, const uint8_t *f, size_t pktlen, size_t buflen,
+                       int to_port, const uint32_t *ps, uint32_t w1);
+
 static void host_tx(H *h, const uint8_t *f, size_t pktlen, size_t buflen,
                     int to_port, const uint32_t *ps)
+{
+    host_tx_w1(h, f, pktlen, buflen, to_port, ps, 0);
+}
+
+/* As host_tx(), with descriptor word 1 (packet info 1) @w1 */
+static void host_tx_w1(H *h, const uint8_t *f, size_t pktlen, size_t buflen,
+                       int to_port, const uint32_t *ps, uint32_t w1)
 {
     unsigned i = h->txi++;
     uint64_t d = TXDESC(i % 32), b = TXBUF(i % 32);
@@ -370,6 +386,7 @@ static void host_tx(H *h, const uint8_t *f, size_t pktlen, size_t buflen,
     qtest_memset(h->qts, d, 0, 0x100);
     qtest_writel(h->qts, d + 0,
                  PD_TYPE_HOST | (ps ? PD_PSCNT(4) : 0) | pktlen);
+    qtest_writel(h->qts, d + 4, w1);
     qtest_writel(h->qts, d + 8, R_TXC);
     qtest_writel(h->qts, d + 12, to_port & 0xff);
     qtest_writel(h->qts, d + 24, (uint32_t)b);
@@ -686,7 +703,8 @@ static size_t ip_frame(uint8_t *f, int ntags, bool v6, bool tcp,
  * TCP_UDP_N (1 for TCP) and CHECKSUM_ADD FFFFh for a good UDP or TCP
  * packet over IPv4 or IPv6, and CHECKSUM_ERROR for a bad one, the same
  * with one VLAN tag and with two in front (CPSW_CONTROL VLAN_AWARE clear,
- * so the host gets the frame with its tags). A frame that is neither has
+ * so the host gets the frame with its tags; CPSW_CONTROL S_CN_SWITCH set
+ * for the outer one, 12.2.2.3.8.3). A frame that is neither has
  * no valid bit. C741 (12.2.2.3.8.1): the packet length and the buffer
  * length the host gets are the frame's, in a 2048-byte buffer.
  */
@@ -698,6 +716,7 @@ static void test_rx_status(void)
     size_t len;
 
     up(&h);
+    cwr(&h, NU_CONTROL, crd(&h, NU_CONTROL) | NU_CTL_S_CN_SWITCH);
     for (int ntags = 0; ntags <= 2; ntags++) {
         for (int v6 = 0; v6 <= 1; v6++) {
             for (int tcp = 0; tcp <= 1; tcp++) {
@@ -723,6 +742,49 @@ static void test_rx_status(void)
     rx_one(&h, f, len, &rx);
     g_assert_cmphex(rx.ps[2] & (ST2_IPV4_VALID | ST2_IPV6_VALID), ==, 0);
     g_assert_cmpuint(crd(&h, STATS(1) + ST_RXGOOD), ==, 25);
+    h_end(&h);
+}
+
+/*
+ * TRM 12.2.1.2.8.3 and 12.2.2.3.8.3: "the S_CN_SWITCH bit in the
+ * CPSW_CONTROL_REG register must be set for the Outer VLAN L type to be
+ * supported". The receive checksum check skips CPSW_VLAN_LTYPE's outer
+ * tag (31:16, 88A8h at reset) only with S_CN_SWITCH set, and its inner
+ * tag (15:0, 8100h) whatever S_CN_SWITCH; a tag of another type hides
+ * the IP packet (no valid bit), the types following VLAN_LTYPE's value.
+ */
+#define NU_VLAN_LTYPE   0x20050
+
+static void test_rx_csum_ltype(void)
+{
+    H h;
+    uint8_t f[128];
+    Rx rx;
+    size_t len;
+
+    up(&h);
+    len = ip_frame(f, 2, false, false, 0, false);
+    rx_one(&h, f, len, &rx);
+    g_assert_cmphex(rx.ps[2] & ST2_FLAGS, ==, 0);
+    cwr(&h, NU_CONTROL, crd(&h, NU_CONTROL) | NU_CTL_S_CN_SWITCH);
+    rx_one(&h, f, len, &rx);
+    g_assert_cmphex(rx.ps[2] & (ST2_FLAGS | 0xffff), ==,
+                    ST2_IPV4_VALID | 0xffff);
+    /* an outer type of 9100h: the 88A8h tag is no longer skipped */
+    cwr(&h, NU_VLAN_LTYPE, 0x91008100);
+    rx_one(&h, f, len, &rx);
+    g_assert_cmphex(rx.ps[2] & ST2_FLAGS, ==, 0);
+    stw_be_p(f + 12, 0x9100);
+    rx_one(&h, f, len, &rx);
+    g_assert_cmphex(rx.ps[2] & ST2_FLAGS, ==, ST2_IPV4_VALID);
+    /* an inner type of 9200h: a lone 8100h tag hides the packet */
+    cwr(&h, NU_VLAN_LTYPE, 0x88a89200);
+    len = ip_frame(f, 1, false, true, 0, false);
+    rx_one(&h, f, len, &rx);
+    g_assert_cmphex(rx.ps[2] & ST2_FLAGS, ==, 0);
+    stw_be_p(f + 12, 0x9200);
+    rx_one(&h, f, len, &rx);
+    g_assert_cmphex(rx.ps[2] & ST2_FLAGS, ==, ST2_IPV4_VALID | ST2_TCP);
     h_end(&h);
 }
 
@@ -767,6 +829,50 @@ static void test_rx_fragment(void)
         rx_one(&h, f, len, &rx);
         g_assert_cmphex(rx.ps[2] & ST2_FLAGS, ==,
                         ST2_IPV6_VALID | t | ST2_FRAGMENT);
+    }
+    h_end(&h);
+}
+
+/*
+ * TRM 12.2.2.3.8.3.1.3, 12.2.2.3.8.3.1.4: an IPv6 fragment header (byte
+ * 21 = 2Ch) with UDP or TCP as its next header (byte 55) is a fragment
+ * for the first (MF, offset 0), middle (MF, offset) and last (offset, no
+ * MF) fragments; middle and last carry data only, no UDP or TCP header.
+ * A UDP or TCP packet behind another extension header (hop-by-hop, byte
+ * 21 = 0) is none of TI's cases: nothing detected (word 2 is 0).
+ */
+static void test_ip6_frag_hdr(void)
+{
+    static const uint16_t fo[] = { 0x0001, 0x00b9, 0x00b8 };
+    H h;
+    uint8_t f[128];
+    Rx rx;
+    size_t len;
+
+    up(&h);
+    for (int tcp = 0; tcp <= 1; tcp++) {
+        uint32_t t = tcp ? ST2_TCP : 0;
+
+        for (size_t i = 0; i < ARRAY_SIZE(fo); i++) {
+            len = ip_frame(f, 0, true, tcp, 0, true);
+            stw_be_p(f + 56, fo[i]);
+            if (i) {
+                memset(f + 62, 0x5a, len - 62);     /* data only */
+            }
+            rx_one(&h, f, len, &rx);
+            g_test_message("tcp %d frag %04x: word 2 %08x", tcp, fo[i],
+                           rx.ps[2]);
+            g_assert_cmphex(rx.ps[2] & ST2_FLAGS, ==,
+                            ST2_IPV6_VALID | t | ST2_FRAGMENT);
+        }
+        len = ip_frame(f, 0, true, tcp, 0, false);
+        memmove(f + 62, f + 54, len - 54);
+        memset(f + 54, 0, 8);
+        f[54] = tcp ? 6 : 17;
+        f[20] = 0;
+        stw_be_p(f + 18, lduw_be_p(f + 18) + 8);
+        rx_one(&h, f, len + 8, &rx);
+        g_assert_cmphex(rx.ps[2], ==, 0);
     }
     h_end(&h);
 }
@@ -1122,14 +1228,685 @@ static void test_mdio_bitbang(void)
     qtest_quit(q);
 }
 
+/*
+ * TRM SPRUJ52E 12.2.2.3.6.1.1, 12.2.2.3.6.1.17, 12.2.2.3.6.13.3: a MAC
+ * control frame (LTYPE 8808h, here opcode 0002h, not pause or PFC) is
+ * filtered with the port's MAC_CONTROL RX_CMF_EN (bit 24) clear; with
+ * it set the frame is passed on, to the host port only. A broadcast
+ * from port 1 otherwise reaches the host and port 2.
+ */
+#define MAC_RX_CMF_EN   (1u << 24)
+
+static void test_rx_cmf_host(void)
+{
+    H h;
+    Rx rx;
+    uint8_t f[128], b[RXBUFLEN];
+
+    up(&h);
+    cwr(&h, PN(1, PN_MAC_CONTROL), MAC_UP | MAC_RX_CMF_EN);
+
+    /* an ordinary broadcast: to the host and to port 2 */
+    frame(f, bcast, 6, 0x88b5, 60);
+    rx_one(&h, f, 60, &rx);
+    g_assert_cmpint(sock_recv(&h, slot(&h, 2), b, sizeof(b)), ==, 60);
+
+    /* a MAC control broadcast with RX_CMF_EN: the host only, whole */
+    frame(f, bcast, 6, 0x8808, 60);
+    stw_be_p(f + 14, 0x0002);
+    rx_one(&h, f, 60, &rx);
+    g_assert_cmpint(sock_peek(&h, slot(&h, 2), b, sizeof(b)), ==, -1);
+
+    /* RX_CMF_EN clear: filtered, nowhere */
+    cwr(&h, PN(1, PN_MAC_CONTROL), MAC_UP);
+    sock_send(&h, slot(&h, 1), f, 60);
+    g_assert_false(host_rx(&h, &rx, false));
+    g_assert_cmpint(sock_peek(&h, slot(&h, 2), b, sizeof(b)), ==, -1);
+    h_end(&h);
+}
+
+/*
+ * TRM SPRUJ52E 12.2.2.3.8.2: a host packet directed to a port (TO_PORT)
+ * still gets the lookup that decides its untagged egress in VLAN aware
+ * mode; egress VLAN edits follow CPSW_CONTROL VLAN_AWARE
+ * (12.2.2.3.6.1.18, 12.2.2.3.6.4.1). VLAN 100: members 0-2,
+ * FORCE_UNTAGGED_EGRESS port 1 only (Table 12-155). A 64-byte packet
+ * tagged VID 100 directed to port 1 leaves untagged (60 bytes), directed
+ * to port 2 tagged (64); with CPSW_CONTROL VLAN_AWARE clear (ALE_CONTROL
+ * VLAN_AWARE still set) it leaves port 1 tagged.
+ */
+static void vlan100(H *h, unsigned idx)
+{
+    /* 9G VLAN entry (Table 12-155): members, unreg/reg masks, untag */
+    ale_write(h, idx, 0x7 | (0x7 << 12) | (0x2u << 24),
+              (0x7 << 4) | (100 << 16) | (2u << 28), 0);
+}
+
+static void test_directed_untag(void)
+{
+    H h;
+    uint8_t f[128], b[RXBUFLEN];
+
+    frame(f, bcast, 6, 0x8100, 64);
+    stw_be_p(f + 14, 100);
+    stw_be_p(f + 16, 0x88b5);
+
+    host_up(&h, &cpsw9g, NU_CTL_VLAN_AWARE, ALE_VLAN_AWARE);
+    fdq_slot = 8;
+    vlan100(&h, 11);
+    host_tx(&h, f, 64, 64, 1, NULL);
+    g_assert_cmpint(sock_recv(&h, slot(&h, 1), b, sizeof(b)), ==, 60);
+    g_assert_cmpmem(b, 12, f, 12);
+    g_assert_cmpmem(b + 12, 48, f + 16, 48);
+    g_assert_cmpint(sock_peek(&h, slot(&h, 2), b, sizeof(b)), ==, -1);
+    host_tx(&h, f, 64, 64, 2, NULL);
+    g_assert_cmpint(sock_recv(&h, slot(&h, 2), b, sizeof(b)), ==, 64);
+    g_assert_cmphex(lduw_be_p(b + 12), ==, 0x8100);
+    g_assert_cmphex(lduw_be_p(b + 14) & 0xfff, ==, 100);
+    g_assert_cmpint(sock_peek(&h, slot(&h, 1), b, sizeof(b)), ==, -1);
+    h_end(&h);
+
+    host_up(&h, &cpsw9g, 0, ALE_VLAN_AWARE);
+    fdq_slot = 8;
+    vlan100(&h, 11);
+    host_tx(&h, f, 64, 64, 1, NULL);
+    g_assert_cmpint(sock_recv(&h, slot(&h, 1), b, sizeof(b)), ==, 64);
+    g_assert_cmpmem(b, 64, f, 64);
+    h_end(&h);
+}
+
+/*
+ * TRM SPRUJ52E 12.2.2.3.6.1.13.2, 12.2.2.3.6.1.13.3.1: software may
+ * change the thread mapping at any time; a packet already processed
+ * keeps its thread. The ALE default thread (THREADMAPDEF DEFTHREAD_EN
+ * bit 15, DEFTHREADVAL) gives the flow (+ P0 FLOW_ID_OFFSET) of a frame
+ * no classifier matches. With the 8 free descriptors used up, a frame
+ * from port 1 is processed and waits (its flow retrying); THREADMAPDEF
+ * then changes: the frame keeps its flow, the next frame takes the new
+ * one. The flow id is the destination tag low byte (RFLOW_RFC).
+ */
+#define ALE_THREADMAPDEF        0x134
+#define ALE_DEFTHREAD_EN        (1u << 15)
+
+static unsigned rx_flow(H *h, const Rx *rx)
+{
+    return qtest_readl(h->qts, RXDESC(rx->desc) + 4) & 0xff;
+}
+
+static void test_thread_map_change(void)
+{
+    H h;
+    uint8_t f[64];
+    Rx rx;
+
+    up(&h);
+    for (int fl = FLOW0; fl < FLOW0 + NFLOW; fl++) {
+        wr(&h, RFLOW(fl) + RFA, RFA_PSINFO | RFA_ERR_RETRY | R_RX);
+    }
+    cwr(&h, ALE(ALE_THREADMAPDEF), ALE_DEFTHREAD_EN | 5);
+    frame(f, hm, 5, 0x88b5, 60);
+    for (int k = 0; k < 8; k++) {
+        f[20] = k;
+        sock_send(&h, slot(&h, 1), f, 60);
+        g_assert_true(host_rx(&h, &rx, true));
+        g_assert_cmpuint(rx_flow(&h, &rx), ==, FLOW0 + 5);
+    }
+    f[20] = 8;
+    sock_send(&h, slot(&h, 1), f, 60);
+    g_assert_false(host_rx(&h, &rx, false));
+    cwr(&h, ALE(ALE_THREADMAPDEF), ALE_DEFTHREAD_EN | 9);
+    fdq_give(&h, 0);
+    qtest_clock_step(h.qts, 100 * 1000 * 1000);
+    g_assert_true(host_rx(&h, &rx, true));
+    g_assert_cmpuint(rx.data[20], ==, 8);
+    g_assert_cmpuint(rx_flow(&h, &rx), ==, FLOW0 + 5);
+    f[20] = 9;
+    fdq_give(&h, 1);
+    sock_send(&h, slot(&h, 1), f, 60);
+    g_assert_true(host_rx(&h, &rx, true));
+    g_assert_cmpuint(rx.data[20], ==, 9);
+    g_assert_cmpuint(rx_flow(&h, &rx), ==, FLOW0 + 9);
+    h_end(&h);
+}
+
+/*
+ * IEEE 802.3 CRC-32 of @n bytes as the FCS carries it (little-endian
+ * word), and the Castagnoli CRC-32C the same way.
+ */
+static uint32_t crc_refl(const uint8_t *b, size_t n, uint32_t poly)
+{
+    uint32_t c = 0xffffffff;
+
+    for (size_t i = 0; i < n; i++) {
+        c ^= b[i];
+        for (int k = 0; k < 8; k++) {
+            c = (c >> 1) ^ (poly & -(c & 1));
+        }
+    }
+    return ~c;
+}
+
+static uint32_t eth_fcs(const uint8_t *b, size_t n)
+{
+    return crc_refl(b, n, 0xedb88320u);
+}
+
+static uint32_t crc32c_fcs(const uint8_t *b, size_t n)
+{
+    return crc_refl(b, n, 0x82f63b78u);
+}
+
+/*
+ * Host packets that carry their CRC on the CPSW9G (TRM SPRUJ52E
+ * 12.2.2.3.8.2, 12.2.2.3.6.4.4, 12.2.2.3.6.10.1, 12.2.2.3.6.19.1.15):
+ * INFO0 PASS_CRC, the host descriptor's word 1 bit 27 (the
+ * model's reading, HW-VERIFY in ti-k3-cpsw.c). With a good CRC the last
+ * four bytes are the frame's CRC (the netdev gets the frame without
+ * them); without PASS_CRC the same bytes are data; with an error CRC the
+ * frame is dropped, or with P0_RX_PASS_CRC_ERR switched and sent with an
+ * inverted CRC (counted sent on port 1, not on the netdev); under 64
+ * bytes with PASS_CRC it is dropped whatever P0_RX_PAD, counted in port
+ * 0's RX bottom of FIFO drop from 17 bytes.
+ */
+#define PD_W1_PASS_CRC          (1u << 27)
+#define PD_W1_CRC_TYPE          (1u << 26)
+#define NU_CTL_P0_RX_PASS_CRC_ERR (1u << 15)
+#define ST_RX_BOTTOM_DROP       0x084
+
+static void test_pass_crc(void)
+{
+    H h;
+    uint8_t f[128], b[RXBUFLEN];
+    uint32_t tx = 0;
+
+    up(&h);
+    frame(f, bcast, 3, 0x88b5, 96);
+    stl_le_p(f + 96, eth_fcs(f, 96));
+
+    /* a good passed CRC: the 96 bytes before it go out */
+    host_tx_w1(&h, f, 100, 100, 1, NULL, PD_W1_PASS_CRC);
+    g_assert_cmpint(sock_recv(&h, slot(&h, 1), b, sizeof(b)), ==, 96);
+    g_assert_cmpmem(b, 96, f, 96);
+    g_assert_cmpuint(crd(&h, STATS(1) + ST_TXGOOD), ==, ++tx);
+
+    /* the same with CRC_TYPE set: still checked and taken as the CRC */
+    host_tx_w1(&h, f, 100, 100, 1, NULL, PD_W1_PASS_CRC | PD_W1_CRC_TYPE);
+    g_assert_cmpint(sock_recv(&h, slot(&h, 1), b, sizeof(b)), ==, 96);
+    g_assert_cmpuint(crd(&h, STATS(1) + ST_TXGOOD), ==, ++tx);
+
+    /* without PASS_CRC the same 100 bytes are all data */
+    host_tx_w1(&h, f, 100, 100, 1, NULL, 0);
+    g_assert_cmpint(sock_recv(&h, slot(&h, 1), b, sizeof(b)), ==, 100);
+    g_assert_cmpmem(b, 100, f, 100);
+    g_assert_cmpuint(crd(&h, STATS(1) + ST_TXGOOD), ==, ++tx);
+
+    /* an error CRC, P0_RX_PASS_CRC_ERR clear: dropped */
+    f[97] ^= 0x10;
+    host_tx_w1(&h, f, 100, 100, 1, NULL, PD_W1_PASS_CRC);
+    g_assert_cmpint(sock_peek(&h, slot(&h, 1), b, sizeof(b)), ==, -1);
+    g_assert_cmpuint(crd(&h, STATS(1) + ST_TXGOOD), ==, tx);
+
+    /* with P0_RX_PASS_CRC_ERR: sent with a bad CRC, lost to the netdev */
+    cwr(&h, NU_CONTROL, NU_CTL_P0_ENABLE | NU_CTL_P0_TX_CRC_REMOVE |
+        NU_CTL_P0_RX_PASS_CRC_ERR);
+    host_tx_w1(&h, f, 100, 100, 1, NULL, PD_W1_PASS_CRC);
+    g_assert_cmpint(sock_peek(&h, slot(&h, 1), b, sizeof(b)), ==, -1);
+    g_assert_cmpuint(crd(&h, STATS(1) + ST_TXGOOD), ==, ++tx);
+
+    /* 64 bytes with PASS_CRC (60 + CRC) is the shortest passed */
+    frame(f, bcast, 4, 0x88b5, 60);
+    stl_le_p(f + 60, eth_fcs(f, 60));
+    host_tx_w1(&h, f, 64, 64, 1, NULL, PD_W1_PASS_CRC);
+    g_assert_cmpint(sock_recv(&h, slot(&h, 1), b, sizeof(b)), ==, 60);
+    g_assert_cmpmem(b, 60, f, 60);
+    g_assert_cmpuint(crd(&h, STATS(1) + ST_TXGOOD), ==, ++tx);
+
+    /* shorter ones with PASS_CRC dropped, P0_RX_PAD set or not */
+    g_assert_cmpuint(crd(&h, STATS(0) + ST_RX_BOTTOM_DROP), ==, 0);
+    cwr(&h, NU_CONTROL, NU_CTL_P0_ENABLE | NU_CTL_P0_TX_CRC_REMOVE |
+        NU_CTL_P0_RX_PAD);
+    frame(f, bcast, 5, 0x88b5, 59);
+    stl_le_p(f + 59, eth_fcs(f, 59));
+    host_tx_w1(&h, f, 63, 63, 1, NULL, PD_W1_PASS_CRC);
+    g_assert_cmpint(sock_peek(&h, slot(&h, 1), b, sizeof(b)), ==, -1);
+    g_assert_cmpuint(crd(&h, STATS(0) + ST_RX_BOTTOM_DROP), ==, 1);
+    cwr(&h, NU_CONTROL, NU_CTL_P0_ENABLE | NU_CTL_P0_TX_CRC_REMOVE);
+    host_tx_w1(&h, f, 17, 17, 1, NULL, PD_W1_PASS_CRC);
+    g_assert_cmpint(sock_peek(&h, slot(&h, 1), b, sizeof(b)), ==, -1);
+    g_assert_cmpuint(crd(&h, STATS(0) + ST_RX_BOTTOM_DROP), ==, 2);
+    /* 16 bytes: dropped, not counted */
+    host_tx_w1(&h, f, 16, 16, 1, NULL, PD_W1_PASS_CRC);
+    g_assert_cmpint(sock_peek(&h, slot(&h, 1), b, sizeof(b)), ==, -1);
+    g_assert_cmpuint(crd(&h, STATS(0) + ST_RX_BOTTOM_DROP), ==, 2);
+    g_assert_cmpuint(crd(&h, STATS(1) + ST_TXGOOD), ==, tx);
+    h_end(&h);
+}
+
+/*
+ * TRM SPRUJ52E 12.2.2.3.8.2: a host packet without PASS_CRC under 60
+ * bytes is padded with zeros to 60 (64 with the CRC port 1 adds) when
+ * CPSW_CONTROL P0_RX_PAD (bit 14) is set, and dropped when it is clear,
+ * counted in port 0's RX bottom of FIFO drop (12.2.2.3.6.19.1.15) from 17
+ * bytes (HW-VERIFY in ti-k3-cpsw.c on the bound).
+ */
+static void test_rx_pad(void)
+{
+    H h;
+    uint8_t f[128], b[RXBUFLEN];
+    uint32_t tx;
+
+    up(&h);
+    tx = crd(&h, STATS(1) + ST_TXGOOD);
+    g_assert_cmpuint(crd(&h, STATS(0) + ST_RX_BOTTOM_DROP), ==, 0);
+    frame(f, bcast, 6, 0x88b5, 42);
+
+    /* P0_RX_PAD clear: 42 bytes dropped and counted, 17 too, 16 not */
+    cwr(&h, NU_CONTROL, NU_CTL_P0_ENABLE | NU_CTL_P0_TX_CRC_REMOVE);
+    host_tx_w1(&h, f, 42, 42, 1, NULL, 0);
+    g_assert_cmpint(sock_peek(&h, slot(&h, 1), b, sizeof(b)), ==, -1);
+    g_assert_cmpuint(crd(&h, STATS(0) + ST_RX_BOTTOM_DROP), ==, 1);
+    host_tx_w1(&h, f, 17, 17, 1, NULL, 0);
+    g_assert_cmpint(sock_peek(&h, slot(&h, 1), b, sizeof(b)), ==, -1);
+    g_assert_cmpuint(crd(&h, STATS(0) + ST_RX_BOTTOM_DROP), ==, 2);
+    host_tx_w1(&h, f, 16, 16, 1, NULL, 0);
+    g_assert_cmpint(sock_peek(&h, slot(&h, 1), b, sizeof(b)), ==, -1);
+    g_assert_cmpuint(crd(&h, STATS(0) + ST_RX_BOTTOM_DROP), ==, 2);
+    g_assert_cmpuint(crd(&h, STATS(1) + ST_TXGOOD), ==, tx);
+
+    /* P0_RX_PAD set: the same 42 bytes go out zero padded to 60 */
+    cwr(&h, NU_CONTROL, NU_CTL_P0_ENABLE | NU_CTL_P0_TX_CRC_REMOVE |
+        NU_CTL_P0_RX_PAD);
+    host_tx_w1(&h, f, 42, 42, 1, NULL, 0);
+    g_assert_cmpint(sock_recv(&h, slot(&h, 1), b, sizeof(b)), ==, 60);
+    g_assert_cmpmem(b, 42, f, 42);
+    for (int i = 42; i < 60; i++) {
+        g_assert_cmpuint(b[i], ==, 0);
+    }
+    g_assert_cmpuint(crd(&h, STATS(1) + ST_TXGOOD), ==, tx + 1);
+    g_assert_cmpuint(crd(&h, STATS(0) + ST_RX_BOTTOM_DROP), ==, 2);
+    h_end(&h);
+}
+
+/*
+ * C205 (TRM SPRUJ52E 12.2.2.3.6.4): the CRC the host gets (CPSW_CONTROL
+ * P0_TX_CRC_REMOVE clear) is of the type the ingress port's MAC_CONTROL
+ * CRC_TYPE (bit 12) selects: the Ethernet CRC at 0, the Castagnoli CRC
+ * (CRC-32C) at 1, in the FCS's byte order (HW-VERIFY in ti-k3-cpsw.c).
+ */
+#define MAC_CRC_TYPE    (1u << 12)
+
+static void test_crc_type(void)
+{
+    H h;
+    uint8_t f[128];
+    Rx rx;
+
+    up(&h);
+    cwr(&h, NU_CONTROL, NU_CTL_P0_ENABLE | NU_CTL_P0_RX_PAD);
+    frame(f, hm, 6, 0x88b5, 80);
+
+    sock_send(&h, slot(&h, 1), f, 80);
+    g_assert_true(host_rx(&h, &rx, true));
+    g_assert_cmpuint(rx.len, ==, 84);
+    g_assert_cmpmem(rx.data, 80, f, 80);
+    g_assert_cmphex((uint32_t)ldl_le_p(rx.data + 80), ==, eth_fcs(f, 80));
+    fdq_give(&h, rx.desc);
+
+    cwr(&h, PN(1, PN_MAC_CONTROL), MAC_UP | MAC_CRC_TYPE);
+    sock_send(&h, slot(&h, 1), f, 80);
+    g_assert_true(host_rx(&h, &rx, true));
+    g_assert_cmpuint(rx.len, ==, 84);
+    g_assert_cmpmem(rx.data, 80, f, 80);
+    g_assert_cmphex((uint32_t)ldl_le_p(rx.data + 80), ==, crc32c_fcs(f, 80));
+    g_assert_cmphex(crc32c_fcs(f, 80), !=, eth_fcs(f, 80));
+    fdq_give(&h, rx.desc);
+
+    /* port 2's CRC_TYPE does not change port 1's frames */
+    cwr(&h, PN(1, PN_MAC_CONTROL), MAC_UP);
+    cwr(&h, PN(2, PN_MAC_CONTROL), MAC_UP | MAC_CRC_TYPE);
+    sock_send(&h, slot(&h, 1), f, 80);
+    g_assert_true(host_rx(&h, &rx, true));
+    g_assert_cmphex((uint32_t)ldl_le_p(rx.data + 80), ==, eth_fcs(f, 80));
+    h_end(&h);
+}
+
+/*
+ * Host ingress priorities (TRM SPRUJ52E 12.2.2.3.6.3; C193, C194, C196,
+ * C198, C199, C201, C202): a host frame leaves port 1 on the switch
+ * priority of its CPPI thread (0 here), counted in port 1's TX_PRI; with
+ * P0_CONTROL RX_REMAP_VLAN a tagged frame's PCP, with DSCP_IPV4_EN and
+ * RX_REMAP_DSCP_V4 an IPv4 frame's DSCP through P0's RX_DSCP_MAP, with
+ * DSCP_IPV6_EN and RX_REMAP_DSCP_V6 an IPv6 frame's DSCP likewise, is the
+ * switch priority instead (port 1's TX_PRI_MAP is identity at reset).
+ * Without the DSCP enable the remap bit finds no DSCP priority: the
+ * thread's stays.
+ */
+static uint32_t tx_pri(H *h, unsigned k)
+{
+    return crd(h, STATS(1) + ST_TX_PRI(k));
+}
+
+static void pri_send(H *h, const uint8_t *f, size_t len)
+{
+    uint8_t b[RXBUFLEN];
+
+    host_tx(h, f, len, len, 1, NULL);
+    g_assert_cmpint(sock_recv(h, slot(h, 1), b, sizeof(b)), ==, len);
+}
+
+static void test_tx_pri(void)
+{
+    H h;
+    uint8_t v4[128], v6[128], tg[64];
+    size_t n4, n6;
+
+    up(&h);
+    g_assert_cmphex(crd(&h, PN(1, PN_TX_PRI_MAP)), ==, 0x76543210);
+    /* DSCP 10 (word 1 nibble 2) -> 6; DSCP 46 (word 5 nibble 6) -> 5 */
+    cwr(&h, P0(P0_RX_DSCP_MAP(1)), 6u << 8);
+    cwr(&h, P0(P0_RX_DSCP_MAP(5)), 5u << 24);
+    n4 = ip_frame(v4, 0, false, false, 0, false);
+    v4[15] = 10 << 2;
+    n6 = ip_frame(v6, 0, true, false, 0, false);
+    v6[14] = 0x60 | (46 >> 2);          /* traffic class B8h: DSCP 46 */
+    v6[15] = (46 & 3) << 6;
+    frame(tg, bcast, 7, 0x8100, 64);
+    stw_be_p(tg + 14, (4u << 13) | 5);  /* PCP 4, VID 5 */
+    stw_be_p(tg + 16, 0x88b5);
+
+    /* no enable, no remap: the thread's priority 0 */
+    pri_send(&h, v4, n4);
+    pri_send(&h, v6, n6);
+    pri_send(&h, tg, 64);
+    g_assert_cmpuint(tx_pri(&h, 0), ==, 3);
+
+    /* remap bits without the DSCP enables: still 0 for IP frames */
+    cwr(&h, P0(P0_CONTROL), P0_RX_REMAP_DSCP_V4 | P0_RX_REMAP_DSCP_V6);
+    pri_send(&h, v4, n4);
+    pri_send(&h, v6, n6);
+    g_assert_cmpuint(tx_pri(&h, 0), ==, 5);
+
+    /* the enables without the remap bits: the thread's 0 */
+    cwr(&h, P0(P0_CONTROL), P0_DSCP_IPV4_EN | P0_DSCP_IPV6_EN);
+    pri_send(&h, v4, n4);
+    pri_send(&h, v6, n6);
+    g_assert_cmpuint(tx_pri(&h, 0), ==, 7);
+
+    /* both: IPv4 DSCP 10 -> 6, IPv6 DSCP 46 -> 5 */
+    cwr(&h, P0(P0_CONTROL), P0_DSCP_IPV4_EN | P0_RX_REMAP_DSCP_V4);
+    pri_send(&h, v4, n4);
+    g_assert_cmpuint(tx_pri(&h, 6), ==, 1);
+    pri_send(&h, v6, n6);                   /* V6 not remapped */
+    g_assert_cmpuint(tx_pri(&h, 0), ==, 8);
+    cwr(&h, P0(P0_CONTROL), P0_DSCP_IPV6_EN | P0_RX_REMAP_DSCP_V6);
+    pri_send(&h, v6, n6);
+    g_assert_cmpuint(tx_pri(&h, 5), ==, 1);
+    pri_send(&h, v4, n4);                   /* V4 not remapped */
+    g_assert_cmpuint(tx_pri(&h, 0), ==, 9);
+
+    /* RX_REMAP_VLAN: the tag's PCP 4 */
+    cwr(&h, P0(P0_CONTROL), P0_RX_REMAP_VLAN);
+    pri_send(&h, tg, 64);
+    g_assert_cmpuint(tx_pri(&h, 4), ==, 1);
+    pri_send(&h, v4, n4);                   /* untagged: the thread's */
+    g_assert_cmpuint(tx_pri(&h, 0), ==, 10);
+    h_end(&h);
+}
+
+/*
+ * Long frames on CPSW9G port 1 (TRM SPRUJ52E 12.2.2.3.6.10.10,
+ * 12.2.2.3.6.1.1; C375, C377-C384): above RX_MAXLEN (reset 1518) a frame
+ * is dropped and counted in RXOVERSIZEDFRAMES; with MAC_CONTROL
+ * RX_CEF_EN it goes to the host as RX_MAXLEN bytes, the frame's first
+ * bytes and, for 1519-1521 bytes on the wire, the first 3, 2, 1 bytes of
+ * its FCS (1522: the last data byte), still counted as oversized, also
+ * with P0_TX_CRC_REMOVE clear (HW-VERIFY in ti-k3-cpsw.c). A 1518-byte
+ * frame is no long frame.
+ */
+#define MAC_RX_CEF_EN   (1u << 22)
+#define PN_RX_MAXLEN    0x024
+
+static void rx_long(H *h, size_t len, uint8_t seed)
+{
+    uint8_t f[RXBUFLEN], want[RXBUFLEN + 4];
+    Rx *rx = g_new0(Rx, 1);
+
+    frame(f, hm, 7, 0x88b5, len);
+    f[14] = seed;
+    memcpy(want, f, len);
+    stl_le_p(want + len, eth_fcs(f, len));
+    sock_send(h, slot(h, 1), f, len);
+    g_assert_true(host_rx(h, rx, true));
+    g_assert_cmpuint(rx->len, ==, 1518);
+    g_assert_cmpmem(rx->data, 1518, want, 1518);
+    fdq_give(h, rx->desc);
+    g_free(rx);
+}
+
+static void test_rx_cef_long(void)
+{
+    H h;
+    uint8_t f[RXBUFLEN];
+    Rx *rx = g_new0(Rx, 1);
+
+    up(&h);
+    g_assert_cmpuint(crd(&h, PN(1, PN_RX_MAXLEN)), ==, 1518);
+
+    /* RX_CEF_EN clear: 1519 bytes on the wire is dropped */
+    frame(f, hm, 7, 0x88b5, 1515);
+    sock_send(&h, slot(&h, 1), f, 1515);
+    g_assert_false(host_rx(&h, rx, false));
+    g_assert_cmpuint(crd(&h, STATS(1) + ST_RXOVERSIZED), ==, 1);
+    g_assert_cmpuint(crd(&h, STATS(1) + ST_RXGOOD), ==, 0);
+
+    cwr(&h, PN(1, PN_MAC_CONTROL), MAC_UP | MAC_RX_CEF_EN);
+    /* 1518 is no long frame: whole, its FCS removed */
+    frame(f, hm, 7, 0x88b5, 1514);
+    sock_send(&h, slot(&h, 1), f, 1514);
+    g_assert_true(host_rx(&h, rx, true));
+    g_assert_cmpuint(rx->len, ==, 1514);
+    g_assert_cmpmem(rx->data, 1514, f, 1514);
+    fdq_give(&h, rx->desc);
+    g_assert_cmpuint(crd(&h, STATS(1) + ST_RXGOOD), ==, 1);
+
+    rx_long(&h, 1515, 3);               /* 1519: 3 FCS bytes at the end */
+    rx_long(&h, 1516, 4);               /* 1520: 2 */
+    rx_long(&h, 1517, 5);               /* 1521: 1 */
+    rx_long(&h, 1518, 6);               /* 1522: the last data byte */
+    g_assert_cmpuint(crd(&h, STATS(1) + ST_RXOVERSIZED), ==, 5);
+    g_assert_cmpuint(crd(&h, STATS(1) + ST_RXGOOD), ==, 1);
+
+    /* the same with P0_TX_CRC_REMOVE clear */
+    cwr(&h, NU_CONTROL, NU_CTL_P0_ENABLE | NU_CTL_P0_RX_PAD);
+    rx_long(&h, 1515, 7);
+    g_assert_cmpuint(crd(&h, STATS(1) + ST_RXOVERSIZED), ==, 6);
+    g_free(rx);
+    h_end(&h);
+}
+
+/*
+ * TRM SPRUJ52E 12.2.2.3.6.4.1.2, 12.2.2.3.6.4.1.3: a 64-67-byte input
+ * (CRC included) whose tag is removed on egress is padded to 64 with the
+ * input's CRC bytes (64 bytes in: all four, 65: three, ...). Host
+ * packets with PASS_CRC pad with the passed CRC, those without with the
+ * CRC made on CPPI ingress (12.2.2.3.6.4.4); a frame from an Ethernet
+ * port with its own CRC, after the zero pad a short netdev frame had on
+ * the wire. VLAN 100 is untagged on port 1.
+ */
+static void untag_frame(uint8_t *f, size_t len)
+{
+    frame(f, bcast, 6, 0x8100, len);
+    stw_be_p(f + 14, 100);
+    stw_be_p(f + 16, 0x88b5);
+}
+
+static void test_untag_crc_pad(void)
+{
+    H h;
+    uint8_t f[128], g[64], b[RXBUFLEN], c[4];
+
+    host_up(&h, &cpsw9g, NU_CTL_VLAN_AWARE, ALE_VLAN_AWARE);
+    fdq_slot = 8;
+    vlan100(&h, 11);
+
+    /* no PASS_CRC, 60 bytes (64 with the CRC made on ingress) */
+    untag_frame(f, 60);
+    host_tx(&h, f, 60, 60, 1, NULL);
+    g_assert_cmpint(sock_recv(&h, slot(&h, 1), b, sizeof(b)), ==, 60);
+    g_assert_cmpmem(b, 12, f, 12);
+    g_assert_cmpmem(b + 12, 44, f + 16, 44);
+    stl_le_p(c, eth_fcs(f, 60));
+    g_assert_cmpmem(b + 56, 4, c, 4);
+
+    /* PASS_CRC, 64 bytes: all four passed CRC bytes are the pad */
+    untag_frame(f, 60);
+    stl_le_p(f + 60, eth_fcs(f, 60));
+    host_tx_w1(&h, f, 64, 64, 1, NULL, PD_W1_PASS_CRC);
+    g_assert_cmpint(sock_recv(&h, slot(&h, 1), b, sizeof(b)), ==, 60);
+    g_assert_cmpmem(b + 12, 44, f + 16, 44);
+    g_assert_cmpmem(b + 56, 4, f + 60, 4);
+
+    /* PASS_CRC, 66 bytes: two of them */
+    untag_frame(f, 62);
+    stl_le_p(f + 62, eth_fcs(f, 62));
+    host_tx_w1(&h, f, 66, 66, 1, NULL, PD_W1_PASS_CRC);
+    g_assert_cmpint(sock_recv(&h, slot(&h, 1), b, sizeof(b)), ==, 60);
+    g_assert_cmpmem(b + 12, 46, f + 16, 46);
+    g_assert_cmpmem(b + 58, 2, f + 62, 2);
+
+    /* PASS_CRC, 68 bytes: 64 out, no pad */
+    untag_frame(f, 64);
+    stl_le_p(f + 64, eth_fcs(f, 64));
+    host_tx_w1(&h, f, 68, 68, 1, NULL, PD_W1_PASS_CRC);
+    g_assert_cmpint(sock_recv(&h, slot(&h, 1), b, sizeof(b)), ==, 60);
+    g_assert_cmpmem(b + 12, 48, f + 16, 48);
+
+    /*
+     * 12.2.2.3.6.4.1.2: a priority-tagged (VID 0) host packet takes the
+     * host port's PORT_VID (100, untagged on port 1): PASS_CRC, 64 bytes
+     * leave untagged with the four passed CRC bytes as the pad
+     */
+    cwr(&h, P0(P0_PORT_VLAN), 100);
+    untag_frame(f, 60);
+    stw_be_p(f + 14, 3u << 13);
+    stl_le_p(f + 60, eth_fcs(f, 60));
+    host_tx_w1(&h, f, 64, 64, 1, NULL, PD_W1_PASS_CRC);
+    g_assert_cmpint(sock_recv(&h, slot(&h, 1), b, sizeof(b)), ==, 60);
+    g_assert_cmpmem(b, 12, f, 12);
+    g_assert_cmpmem(b + 12, 44, f + 16, 44);
+    g_assert_cmpmem(b + 56, 4, f + 60, 4);
+    /* PASS_CRC, 65 bytes: three of them */
+    untag_frame(f, 61);
+    stw_be_p(f + 14, 3u << 13);
+    stl_le_p(f + 61, eth_fcs(f, 61));
+    host_tx_w1(&h, f, 65, 65, 1, NULL, PD_W1_PASS_CRC);
+    g_assert_cmpint(sock_recv(&h, slot(&h, 1), b, sizeof(b)), ==, 60);
+    g_assert_cmpmem(b + 12, 45, f + 16, 45);
+    g_assert_cmpmem(b + 57, 3, f + 61, 3);
+    cwr(&h, P0(P0_PORT_VLAN), 0);
+
+    /* from port 2 (the host port out of the VLAN's way) */
+    cwr(&h, ALE(ALE_PORTCTL(0)), 0);
+    untag_frame(f, 60);
+    sock_send(&h, slot(&h, 2), f, 60);
+    g_assert_cmpint(sock_recv(&h, slot(&h, 1), b, sizeof(b)), ==, 60);
+    g_assert_cmpmem(b + 12, 44, f + 16, 44);
+    stl_le_p(c, eth_fcs(f, 60));
+    g_assert_cmpmem(b + 56, 4, c, 4);
+
+    /* a 50-byte netdev frame: 60 on the wire with zeros, then its CRC */
+    untag_frame(f, 50);
+    memset(g, 0, sizeof(g));
+    memcpy(g, f, 50);
+    sock_send(&h, slot(&h, 2), f, 50);
+    g_assert_cmpint(sock_recv(&h, slot(&h, 1), b, sizeof(b)), ==, 60);
+    g_assert_cmpmem(b + 12, 34, f + 16, 34);
+    g_assert_cmpmem(b + 46, 10, g + 50, 10);
+    stl_le_p(c, eth_fcs(g, 60));
+    g_assert_cmpmem(b + 56, 4, c, 4);
+
+    /* a priority-tagged frame from port 2 (PORT_VID 100): its own CRC */
+    cwr(&h, PN(2, PN_PORT_VLAN), 100);
+    untag_frame(f, 60);
+    stw_be_p(f + 14, 0);
+    sock_send(&h, slot(&h, 2), f, 60);
+    g_assert_cmpint(sock_recv(&h, slot(&h, 1), b, sizeof(b)), ==, 60);
+    g_assert_cmpmem(b + 12, 44, f + 16, 44);
+    stl_le_p(c, eth_fcs(f, 60));
+    g_assert_cmpmem(b + 56, 4, c, 4);
+    h_end(&h);
+}
+
+/*
+ * TRM SPRUJ52E 12.2.2.3.6.1.5, 12.2.2.3.6.1.9.8: LMTNXTHDR limits IPv6
+ * frames by their next header (ALE_NXT_HDR); the model walks the
+ * extension headers to the upper-layer protocol (a HW-VERIFY reading).
+ * DEFLMTNXTHDR, NXT_HDR = TCP: TCP after a hop-by-hop header passes,
+ * UDP after one is dropped (ALE NXT_HDR drop counted).
+ */
+#define ALE_CTRL2               0x00c
+#define ALE_CTRL2_DEFLMTNXTHDR  (1u << 20)
+#define ALE_NXT_HDR             0x01c
+#define ST_ALE_NXT_HDR          0x0d8
+
+static void ip6_hbh(uint8_t *f, uint8_t upper)
+{
+    frame(f, bcast, 3, 0x86dd, 82);
+    memset(f + 14, 0, 48);
+    f[14] = 0x60;
+    stw_be_p(f + 18, 28);
+    f[20] = 0;          /* hop-by-hop options */
+    f[21] = 64;
+    f[54] = upper;      /* its next header; length 0: 8 bytes */
+}
+
+static void test_ip6_ext_nxt_hdr(void)
+{
+    H h;
+    uint8_t f[96], b[RXBUFLEN];
+
+    host_up(&h, &cpsw9g, 0, 0);
+    cwr(&h, ALE(ALE_PORTCTL(0)), 0);
+    cwr(&h, ALE(ALE_CTRL2), ALE_CTRL2_DEFLMTNXTHDR);
+    cwr(&h, ALE(ALE_NXT_HDR), 6);
+
+    ip6_hbh(f, 6);
+    sock_send(&h, slot(&h, 1), f, 82);
+    g_assert_cmpint(sock_recv(&h, slot(&h, 2), b, sizeof(b)), ==, 82);
+    g_assert_cmpmem(b, 82, f, 82);
+    g_assert_cmpuint(crd(&h, STATS(1) + ST_ALE_NXT_HDR), ==, 0);
+
+    ip6_hbh(f, 17);
+    sock_send(&h, slot(&h, 1), f, 82);
+    run(&h, 10);
+    g_assert_cmpint(sock_peek(&h, slot(&h, 2), b, sizeof(b)), ==, -1);
+    g_assert_cmpuint(crd(&h, STATS(1) + ST_ALE_NXT_HDR), ==, 1);
+    h_end(&h);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("/j784s4-cpsw0-host/rx-status", test_rx_status);
+    qtest_add_func("/j784s4-cpsw0-host/rx-cmf-host", test_rx_cmf_host);
+    qtest_add_func("/j784s4-cpsw0-host/directed-untag",
+                   test_directed_untag);
+    qtest_add_func("/j784s4-cpsw0-host/thread-map-change",
+                   test_thread_map_change);
     qtest_add_func("/j784s4-cpsw0-host/rx-fragment", test_rx_fragment);
+    qtest_add_func("/j784s4-cpsw0-host/rx-csum-ltype", test_rx_csum_ltype);
+    qtest_add_func("/j784s4-cpsw0-host/ip6-frag-hdr", test_ip6_frag_hdr);
     qtest_add_func("/j784s4-cpsw0-host/tx-csum-inv", test_tx_csum_inv);
     qtest_add_func("/j784s4-cpsw0-host/pushback", test_host_pushback);
     qtest_add_func("/j784s4-cpsw0-host/oui-super", test_oui_super);
     qtest_add_func("/j784s4-cpsw0-host/mdio-bitbang", test_mdio_bitbang);
+    qtest_add_func("/j784s4-cpsw0-host/pass-crc", test_pass_crc);
+    qtest_add_func("/j784s4-cpsw0-host/rx-pad", test_rx_pad);
+    qtest_add_func("/j784s4-cpsw0-host/crc-type", test_crc_type);
+    qtest_add_func("/j784s4-cpsw0-host/tx-pri", test_tx_pri);
+    qtest_add_func("/j784s4-cpsw0-host/rx-cef-long", test_rx_cef_long);
+    qtest_add_func("/j784s4-cpsw0-host/untag-crc-pad", test_untag_crc_pad);
+    qtest_add_func("/j784s4-cpsw0-host/ip6-ext-nxt-hdr",
+                   test_ip6_ext_nxt_hdr);
     return g_test_run();
 }

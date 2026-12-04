@@ -74,6 +74,7 @@ struct TIK3DruState {
     bool forced_teardown;       /* CHRT_CTL FORCED_TEARDOWN exists */
     bool pri_mask0_reg;         /* PRI_MASK0 without cpu_submit (VPAC UTC) */
     uint16_t route_id;
+    uint16_t initiator_tag;
     char *name;
 
     uint64_t pri_mask0;

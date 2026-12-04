@@ -478,16 +478,53 @@ static void ospi_update_irq_line(XlnxVersalOspi *s)
  * - The RDSR poll of the auto-polling phase (POLLING_BIT_INDEX 0 at
  *   POLLING_POLARITY 0) waits for WEL (status bit 1) to read 0 as well as
  *   WIP (12.3.2.3.13).
- * - HOLD (12.3.2.3.13): while CONFIG HOLD_PIN is 1 the bursts of the
+ * - HOLD (12.3.2.3.13): a STIG command requested while CONFIG HOLD_PIN is
+ *   1 waits with CMD_EXEC and CMD_EXEC_STATUS 1 and CONFIG IDLE 0, and runs
+ *   (data, STIG_REQ_INT) when HOLD_PIN is cleared.
+ *   While CONFIG HOLD_PIN is 1 the bursts of the
  *   indirect controllers wait (a transfer started with HOLD set is held
  *   right after it starts) and CONFIG IDLE reads 0 while one is held;
  *   clearing HOLD_PIN resumes them. With nothing to hold IDLE stays 1. As
- *   in the auto-polling phase, a direct access or a STIG command is served
- *   at once (a QEMU bus access cannot wait).
+ *   in the auto-polling phase, a direct access is served at once (a QEMU
+ *   bus access cannot wait).
+ *
+ * HW-VERIFY(ospi-hold): a STIG command triggered while HOLD_PIN is 1 waits
+ * whole (nothing sent, CMD_EXEC_STATUS 1, no STIG_REQ_INT) and runs when
+ * HOLD_PIN is cleared; TI: TRM 12.3.2.3.13 says a HOLD set before a transfer
+ * begins holds it right after it starts and clearing HOLD_PIN resumes it,
+ * without naming STIG or the point it stops at; check: on a board set CONFIG
+ * (0x47040000) bit 4, write FLASH_CMD_CTRL (0x47040090) 0x9fa00001 (read ID),
+ * read 0x47040090 bit 1 and CONFIG bit 31, clear bit 4 and read
+ * FLASH_RD_DATA_LOWER (0x470400a0)
  *
  * HW-VERIFY(mmc): with PERIPH_SEL_DEC 1, RESET_PIN drives reset output n for PERIPH_CS_LINES n (0-3) and none for 4-15, and with PERIPH_SEL_DEC 0 the output of the lowest 0 bit of PERIPH_CS_LINES (none for 1111b); TI: TRM 12.3.2.3.13 says only that the choice "is made based on" PERIPH_SEL_DEC and PERIPH_CS_LINES, no mapping; check: on a board with a scope on OSPI0_RESET_OUT0 and OSPI0_RESET_OUT1 (0x47040000 CONFIG bits 5 and 6 set), write PERIPH_CS_LINES (bits 13-10) 1110b, 1101b and, with bit 9 set, 0 and 1, and see which pin goes low
- * Not modelled (no source of the event in QEMU): CRC (QEMU's flashes have
- * none), UNDERFLOW_DET (the model's write bursts start only when their
+ * - Data integrity (12.3.2.3.15): with CONFIG CRC_ENABLE the address CRC
+ *   (the XOR of the address bytes) follows the address of the indirect and
+ *   direct reads and writes, in place of the mode bits where those are on;
+ *   a STIG command sends it in place of its mode bits (ENB_MODE_BIT,
+ *   12.3.2.3.11.1). Writes send a TX CRC byte (the XOR of the chunk) after
+ *   each data chunk of MODE_BIT_CONFIG CHUNK_SIZE; a write burst ending
+ *   inside a chunk raises TX_CRC_CHUNK_BRK. Indirect reads take two RX CRC
+ *   bytes from the flash after each chunk into MODE_BIT_CONFIG
+ *   RX_CRC_DATA_LOW / RX_CRC_DATA_UP, raise RX_CRC_DATA_VAL, and
+ *   RX_CRC_DATA_ERR when they differ from the controller's own CRC (the
+ *   second byte compared with its inverse under CRC_OUT_ENABLE). Direct
+ *   reads send the address CRC but check no data CRC. The CRC is applied in
+ *   any protocol (TI: for octal DDR only, CONFIG says software clears it
+ *   otherwise); QEMU's flashes send no CRC and take the CRC bytes as data.
+ *
+ * HW-VERIFY(ospi-crc): CHUNK_SIZE n is a chunk of 4 << n bytes (reset 2:
+ * 16 bytes), the TX CRC is one byte, the address CRC goes in place of the
+ * read mode bits, and without CRC_OUT_ENABLE both RX CRC bytes must equal
+ * the CRC; TI: sheets 121/122 MODE_BIT_CONFIG give CHUNK_SIZE no encoding
+ * ("size of chunk"), TRM 12.3.2.3.15 says "TX data CRC byte" and "RX data
+ * CRC byte" while the register keeps two, P85's STIG text puts it in
+ * place of the mode bits; check: on a board with an MX25UW51245G set CR2
+ * 0x500 ECS and CONFIG bit 29, read 64 bytes indirectly with CHUNK_SIZE 0-3
+ * and see which values raise IRQ_STATUS bit 17 without bit 16
+ *
+ * Not modelled (no source of the event in QEMU): UNDERFLOW_DET (the
+ * model's write bursts start only when their
  * data is in the SRAM), ILLEGAL_ACCESS_DET (QEMU's bus has no wrapping
  * bursts or SPLIT/RETRY), and the timing fields beyond the uses above
  * (DEV_DELAY shapes the auto-poll period and legacy mode only; the
@@ -883,6 +920,80 @@ static void ospi_tx_fifo_push_address(XlnxVersalOspi *s, uint32_t flash_addr)
     ospi_tx_fifo_push_address_raw(s, flash_addr, addr_bytes);
 }
 
+
+/* TI's data integrity (12.3.2.3.15; see the comment at the top) */
+static bool ospi_crc_on(XlnxVersalOspi *s)
+{
+    return s->ti_k3 && ARRAY_FIELD_EX32(s->regs, CONFIG_REG, CRC_ENABLE_FLD);
+}
+
+static unsigned int ospi_crc_chunk(XlnxVersalOspi *s)
+{
+    return 4u << ARRAY_FIELD_EX32(s->regs, MODE_BIT_CONFIG_REG,
+                                  CHUNK_SIZE_FLD);
+}
+
+static uint8_t ospi_addr_crc(uint32_t flash_addr, unsigned int addr_bytes)
+{
+    uint8_t crc = 0;
+    unsigned int i;
+
+    for (i = 0; i < addr_bytes && i < 4; i++) {
+        crc ^= flash_addr >> (8 * i);
+    }
+    return crc;
+}
+
+/* a read or write's address CRC, which replaces its mode bits */
+static bool ospi_tx_fifo_push_addr_crc(XlnxVersalOspi *s, uint32_t flash_addr)
+{
+    if (!ospi_crc_on(s)) {
+        return false;
+    }
+    fifo8_push(&s->tx_fifo,
+               ospi_addr_crc(flash_addr, ospi_get_num_addr_bytes(s)));
+    return true;
+}
+
+/* the data CRC after a write chunk: one byte, the XOR of the chunk */
+static void ospi_tx_crc_byte(XlnxVersalOspi *s, uint8_t b, uint8_t *crc,
+                             unsigned int *n, bool to_fifo)
+{
+    *crc ^= b;
+    if (++*n == ospi_crc_chunk(s)) {
+        if (to_fifo) {
+            fifo8_push(&s->tx_fifo, *crc);
+        } else {
+            ssi_transfer(s->spi, *crc);
+        }
+        *crc = 0;
+        *n = 0;
+    }
+}
+
+static void ospi_tx_crc_end(XlnxVersalOspi *s, unsigned int n)
+{
+    if (n) {
+        set_irq(s, R_IRQ_STATUS_REG_TX_CRC_CHUNK_BRK_FLD_MASK);
+    }
+}
+
+/* the two RX CRC bytes after a read chunk */
+static void ospi_rx_crc_check(XlnxVersalOspi *s, uint8_t crc)
+{
+    uint8_t lo = ssi_transfer(s->spi, 0);
+    uint8_t up = ssi_transfer(s->spi, 0);
+    uint8_t want_up = ARRAY_FIELD_EX32(s->regs, MODE_BIT_CONFIG_REG,
+                                       CRC_OUT_ENABLE_FLD) ? ~crc : crc;
+
+    ARRAY_FIELD_DP32(s->regs, MODE_BIT_CONFIG_REG, RX_CRC_DATA_LOW_FLD, lo);
+    ARRAY_FIELD_DP32(s->regs, MODE_BIT_CONFIG_REG, RX_CRC_DATA_UP_FLD, up);
+    set_irq(s, R_IRQ_STATUS_REG_RX_CRC_DATA_VAL_FLD_MASK);
+    if (lo != crc || up != want_up) {
+        set_irq(s, R_IRQ_STATUS_REG_RX_CRC_DATA_ERR_FLD_MASK);
+    }
+}
+
 /*
  * Dummy cycles. The SSI bus carries bytes, so the dummy phase is sent as
  * zero bytes: cycles times the number of lines the phase uses, over 8.
@@ -975,8 +1086,8 @@ static void ospi_tx_fifo_push_rd_op_addr(XlnxVersalOspi *s, uint32_t flash_addr)
     /* Push read address */
     ospi_tx_fifo_push_address(s, flash_addr);
 
-    /* TI: the mode bits follow the address */
-    if (s->ti_k3 &&
+    /* TI: the mode bits follow the address (with CRC: the address CRC) */
+    if (!ospi_tx_fifo_push_addr_crc(s, flash_addr) && s->ti_k3 &&
         ARRAY_FIELD_EX32(s->regs, DEV_INSTR_RD_CONFIG_REG,
                          MODE_BIT_ENABLE_FLD)) {
         fifo8_push(&s->tx_fifo,
@@ -1053,6 +1164,26 @@ static void ospi_ind_read(XlnxVersalOspi *s, uint32_t flash_addr, uint32_t len)
     ospi_flush_txfifo(s);
 
     fifo8_reset(&s->rx_fifo);
+
+    if (ospi_crc_on(s)) {
+        /* TI 12.3.2.3.15: two RX CRC bytes after each data chunk */
+        unsigned int chunk = ospi_crc_chunk(s), n = 0;
+        uint8_t crc = 0;
+
+        for (i = 0; i < len; ++i) {
+            uint8_t b = ssi_transfer(s->spi, 0);
+
+            fifo8_push(&s->rx_sram, b);
+            crc ^= b;
+            if (++n == chunk) {
+                ospi_rx_crc_check(s, crc);
+                crc = 0;
+                n = 0;
+            }
+        }
+        ospi_disable_cs(s);
+        return;
+    }
 
     /* transmit second part (data) */
     for (i = 0; i < len; ++i) {
@@ -1418,16 +1549,33 @@ static void ospi_ind_write(XlnxVersalOspi *s, uint32_t flash_addr, uint32_t len)
 
     /* Push write address */
     ospi_tx_fifo_push_address(s, flash_addr);
+    ospi_tx_fifo_push_addr_crc(s, flash_addr);
     ospi_tx_fifo_push_wr_dummy(s);
 
-    /* data */
-    for (i = 0; i < len; i++) {
-        fifo8_push(&s->tx_fifo, fifo8_pop(&s->tx_sram));
-    }
+    if (ospi_crc_on(s)) {
+        /* TI 12.3.2.3.15: a TX CRC byte after each data chunk */
+        unsigned int n = 0;
+        uint8_t crc = 0;
 
-    /* transmit */
-    ospi_update_cs_lines(s);
-    ospi_flush_txfifo(s);
+        ospi_update_cs_lines(s);
+        ospi_flush_txfifo(s);
+        for (i = 0; i < len; i++) {
+            uint8_t b = fifo8_pop(&s->tx_sram);
+
+            ssi_transfer(s->spi, b);
+            ospi_tx_crc_byte(s, b, &crc, &n, false);
+        }
+        ospi_tx_crc_end(s, n);
+    } else {
+        /* data */
+        for (i = 0; i < len; i++) {
+            fifo8_push(&s->tx_fifo, fifo8_pop(&s->tx_sram));
+        }
+
+        /* transmit */
+        ospi_update_cs_lines(s);
+        ospi_flush_txfifo(s);
+    }
 
     /* done */
     ospi_disable_cs(s);
@@ -2041,10 +2189,15 @@ static void ospi_stig_cmd_exec(XlnxVersalOspi *s)
         ospi_tx_fifo_push_stig_addr(s);
     }
 
-    /* TI: mode bits right after the address (12.3.2.3.11.1) */
+    /*
+     * TI: mode bits right after the address (12.3.2.3.11.1); with CONFIG
+     * CRC_ENABLE the address CRC in their place
+     */
     if (s->ti_k3 &&
         ARRAY_FIELD_EX32(s->regs, FLASH_CMD_CTRL_REG, ENB_MODE_BIT_FLD)) {
-        fifo8_push(&s->tx_fifo,
+        fifo8_push(&s->tx_fifo, ospi_crc_on(s) ?
+                   ospi_addr_crc(s->regs[R_FLASH_CMD_ADDR_REG],
+                                 ospi_stig_addr_len(s)) :
                    ARRAY_FIELD_EX32(s->regs, MODE_BIT_CONFIG_REG, MODE_FLD));
     }
 
@@ -2225,11 +2378,23 @@ static void ospi_do_dac_write(void *opaque,
 
     /* Push write address */
     ospi_tx_fifo_push_address(s, addr);
+    ospi_tx_fifo_push_addr_crc(s, addr);
     ospi_tx_fifo_push_wr_dummy(s);
 
-    /* data */
-    for (i = 0; i < size; i++) {
-        fifo8_push(&s->tx_fifo, value >> 8 * i);
+    /* data (TI 12.3.2.3.15: with CRC a TX CRC byte after each chunk) */
+    if (ospi_crc_on(s)) {
+        unsigned int n = 0;
+        uint8_t crc = 0;
+
+        for (i = 0; i < size; i++) {
+            fifo8_push(&s->tx_fifo, value >> 8 * i);
+            ospi_tx_crc_byte(s, value >> 8 * i, &crc, &n, true);
+        }
+        ospi_tx_crc_end(s, n);
+    } else {
+        for (i = 0; i < size; i++) {
+            fifo8_push(&s->tx_fifo, value >> 8 * i);
+        }
     }
 
     /* Enable cs and transmit */
@@ -2255,6 +2420,24 @@ static void flash_cmd_ctrl_mem_reg_post_write(RegisterInfo *reg,
                              TRIGGER_MEM_BANK_REQ_FLD, 0);
         }
     }
+}
+
+/* a STIG command, run now (also one HOLD held, 12.3.2.3.13) */
+static void ospi_ti_stig_run(XlnxVersalOspi *s)
+{
+    ospi_stig_cmd_exec(s);
+    set_irq(s, R_IRQ_STATUS_REG_STIG_REQ_INT_FLD_MASK);
+    ARRAY_FIELD_DP32(s->regs, FLASH_CMD_CTRL_REG, CMD_EXEC_FLD, 0);
+    ARRAY_FIELD_DP32(s->regs, FLASH_CMD_CTRL_REG, CMD_EXEC_STATUS_FLD, 0);
+}
+
+/* a STIG command HOLD keeps waiting (12.3.2.3.13) */
+static bool ospi_ti_stig_held(XlnxVersalOspi *s)
+{
+    return s->ti_k3 &&
+           ARRAY_FIELD_EX32(s->regs, CONFIG_REG, ENB_SPI_FLD) &&
+           ARRAY_FIELD_EX32(s->regs, FLASH_CMD_CTRL_REG, CMD_EXEC_FLD) &&
+           ARRAY_FIELD_EX32(s->regs, FLASH_CMD_CTRL_REG, CMD_EXEC_STATUS_FLD);
 }
 
 static void flash_cmd_ctrl_reg_post_write(RegisterInfo *reg, uint64_t val)
@@ -2283,9 +2466,16 @@ static void flash_cmd_ctrl_reg_post_write(RegisterInfo *reg, uint64_t val)
     }
     if (ARRAY_FIELD_EX32(s->regs, CONFIG_REG, ENB_SPI_FLD) &&
         ARRAY_FIELD_EX32(s->regs, FLASH_CMD_CTRL_REG, CMD_EXEC_FLD)) {
-        ospi_stig_cmd_exec(s);
-        set_irq(s, R_IRQ_STATUS_REG_STIG_REQ_INT_FLD_MASK);
-        ARRAY_FIELD_DP32(s->regs, FLASH_CMD_CTRL_REG, CMD_EXEC_FLD, 0);
+        if (ospi_ti_hold(s)) {
+            /*
+             * TI 12.3.2.3.13: a HOLD set before a transfer begins holds it
+             * right after it starts; the command runs when HOLD_PIN clears
+             */
+            ARRAY_FIELD_DP32(s->regs, FLASH_CMD_CTRL_REG,
+                             CMD_EXEC_STATUS_FLD, 1);
+            return;
+        }
+        ospi_ti_stig_run(s);
     }
 }
 
@@ -2486,6 +2676,9 @@ static void config_reg_post_write(RegisterInfo *reg, uint64_t val)
         if (s->ti_hold_released) {
             /* HOLD released: a held transfer goes on (12.3.2.3.13) */
             s->ti_hold_released = false;
+            if (ospi_ti_stig_held(s)) {
+                ospi_ti_stig_run(s);
+            }
             ospi_ti_kick(s);
         }
         if (ARRAY_FIELD_EX32(s->regs, CONFIG_REG, ENB_LEGACY_IP_MODE_FLD)) {
@@ -2503,14 +2696,15 @@ static void config_reg_post_write(RegisterInfo *reg, uint64_t val)
 
 /*
  * TI: IDLE is 0 while the SPI lines are in use past the access, and while
- * HOLD suspends an indirect transfer (12.3.2.3.13)
+ * HOLD suspends an indirect transfer or a STIG command (12.3.2.3.13)
  */
 static uint64_t config_reg_post_read(RegisterInfo *reg, uint64_t val)
 {
     XlnxVersalOspi *s = XILINX_VERSAL_OSPI(reg->opaque);
 
     if (s->ti_k3 && (s->polling || s->leg_cs ||
-                     (ospi_ti_hold(s) && !ospi_ind_op_all_completed(s)))) {
+                     (ospi_ti_hold(s) && !ospi_ind_op_all_completed(s)) ||
+                     ospi_ti_stig_held(s))) {
         val = FIELD_DP32(val, CONFIG_REG, IDLE_FLD, 0);
     }
     return val;

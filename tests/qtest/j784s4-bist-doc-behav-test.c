@@ -619,6 +619,57 @@ static void test_lbist_run_all_ones(void)
     qtest_quit(q);
 }
 
+/*
+ * 12.10.4.2.4.2 step 3b and sheet 76 RUNBIST_MODE "Runbist mode enable if
+ * all bits are 1" (LS11, LB4): on the C7X0 block after TI's steps 1 to 3c
+ * with a RUNBIST_MODE of 0h, 7h or Eh, BIST_RUN Fh is stored but starts
+ * nothing (no BIST_RUNNING, no BIST_DONE, no done interrupt at the MCU R5F0
+ * VIM 295); writing mode Fh with bist_run Fh and bist_reset 1 starts the
+ * run. A mode leaving Fh during a run stops it with neither BIST_RUNNING
+ * nor BIST_DONE, as bist_reset 0 does (the model's HW-VERIFY reading).
+ */
+static void test_lbist_runbist_mode(void)
+{
+    static const uint32_t mode[] = { 0x0, 0x7, 0xe };
+    uint32_t nomode = LB_CTRL_RUN0 & ~(0xfu << 12);
+    QTestState *q = start(true);
+    uint32_t b = LB_C7X0;
+
+    qtest_irq_intercept_in(q, VIM_PATH);
+    lbist_prep(q, b, 0x3fc0);
+    for (int i = 0; i < ARRAY_SIZE(mode); i++) {
+        uint32_t v = nomode | (mode[i] << 12) | (0xfu << 24);
+
+        qtest_writel(q, b + LB_CTRL, v);
+        g_assert_cmphex(qtest_readl(q, b + LB_STAT) & 0x80008000u, ==, 0);
+        STEP_US(q, 1000);
+        g_assert_cmphex(qtest_readl(q, b + LB_CTRL), ==, v);
+        g_assert_cmphex(qtest_readl(q, b + LB_STAT) & 0x80008000u, ==, 0);
+        g_assert_false(qtest_get_irq(q, VIM_C7X0_LBIST));
+    }
+    /* mode Fh with bist_run Fh and bist_reset 1: the run starts */
+    qtest_writel(q, b + LB_CTRL, LB_CTRL_RUN0 | (0xfu << 24));
+    g_assert_cmphex(qtest_readl(q, b + LB_STAT) & 0x80008000u, ==,
+                    0x00008000u);
+    STEP_US(q, 1000);
+    g_assert_cmphex(qtest_readl(q, b + LB_STAT) & LB_DONE, ==, LB_DONE);
+    g_assert_true(qtest_get_irq(q, VIM_C7X0_LBIST));
+
+    /* exit and a second run stopped half-way by mode 0h */
+    qtest_writel(q, b + LB_CTRL, LB_CTRL_RUN0);
+    g_assert_cmphex(qtest_readl(q, b + LB_STAT) & LB_DONE, ==, 0);
+    g_assert_false(qtest_get_irq(q, VIM_C7X0_LBIST));
+    qtest_writel(q, b + LB_CTRL, LB_CTRL_RUN0 | (0xfu << 24));
+    g_assert_cmphex(qtest_readl(q, b + LB_STAT) & 0x80008000u, ==,
+                    0x00008000u);
+    qtest_writel(q, b + LB_CTRL, nomode | (0xfu << 24));
+    g_assert_cmphex(qtest_readl(q, b + LB_STAT) & 0x80008000u, ==, 0);
+    STEP_US(q, 1000);
+    g_assert_cmphex(qtest_readl(q, b + LB_STAT) & 0x80008000u, ==, 0);
+    g_assert_false(qtest_get_irq(q, VIM_C7X0_LBIST));
+    qtest_quit(q);
+}
+
 /* ---- rows of TRM 12.10.4: PBIST (PS) ---- */
 
 #define PBIST14_PATH    "/machine/soc/pbist14"
@@ -768,6 +819,7 @@ int main(int argc, char **argv)
         { "lbist/post-mcu-sms", test_lbist_post_mcu_sms },
         { "lbist/post-before-rom", test_lbist_post_before_rom },
         { "lbist/run-all-ones", test_lbist_run_all_ones },
+        { "lbist/runbist-mode", test_lbist_runbist_mode },
         { "pbist/any-time", test_pbist_any_time },
         { "pbist/ports", test_pbist_ports },
         { "pbist/margin3-unused", test_pbist_margin3_unused },

@@ -23,6 +23,13 @@
  * mode (FLUSH FL Fh), disabled, TIMEOUT at reset: both reads abort, no
  * timeout logged, no ESM event.
  *
+ * /j784s4-vbusp-safeg/src-safeg-ext-flush: the flush input from the
+ * unprotected side's reset ("ext-flush") of both gaskets high, FL 0,
+ * disabled: FLUSH reads EXT_FL (bit 31), both reads abort, nothing logged,
+ * no ESM event; EXT_FL is read-only, FL stays software's; the input
+ * falling clears EXT_FL. The third gasket, MCU_vdc_soc_fw_vbusp_32b_
+ * src_safeg1 (0x40732000, no self-test window), shows EXT_FL only.
+ *
  * The MCU R5F core 0 runs (TCG) released over TISCI as Linux's
  * remoteproc does (as j784s4-pulsar1-cbass-test); A72 CPU 0 waits in
  * WFI (tispl-mini). Waits are bounded, 5 s each.
@@ -379,6 +386,60 @@ static void test_src_safeg_flush(void)
     qtest_quit(qts);
 }
 
+/* TRM 3.2.7.3, 3.2.7.3.1 (EXT_FL), 3.2.7.3.4.2: the hardware flush */
+static void test_src_safeg_ext_flush(void)
+{
+    static const char *const name[] = {
+        "/machine/soc/mcu-infra-src-safeg0",
+        "/machine/soc/wkup-infra-src-safeg0",
+    };
+    const uint64_t fw1 = 0x40732000;    /* MCU_vdc_soc_fw src_safeg1 */
+    QTestState *qts = start();
+
+    prepare(qts);
+    for (int i = 0; i < ARRAY_SIZE(safeg); i++) {
+        uint64_t b = safeg[i].base;
+
+        qtest_writel(qts, b + G_ERR_MSK_SET, 7);
+        g_assert_cmphex(qtest_readl(qts, b + G_FLUSH), ==, 0);
+        qtest_set_irq_in(qts, name[i], "ext-flush", 0, 1);
+        g_assert_cmphex(qtest_readl(qts, b + G_FLUSH), ==, 0x80000000);
+        /* EXT_FL read-only: a write of 0 leaves it, FL is software's */
+        qtest_writel(qts, b + G_FLUSH, 0);
+        g_assert_cmphex(qtest_readl(qts, b + G_FLUSH), ==, 0x80000000);
+        g_assert_cmphex(qtest_readl(qts, b + G_ENABLE), ==, 0);
+    }
+    run_core(qts);
+    g_assert_cmphex(qtest_readl(qts, ABORTS), ==, 2);
+
+    for (int i = 0; i < ARRAY_SIZE(safeg); i++) {
+        uint64_t b = safeg[i].base;
+        uint64_t raw = safeg[i].esm + ESM_RAW(safeg[i].ev);
+        uint32_t bit = 1u << (safeg[i].ev % 32);
+
+        g_test_message("gasket 0x%" PRIx64 ", target 0x%" PRIx64,
+                       b, safeg[i].target);
+        g_assert_cmphex(qtest_readl(qts, b + G_ERR_RAW), ==, 0);
+        g_assert_cmphex(qtest_readl(qts, b + G_ERR_TM_INFO), ==, 0);
+        g_assert_cmphex(qtest_readl(qts, b + G_ERR_VAL), ==, 0);
+        g_assert_cmphex(qtest_readl(qts, raw) & bit, ==, 0);
+        qtest_writel(qts, b + G_FLUSH, 0xf);
+        g_assert_cmphex(qtest_readl(qts, b + G_FLUSH), ==, 0x8000000f);
+        qtest_writel(qts, b + G_FLUSH, 0);
+        qtest_set_irq_in(qts, name[i], "ext-flush", 0, 0);
+        g_assert_cmphex(qtest_readl(qts, b + G_FLUSH), ==, 0);
+    }
+
+    g_assert_cmphex(qtest_readl(qts, fw1 + G_FLUSH), ==, 0);
+    qtest_set_irq_in(qts, "/machine/soc/mcu-soc-fw-src-safeg1",
+                     "ext-flush", 0, 1);
+    g_assert_cmphex(qtest_readl(qts, fw1 + G_FLUSH), ==, 0x80000000);
+    qtest_set_irq_in(qts, "/machine/soc/mcu-soc-fw-src-safeg1",
+                     "ext-flush", 0, 0);
+    g_assert_cmphex(qtest_readl(qts, fw1 + G_FLUSH), ==, 0);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -386,5 +447,7 @@ int main(int argc, char **argv)
                    test_src_safeg_timeout);
     qtest_add_func("/j784s4-vbusp-safeg/src-safeg-flush",
                    test_src_safeg_flush);
+    qtest_add_func("/j784s4-vbusp-safeg/src-safeg-ext-flush",
+                   test_src_safeg_ext_flush);
     return g_test_run();
 }

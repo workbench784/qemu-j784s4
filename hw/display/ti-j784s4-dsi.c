@@ -277,6 +277,24 @@ bool ti_j784s4_dphy_tx_pll_locked(TIJ784S4DphyTxState *s)
 }
 
 /*
+ * TRM 12.8.2 (Tables 12-483, 12-484) and sheet 76 DPHY_TX0_CTRL /
+ * DPHY_TX1_CTRL LANE_FUNC_SEL (bits 1:0): 0 puts DSI_n's PPI on DPHY_TXn,
+ * 1 CSI_TX_IFn's, the other values are reserved; reset 0.
+ * HW-VERIFY(dsi): with LANE_FUNC_SEL not 0 the DSI sees neither the PHY's PLL lock nor lane ready (MCTL_MAIN_STS bits 0-5 and MCTL_LANE_STS read 0, a falling edge of each sets its flag), as the whole PPI including dphy_pll_lock goes to CSI_TX_IF; a reserved value connects neither; TI: TRM 12.8.2 shows the PHY's PPI signals going to DSI or CSI-TX by the mode and sheet 76 calls 2-3 reserved, without saying whether the lock output is muxed too; check: on a board with Linux driving a DSI panel on DSI0, write 0x00104300 = 1 (CTRL_MMR0 partition 1 unlocked) and read 0x04800024: 0 means the model is right, 0x3f after writing 0 back
+ */
+bool ti_j784s4_dphy_tx_ppi_is_dsi(TIJ784S4DphyTxState *s)
+{
+    return !s->ppi_sel || (s->ppi_sel(s->ppi_sel_opaque) & 3) == 0;
+}
+
+void ti_j784s4_dphy_tx_ppi_changed(TIJ784S4DphyTxState *s)
+{
+    if (s->notify) {
+        s->notify(s->notify_opaque);
+    }
+}
+
+/*
  * HW-VERIFY(dsi): WIZ STATUS O_CMN_READY (0x04480F08 bit 31) reads 1 when the PLL is locked and CMN0_CMN_DIG_TBIT2 O_CMN_TX_MODE_EN (bit 9) is set, and O_SUPPLY_CORE_PG / O_SUPPLY_IO_PG (bits 2, 1) always read 1; TI: sheet 99 says only "System Should check this during Power up Initialisation" and "the core/IO supply is good", not when ready rises or what the supply bits read on a powered board; TI Linux cdns-dphy.c:277-283 polls bit 31 after the lock; check: on a board after Linux has powered the D-PHY for a DSI panel (or after the PLL_CTRL check above), read 0x04480F08: 0x80000006 means the model is right; then clear bit 9 of 0x04480020 and read again: bit 31 clear means ready needs TX_MODE_EN
  */
 static bool dphy_cmn_ready(TIJ784S4DphyTxState *s)
@@ -499,7 +517,8 @@ static uint32_t dsi_main_sts(TIJ784S4DsiState *s)
     uint32_t en = s->regs[DSI_MCTL_MAIN_EN / 4];
     uint32_t sts = 0;
 
-    if (!s->dphy || ti_j784s4_dphy_tx_pll_locked(s->dphy)) {
+    if (!s->dphy || (ti_j784s4_dphy_tx_ppi_is_dsi(s->dphy) &&
+                     ti_j784s4_dphy_tx_pll_locked(s->dphy))) {
         sts |= DSI_PLL_LCK;
         if ((cfg0 & DSI_DPHY_C_RSTB) && (en & DSI_CLK_LANE_EN)) {
             sts |= DSI_CLKLANE_READY;

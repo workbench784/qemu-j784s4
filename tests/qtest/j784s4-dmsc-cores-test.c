@@ -1313,6 +1313,38 @@ static void test_rvbar_latch(void)
     qtest_quit(qts);
 }
 
+/*
+ * TRM SPRUJ52E 6.2.2.10 (Table 6-13 note 1): RST_VEC_LO/HI_CPnc hold more
+ * bits than the SoC uses; the reset base vector is 40 bits. Core 33 is
+ * started with RST_VEC_HI_CP1 bits 16:8 set above VEC1: the register
+ * reads back as written, but the core starts at VEC1 (bits 39:0) and its
+ * RVBAR_EL3 holds VEC1. Before, the core started at the full 49-bit
+ * address and never reached VEC1.
+ */
+static void test_rvbar_40bit(void)
+{
+    QTestState *qts = qtest_init("-machine j784s4-evm,tispl=" FIT
+                                 " -accel tcg -S");
+    uint32_t hi = 0x0001ff00 | (uint32_t)(VEC1 >> 32);
+
+    qtest_writel(qts, CPU0_ENTRY, 0xd503207f);
+    qtest_writel(qts, CPU0_ENTRY + 4, 0x17ffffff);
+    put_rvbar_code(qts, VEC1);
+    qtest_qmp_assert_success(qts, "{ 'execute': 'cont' }");
+    drain(qts, &tfa);
+
+    g_assert_true(proc_msg(qts, &tfa, PROC_REQUEST));
+    g_assert_true(set_config(qts, &tfa, VEC2));
+    qtest_writel(qts, CCB_RST_VEC_LO(0, 1), (uint32_t)VEC1);
+    qtest_writel(qts, CCB_RST_VEC_HI(0, 1), hi);
+    g_assert_cmphex(qtest_readl(qts, CCB_RST_VEC_HI(0, 1)), ==, hi);
+    g_assert_true(set_device(qts, &tfa, DEV_ON));
+    g_assert_cmphex(poll_rvbar(qts, VEC1), ==, VEC1);
+    g_assert_true(poll_wfi(qts));
+    g_assert_cmphex(qtest_readl(qts, CCB_RST_VEC_HI(0, 1)), ==, hi);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -1328,6 +1360,7 @@ int main(int argc, char **argv)
                        test_cc_boot_follows_cores);
         qtest_add_func("/j784s4-evm/cc-boot/tisci", test_cc_boot_tisci);
         qtest_add_func("/j784s4-evm/cc-boot/rvbar-latch", test_rvbar_latch);
+        qtest_add_func("/j784s4-evm/cc-boot/rvbar-40bit", test_rvbar_40bit);
     }
     qtest_add_func("/j784s4-evm/cc/privid", test_cc_privid);
     qtest_add_func("/j784s4-evm/cc-boot/sheet61", test_cc_boot_sheet61);

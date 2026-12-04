@@ -119,6 +119,7 @@
 #define RAT_EXC_TYPE_RAT        4
 #define RAT_EXC_CODE_CROSSING   1
 
+/* HW-VERIFY(r5f): the RAT exception interrupt is a level (PEND AND ENABLE) that needs no EOI_REG write to rise again; TI: TRM SPRUJ52E 8.4.1.2 has software write RAT_EOI_REG so that the next interrupt "pulse" is produced, while TRM 6.3.1.2 (EXP_INTR a level) and Table 6-112 (EOI not functional for a level) give a level; check: MCU R5FSS0 core 0, provoke two boundary crossings with a PEND_CLEAR between them and no EOI_REG write, watch MCU VIM input 146 raw status: a second rise without EOI means the level reading holds. */
 /* HW-VERIFY(r5f): the RAT's EXCEPTION_LOGGING_CONTROL DISABLE_INTR (bit 1) only masks the interrupt output: a crossing still sets the pending bit and loads the log; CACHEABLE (bit 10) and PRIV_ID (7:0) of DATA2 log 0; TI: TRM SPRUJ52E 6.3.4.8 to 6.3.4.19 give the fields; the effect of DISABLE_INTR on the pending bit and the CACHEABLE and PRIV_ID values at the RAT are not said; check: MCU R5FSS0 core 0: write 0x40f90820 = 2, provoke a crossing (a 4-byte region and an STRD into it), read 0x40f90840 (EXCEPTION_PEND_SET) and 0x40f90834 (DATA2): the model is right if bit 0 of the first reads 1 and bits 10 and 7:0 of the second are 0 */
 static void ti_rat_update_irq(TIRATState *s)
 {

@@ -24,6 +24,7 @@ bool ti_vpac_hwa_busy(TIJ784S4VpacState *s, int hwa);
 void ti_vpac_viss_realize(TIJ784S4VpacState *s);
 void ti_vpac_viss_reset(TIJ784S4VpacState *s);
 void ti_vpac_viss_frame(TIJ784S4VpacState *s, bool start);
+bool ti_vpac_viss_held(TIJ784S4VpacState *s);
 extern const VMStateDescription vmstate_ti_vpac_viss;
 
 #endif

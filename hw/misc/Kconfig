@@ -227,6 +227,7 @@ config TI_K3_TRNG
 
 config TI_SEC_PROXY
     bool
+    select TI_K3_RINGACC
 
 config TI_MAILBOX
     bool

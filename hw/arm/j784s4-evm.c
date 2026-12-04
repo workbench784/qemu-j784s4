@@ -26,7 +26,8 @@
  * Board configuration: any J784S4 board other than TI's is this machine
  * with properties, -global and -device lines (a -readconfig file holds
  * them all): console-uart=<n> (main UART on serial_hd(0)), bare-kernel,
- * uboot-ram-size, ospi<n>-flash=<m25p80 model>|none, the cpsw*-port*-*
+ * uboot-ram-size, ospi<n>-flash=<m25p80 model>|none,
+ * ospi<n>-cs<m>-flash=<m25p80 model>, the cpsw*-port*-*
  * PHYs, cpsw9g-switch-port=<n> (a device implementing ti-cpsw-peer,
  * /machine/cpsw9g-switch, as that port's MAC-to-MAC peer; its type from
  * cpsw9g-switch-type=<type>), gmsl=<type> (an I2C device at main_i2c0 0x52), mcan-{main,mcu}<n>-trcv=tja1043 (a
@@ -75,6 +76,11 @@
  * contents come from -drive if=mtd,index=0 (ospi0) and index=1 (ospi1),
  * raw images of exactly the flash size (64 MiB); without one a flash is
  * blank (0xff) and nothing is kept.
+ * More flashes on the other chip selects (TRM SPRUJ52E 12.3.2.1.1: OSPI0
+ * has four, OSPI1 two; 1.2.39: up to 4 devices): ospi0-cs1-flash,
+ * ospi0-cs2-flash, ospi0-cs3-flash and ospi1-cs1-flash (m25p80 types,
+ * none by default, as on TI's boards), backed by -drive if=mtd with
+ * index 2, 3, 4 (ospi0 CS1-3) and 5 (ospi1 CS1).
  *
  * eMMC: -drive if=sd,index=0 becomes QEMU's emmc on main_sdhci0: eMMC 5.1
  * with DDR52, HS200 and HS400, 4 MiB boot partitions and no RPMB
@@ -88,6 +94,7 @@
 #include "qapi/error.h"
 #include "qemu/error-report.h"
 #include "qemu/units.h"
+#include "qemu/host-utils.h"
 #include "qemu/log.h"
 #include "qemu/bswap.h"
 #include "hw/core/boards.h"
@@ -1048,28 +1055,61 @@ static const char * const j784s4_evm_ospi_flash_default[TI_J784S4_OSPI_NUM] = {
     "s28hs512t", "mt25qu512a",
 };
 
-/* The flash on chip select 0 of ospi@i, backed by -drive if=mtd,index=i */
-static void j784s4_evm_create_ospi_flash(J784S4EvmMachineState *s, int i)
+/*
+ * The chip selects each controller has (TRM SPRUJ52E 12.3.2.1.1, Table
+ * 12-211 N_SS_OUT0-3 of MCU_FSS0_OSPI0, N_SS_OUT0-1 of MCU_FSS0_OSPI1)
+ */
+static const int j784s4_evm_ospi_cs_num[TI_J784S4_OSPI_NUM] = { 4, 2 };
+
+/* The -drive if=mtd index of the flash on chip select @cs of ospi@i */
+static int j784s4_evm_ospi_drive_index(int i, int cs)
+{
+    return cs ? TI_J784S4_OSPI_NUM + 3 * i + cs - 1 : i;
+}
+
+/* The m25p80 model on chip select @cs of ospi@i, NULL for none */
+static const char *j784s4_evm_ospi_model(J784S4EvmMachineState *s, int i,
+                                         int cs)
+{
+    const char *mdl;
+
+    if (cs) {
+        mdl = s->ospi_cs_flash[i][cs - 1];
+    } else {
+        mdl = s->ospi_flash[i] ? s->ospi_flash[i]
+                               : j784s4_evm_ospi_flash_default[i];
+    }
+    return mdl && strcmp(mdl, "none") ? mdl : NULL;
+}
+
+/*
+ * The flash on chip select @cs of ospi@i, backed by -drive if=mtd with
+ * j784s4_evm_ospi_drive_index(); chip select 0 holds the board's flash
+ * (ospi<i>-flash=), 1-3 one by ospi<i>-cs<cs>-flash=.
+ */
+static void j784s4_evm_create_ospi_flash(J784S4EvmMachineState *s, int i,
+                                         int cs)
 {
     DeviceState *ospi = s->soc.ospi[i];
-    const char *mdl = s->ospi_flash[i] ? s->ospi_flash[i]
-                                       : j784s4_evm_ospi_flash_default[i];
-    ObjectClass *oc = object_class_by_name(mdl);
-    DriveInfo *dinfo = drive_get(IF_MTD, 0, i);
+    const char *mdl = j784s4_evm_ospi_model(s, i, cs);
+    int index = j784s4_evm_ospi_drive_index(i, cs);
+    DriveInfo *dinfo = drive_get(IF_MTD, 0, index);
+    ObjectClass *oc;
     DeviceState *flash;
 
-    if (!strcmp(mdl, "none")) {
-        /* ospi<i>-flash=none: no flash on this controller */
+    if (!mdl) {
+        /* none: no flash on this chip select */
         if (dinfo) {
-            warn_report("j784s4-evm: -drive if=mtd,index=%d unused: "
-                        "ospi%d-flash=none", i, i);
+            warn_report("j784s4-evm: -drive if=mtd,index=%d unused: no "
+                        "flash on ospi%d chip select %d", index, i, cs);
         }
         return;
     }
+    oc = object_class_by_name(mdl);
     if (!oc || object_class_is_abstract(oc) ||
         !object_class_dynamic_cast(oc, TYPE_M25P80)) {
-        error_report("j784s4-evm: ospi%d-flash '%s' is not an m25p80 flash "
-                     "model", i, mdl);
+        error_report("j784s4-evm: ospi%d chip select %d flash '%s' is not "
+                     "an m25p80 flash model", i, cs, mdl);
         exit(1);
     }
     flash = qdev_new(mdl);
@@ -1077,7 +1117,7 @@ static void j784s4_evm_create_ospi_flash(J784S4EvmMachineState *s, int i)
         qdev_prop_set_drive_err(flash, "drive", blk_by_legacy_dinfo(dinfo),
                                 &error_fatal);
     }
-    qdev_prop_set_uint8(flash, "cs", 0);
+    qdev_prop_set_uint8(flash, "cs", cs);
     /* a real NOR flash clears WEL when a program or erase ends */
     qdev_prop_set_bit(flash, "wel-clear", true);
     /*
@@ -1089,18 +1129,21 @@ static void j784s4_evm_create_ospi_flash(J784S4EvmMachineState *s, int i)
     qdev_realize_and_unref(flash, qdev_get_child_bus(ospi, "spi0"),
                            &error_fatal);
     /* sysbus IRQ 0 is the controller's interrupt, 1-4 its chip selects */
-    sysbus_connect_irq(SYS_BUS_DEVICE(ospi), 1,
+    sysbus_connect_irq(SYS_BUS_DEVICE(ospi), 1 + cs,
                        qdev_get_gpio_in_named(flash, SSI_GPIO_CS, 0));
     /* the controller's WP# output (CONFIG WR_PROT_FLASH) to the flash */
-    qdev_connect_gpio_out_named(ospi, "wp-out", 0,
-                                qdev_get_gpio_in_named(flash, "WP#", 0));
-    /*
-     * the controller's reset output 0 (CONFIG RESET_PIN with RESET_CFG 1,
-     * TRM 12.3.2.3.13) to the flash's RESET#
-     * HW-VERIFY(board): the EVM wires OSPI0_RESET_OUT0 to the S28HS512T's RESET# and OSPI1_RESET_OUT0 to the MT25QU512A's RESET#; TI: TRM SPRUJ52E 12.3.2.1.1 / 12.3.2.3.13 give the controller's reset outputs, one per device, and that the flash's hardware reset cancels a program or erase, not the board's wiring (the EVM schematic is not held; a board that drives its NOR's reset from a GPIO instead leaves the output reaching nothing, a difference the machine does not model); check: EVM schematic, the OSPI flashes' RESET# nets, or on the EVM a STIG Write Enable (06h) and sector erase (D8h) on OSPI1 followed at once by CONFIG RESET_PIN with RESET_CFG 1 (0x47050000 |= 0x60), then cleared: Read Status (05h) at 00h right after means it is wired
-     */
-    qdev_connect_gpio_out_named(ospi, "reset-out", 0,
-                                qdev_get_gpio_in_named(flash, "RESET#", 0));
+    /* HW-VERIFY(board): a board with flashes on more than one chip select of an OSPI ties WP# to the chip select 0 flash only; TI: 12.3.2.2 Table 12-211 lists no WP# pin, the controller's CONFIG WR_PROT_FLASH drives one output, and no board document held shows more than one flash per OSPI; check: on such a board's schematic, see which flashes' WP# pins the OSPI's WP# (or the GPIO standing in for it) reaches */
+    if (cs == 0) {
+        qdev_connect_gpio_out_named(ospi, "wp-out", 0,
+                                    qdev_get_gpio_in_named(flash, "WP#", 0));
+        /*
+         * the controller's reset output 0 (CONFIG RESET_PIN with RESET_CFG 1,
+         * TRM 12.3.2.3.13) to the flash's RESET#
+         * HW-VERIFY(board): the EVM wires OSPI0_RESET_OUT0 to the S28HS512T's RESET# and OSPI1_RESET_OUT0 to the MT25QU512A's RESET#; TI: TRM SPRUJ52E 12.3.2.1.1 / 12.3.2.3.13 give the controller's reset outputs, one per device, and that the flash's hardware reset cancels a program or erase, not the board's wiring (the EVM schematic is not held; a board that drives its NOR's reset from a GPIO instead leaves the output reaching nothing, a difference the machine does not model); check: EVM schematic, the OSPI flashes' RESET# nets, or on the EVM a STIG Write Enable (06h) and sector erase (D8h) on OSPI1 followed at once by CONFIG RESET_PIN with RESET_CFG 1 (0x47050000 |= 0x60), then cleared: Read Status (05h) at 00h right after means it is wired
+         */
+        qdev_connect_gpio_out_named(ospi, "reset-out", 0,
+                                    qdev_get_gpio_in_named(flash, "RESET#", 0));
+    }
 }
 
 /*
@@ -1962,8 +2005,9 @@ static bool j784s4_evm_rom_boots(J784S4EvmMachineState *s)
  * r5-lockstep=); BOOTMODE[5] = 1 gives it Thumb reset vectors (SCTLR.TE
  * resets to 1, the R5's CFGTE input), 0 Arm. The cores stay in reset
  * (No-boot's branch-to-self is not modelled); mcu-r5f=on with -device
- * loader stands in for the debugger that loads them. BOOTMODE[4] (Dev
- * boot 0, No boot 1) changes nothing the model shows.
+ * loader stands in for the debugger that loads them. BOOTMODE[4] = 1
+ * (No boot) leaves every PLL at its reset, unlocked (j784s4_no_boot()
+ * in ti-j784s4.c); 0 (Dev boot) has them as TI's firmware sets them.
  */
 /* HW-VERIFY(boot): in No-boot/Dev-boot, BOOTMODE[5] = 1 sets SCTLR.TE of both MCU R5FSS0 cores at reset (exceptions, reset included, taken in Thumb state) and BOOTMODE[6] = 1 starts the pair split also on a part fused lockstep-capable; TI: TRM SPRUJ52E 4.3.3 Table 4-12 names the fields "MCU R5 reset vectors: 0 ARM, 1 Thumb" and "0 split/lockstep from eFuse, 1 MCU R5 forced to split", silent on whether the vectors setting is SCTLR.TE (CFGTE) or both cores; check: EVM with BOOTMODE B 1, MCU_BOOTMODE A 111 and BOOTMODE[6:4] = 010, attach CCS to MCU R5FSS0 core 0 and core 1, read CP15 SCTLR (MRC p15,0,r0,c1,c0,0): bit 30 set on both means the model is right; with BOOTMODE[6] = 1 on a lockstep-capable part read MCU_SEC_MMR CLSTR0_CFG 0x45A50040 bit 0 = 0 (split) */
 static void j784s4_evm_rom_dev_boot(J784S4EvmMachineState *s)
@@ -2035,6 +2079,7 @@ static void j784s4_evm_rom_dev_boot(J784S4EvmMachineState *s)
  */
 /* HW-VERIFY(boot): the ROM's boot parameter tables 0 and 1 follow its table index directly, at 0x41CFDC00 and 0x41CFDE00, and hold the primary mode's and the backup mode's table; their timeout reads 0 and their six PLL configs 0; TI: TRM 4.7.2 Table 4-82 gives the order and sizes (index 4, table 0 512, table 1 512) but leaves the addresses blank, 4.4.1 does not give the timeout per mode, 4.4.2 the PLL entries are the ROM's; the index address is TI U-Boot's CONFIG_SYS_K3_BOOT_PARAM_TABLE_INDEX; check: JTAG on MCU R5 core 0 halted at 0x41C00000 after power-on from eMMC boot: read 0x41CFDC00 (expect length, 0, 101, 0, then 0x01AD0911 at +12) and 0x41CFDD00 (port 0, eMMC 1), and the timeout at +8 and the PLL configs at +16 for what the model leaves 0 */
 /* HW-VERIFY(boot): in the OSPI/QSPI/SPI table (TRM Table 4-67) the "from pins" fields Mode on, clkRecovery, Internal Clk and notDAC read 0, 0, 1 and 0, and the CS read delay is 0x01010101 for SPI's read 0x03 and 0x08080808 for OSPI's 0x8B and QSPI's 0x6B; the UART table's Port (Table 4-72) and the SPI table's Port are the BOOTMODE pin's value (MCU_UART0 0, WKUP_UART0 1; SPI port 0/1); TI: Table 4-67 says "From pins" or "0x08080808 or 0x01010101 ... based on the read command" without the values, 4.3.16 Table 4-50 names the UARTs, not their port numbers; check: JTAG as above after OSPI, SPI and UART boots, read 0x41CFDD00 to 0x41CFDD38 */
+/* HW-VERIFY(boot): the I2C table (TRM Table 4-66) reads Mode 0x4E (master) and Dev Addr 0, and its Busy Timeout 8000 (1 ms in microseconds, Q3) when BOOTMODE 6 = 0 or I2C is the backup mode, else 0; the Hyperflash table (Table 4-73) Csel 0 and nCsel 1; the Ethernet table (Table 4-69) for RGMII reads Clock out enable 0x11, Clk out freq 0x20 and RMII Clk In 0x61, for RMII Phy Query 0x31, Speed and Duplex 0, the Debug array empty with Debug len 0, and the backup mode's table (BOOTMODE 7 = 1, RMII with an external clock) 0x11 and 0x61; TI: the tables say "From Pins" for these fields, but 4.3.10 Table 4-35 has no master/slave pin, 4.3.4 Table 4-13 says only that one chip select is the supported configuration, 4.3.13 Tables 4-41 and 4-42 give no MCU_CLKOUT pin for RGMII nor a PHY query pin for RMII, Table 4-69 gives Speed and Duplex no default and the Debug array only as "SOC ID up to size available", and 4.4.1 the I2C backup mode no config pin; check: JTAG on MCU R5 core 0 halted at 0x41C00000 after a boot from an I2C EEPROM (BOOTMODE 6 = 0 and 1), a Hyperflash, and a TFTP server over RGMII and over RMII, read 0x41CFDD00 to 0x41CFDDFF (table 0's mode part) and compare */
 #define J784S4_ROM_PARAM_TABLE(n)   (0x41cfdc00 + (n) * 0x200)
 #define J784S4_ROM_PARAM_SIZE       0x200
 #define J784S4_ROM_PARAM_MAGIC      0x01ad0911
@@ -2057,10 +2102,12 @@ static const struct {
  * One boot parameter table for @mode, the BOOTMODE pins @pins; @backup:
  * the backup mode's table, whose one config pin is BOOTMODE 7 (TRM 4.3,
  * "(7)" in the tables) where the primary mode's are BOOTMODE 6:4.
- * False when Table 4-59 gives the mode no id (xSPI): no table.
+ * @mac: the fused MAC address (the Ethernet table's). False when Table
+ * 4-59 gives the mode no id (xSPI): no table.
  */
 static bool j784s4_evm_rom_param_table(uint8_t *t, const char *mode,
-                                       uint32_t pins, bool backup)
+                                       uint32_t pins, bool backup,
+                                       const uint8_t *mac)
 {
     unsigned b6 = (pins >> (backup ? 7 : 6)) & 1;
     unsigned b5 = backup ? 0 : (pins >> 5) & 1;
@@ -2135,6 +2182,48 @@ static bool j784s4_evm_rom_param_table(uint8_t *t, const char *mode,
         t[280] = 16;                            /* oversample */
         t[281] = 0xb7;                          /* magic 2 */
         len = 282;
+    } else if (!strcmp(mode, "i2c")) {
+        /* Table 4-66; pins: 4.3.10 Table 4-35 (backup: none) */
+        t[257] = 0x4e;                          /* master */
+        stw_le_p(t + 264, 400);                 /* bus kHz */
+        stw_le_p(t + 266, 0x50 | b4);           /* EEPROM address */
+        stw_le_p(t + 272, 0x8000);              /* read offset 1 */
+        /* BOOTMODE 6 = 0: bus reset after 1 ms, in us Q3 */
+        stw_le_p(t + 280, !backup && b6 ? 0 : 1000 << 3);
+        len = 282;
+    } else if (!strcmp(mode, "hyperflash")) {
+        /* Table 4-73; pins: 4.3.4 Table 4-13 (one chip select) */
+        t[259] = 1;                             /* nCsel */
+        stl_le_p(t + 268, b6 ? 166666 : 83333); /* bus kHz */
+        stl_le_p(t + 288, 0x400000);            /* read offset 1 */
+        len = 300;
+    } else if (!strncmp(mode, "ethernet", 8)) {
+        /*
+         * Table 4-69; pins: 4.3.13 Tables 4-41 (RGMII), 4-42 (RMII), 4-43
+         * (backup, BOOTMODE 7: 0 RGMII internal delay, 1 RMII external
+         * clock)
+         */
+        static const char vendor[] = "TI K3 Bootp Boot";
+        bool rmii = !strcmp(mode, "ethernet-rmii") ||
+                    (!strcmp(mode, "ethernet") && b6);
+
+        t[259] = rmii ? 2 : backup ? 0 : b5;    /* interface */
+        t[261] = rmii && !backup && b6 ? 0x10 : 0x11;   /* MCU_CLKOUT */
+        t[262] = rmii ? 0x21 : 0x20;            /* 50 / 25 MHz */
+        t[263] = rmii && !backup && b5 ? 0x60 : 0x61;   /* RMII clock */
+        t[264] = 0x01;                          /* port enable */
+        t[265] = !rmii && !backup && b4 ? 0x30 : 0x31;  /* PHY query */
+        t[268] = 1;                             /* BOOTP */
+        stw_le_p(t + 270, 4000);                /* BOOTP timeout, ms */
+        stw_le_p(t + 272, 1000);                /* TFTP timeout, ms */
+        stw_le_p(t + 274, 10);                  /* BOOTP retries */
+        stw_le_p(t + 276, 10);                  /* TFTP retries */
+        memcpy(t + 280, mac, 6);                /* from the eFuse */
+        memcpy(t + 300, vendor, sizeof(vendor) - 1);
+        t[320] = 1;                             /* RFC 1700: Ethernet */
+        memcpy(t + 321, mac, 6);
+        t[329] = 7;                             /* client ID length */
+        len = 512;
     }
     stw_le_p(t, len);
     return true;
@@ -2230,6 +2319,7 @@ static void j784s4_evm_rom_boot_data(J784S4EvmMachineState *s, uint32_t num)
     uint8_t rom_data[12] = "EXTBOOT";
     const char *primary, *backup;
     uint8_t t[J784S4_ROM_PARAM_SIZE];
+    uint8_t mac[6];
 
     stl_le_p(rom_data + 8, num);
     j784s4_evm_rom_put("tiboot3.rom-boot-data", rom_data, sizeof(rom_data),
@@ -2239,13 +2329,16 @@ static void j784s4_evm_rom_boot_data(J784S4EvmMachineState *s, uint32_t num)
                        J784S4_ROM_BOOT_INDEX);
     j784s4_evm_boot_decode(s->soc.mcu_bootmode, s->soc.main_bootmode,
                            &primary, &backup);
-    if (j784s4_evm_rom_param_table(t, primary, s->soc.main_bootmode, false)) {
+    ti_j784s4_efuse_mac(&s->soc, mac);
+    if (j784s4_evm_rom_param_table(t, primary, s->soc.main_bootmode, false,
+                                   mac)) {
         j784s4_evm_rom_read_index(t, primary, j784s4_rom_try.backup ? 0 :
                                   j784s4_rom_try.read);
         j784s4_evm_rom_put("tiboot3.rom-param-table0", t, sizeof(t),
                            J784S4_ROM_PARAM_TABLE(0));
     }
-    if (j784s4_evm_rom_param_table(t, backup, s->soc.main_bootmode, true)) {
+    if (j784s4_evm_rom_param_table(t, backup, s->soc.main_bootmode, true,
+                                   mac)) {
         j784s4_evm_rom_read_index(t, backup, j784s4_rom_try.backup ?
                                   j784s4_rom_try.read : 0);
         j784s4_evm_rom_put("tiboot3.rom-param-table1", t, sizeof(t),
@@ -2549,6 +2642,9 @@ fail:
  * reset (rom-fail=exit: exit 1); false then.
  */
 /* HW-VERIFY(boot): on a GP device the public ROM checks a boot image only when its certificate's RSA key is degenerate (public exponent 1): the signature over tbsCertificate, then the ext_boot_info component hashes, or for a Boot Info image the Image Integrity (1.3.6.1.4.1.294.1.2) SHA of the image, and refuses the whole image on a mismatch (the R5 is not started); with any other key it checks none of these; TI: TRM SPRUJ52E 4.5.2 says the key is a don't care on non-secure devices except a degenerate one, which allows "integrity checking of most (but not all) of the certificate", 4.5.5 that component hashes are validated "on HS and GP if RSA degenerate key is used for signing" and the full image is rejected on one mismatch, 4.5.4.2 only that .2 holds "the SHA of the boot image"; TI does not say which certificate fields "not all" leaves out, nor whether .2 is checked with another key, nor what the ROM does after a rejection (backup boot or hang); check: on a GP EVM boot from SD (a) TI's GP tiboot3.bin (binman, ti-degenerate-key.pem) with one byte of its certificate's subject changed, (b) the same image with one R5 SPL byte changed, (c) the (b) image re-signed with a normal RSA key (custMpk.pem), (d) a legacy x509_cert_rom image (.1 and .2) with one blob byte changed, signed with the degenerate key and again with a normal key: no SPL banner on the MCU UART for (a), (b) and the degenerate (d) means the model is right; a banner for (c) and the normal-key (d) confirms that only the degenerate key turns the checks on */
+/* HW-VERIFY(boot): a GP ROM refuses a degenerate-key (exponent 1) image whose RSA modulus is not longer than the SHA-512 DigestInfo (83 bytes), before the signature check; TI: TRM SPRUJ52E 4.5.6.1.1 says only that the modulus must be larger than the largest DigestInfo (SHA-512 with its OID), not whether the ROM checks it or what it does if not (a modulus that short cannot hold a PKCS#1 v1.5 encoding, so the signature check would refuse it as well); check: on a GP EVM boot from SD a tiboot3.bin re-signed (openssl, -sha512) with a degenerate key of a 512-bit modulus: no SPL banner on the MCU UART means it is refused */
+#define J784S4_EVM_DI_SHA512_LEN (19 + 64)
+
 static bool j784s4_evm_rom_gp_check(J784S4EvmMachineState *s,
                                     const uint8_t *b, size_t size)
 {
@@ -2570,6 +2666,16 @@ static bool j784s4_evm_rom_gp_check(J784S4EvmMachineState *s,
         return true;
     }
     check = "degenerate RSA key";
+    /*
+     * TRM 4.5.6.1.1: the degenerate key's modulus must be larger than the
+     * largest DigestInfo, SHA-512's with its OID (19 + 64 bytes)
+     */
+    if (cert.key.n.len <= J784S4_EVM_DI_SHA512_LEN) {
+        error_setg(&err, "modulus of %zu bytes, not larger than the "
+                   "SHA-512 DigestInfo (%d bytes)", cert.key.n.len,
+                   J784S4_EVM_DI_SHA512_LEN);
+        goto fail;
+    }
     if (ti_k3_cert_verify_sig(&cert, NULL, &err) < 0) {
         goto fail;
     }
@@ -2798,11 +2904,11 @@ static uint32_t j784s4_evm_load_boot_info(J784S4EvmMachineState *s,
  * tiboot3=medium: the ROM stand-in takes the boot image from the medium
  * the pins select, at its offset 0, as TI's ROM reads it there (TRM
  * SPRUJ52E 4.3.5-4.3.8: read command "followed by zero for address";
- * 4.6.8: eMMC boot partition). OSPI boot reads through MCU_OSPI0 in
- * TI's 1S-1S-8S protocol (j784s4_evm_rom_ospi_read()); the other modes
- * take the bytes from the medium's backing drive, not through the
- * controller: their read protocols (1S-1S-4S 0x6B, ...) and controller
- * set-up are not modelled.
+ * 4.6.8: eMMC boot partition). OSPI, QSPI, SPI and xSPI (SFDP off) boot
+ * read through MCU_OSPI0/1 in TI's protocol of each mode
+ * (j784s4_evm_rom_spi_proto(), j784s4_evm_rom_ospi_read()); xSPI with
+ * SFDP, Fast-xSPI and eMMC take the bytes from the medium's backing
+ * drive, not through the controller.
  * The flash on chip select 0 of MCU_OSPI<n> is -drive if=mtd,index=<n>
  * (there is none on chip select 1); the eMMC boot partition the EVM
  * enables (boot0, J784S4_EVM_EMMC_BOOT_CONFIG) is offset 0 of the
@@ -2818,8 +2924,10 @@ static uint32_t j784s4_evm_load_boot_info(J784S4EvmMachineState *s,
  *   I2C (4.6.1): the EEPROM on MCU_I2C0, j784s4_evm_rom_read_i2c().
  *   UART (4.3.16, 4.6.9): the image the XMODEM receiver took after
  *     reset (j784s4_evm_rom_uart_poll()); none at machine init.
- *   MMC/SD (4.3.11 Table 4-37): raw mode, port 0 MMCSD0 (the eMMC user
- *     area), 1 MMCSD1 (-drive if=sd,index=1); file system mode not read.
+ *   MMC/SD (4.3.11 Table 4-37): port 0 MMCSD0 (the eMMC user area), 1
+ *     MMCSD1 (-drive if=sd,index=1); raw mode at its offset, file system
+ *     mode tiboot3.bin on FAT (j784s4_evm_rom_read_fat()); eMMC falls
+ *     back to the user area's file system when boot0 holds no image.
  * Returns the image (g_free it) and its size in *size, NULL with a
  * warning when the medium holds none: the ROM tries the next source.
  * *what names the medium and read address for messages.
@@ -2841,11 +2949,15 @@ static uint32_t j784s4_evm_load_boot_info(J784S4EvmMachineState *s,
  */
 /* HW-VERIFY(boot): in I2C boot the ROM addresses the EEPROM with two offset bytes (high first) and reads it with a repeated start, block by block from offset 0, and an image longer than 64 KB reads EEPROM offset 0 again after 0xFFFF; TI: TRM SPRUJ52E 4.6.1.1.1-4.6.1.1.2 give the 0x800 blocks and the wrap, Table 4-66 the default Read Offset 0, silent on the number of offset bytes and on start/stop framing; check: on the EVM put a 24C512 (or larger, two address bytes) at 0x50 on MCU_I2C0 holding a GP tiboot3.bin of under 64 KB, set I2C boot (MCU_BOOTMODE A 110, B 0) and watch the bus with an I2C analyser: writes 50h 00 00, then reads of 0x800 bytes, and the R5 SPL banner on the MCU UART, mean the model is right */
 static uint8_t *j784s4_evm_rom_read_i2c(J784S4EvmMachineState *s,
-                                        gsize *size, char **what)
+                                        bool backup, gsize *size,
+                                        char **what)
 {
     I2CBus *bus = ti_k3_i2c_bus(s->soc.i2c[7]);     /* MCU_I2C0 */
-    /* Table 4-35: BOOTMODE4 the address; MCU Only = 1 takes 0 (0x50) */
-    uint8_t addr = !(s->soc.mcu_bootmode & BIT(6)) &&
+    /*
+     * Table 4-35: BOOTMODE4 the address; MCU Only = 1 takes 0 (0x50), as
+     * does the backup I2C boot (Table 4-11 gives it no config pin)
+     */
+    uint8_t addr = !backup && !(s->soc.mcu_bootmode & BIT(6)) &&
                    (s->soc.main_bootmode & BIT(4)) ? 0x51 : 0x50;
     uint8_t *buf;
     uint32_t off;
@@ -2908,58 +3020,158 @@ static uint8_t *j784s4_evm_rom_read_i2c(J784S4EvmMachineState *s,
  * The controller is left so: software after the ROM finds these values
  * (a later system reset resets the controller and the ROM sets it again).
  */
-/* HW-VERIFY(boot): after an OSPI boot (MCU_BOOTMODE B 0, A 001, BOOTMODE6 0) the ROM leaves MCU_OSPI0 with CONFIG MSTR_BAUD_DIV 1, PERIPH_CS_LINES selecting the boot chip select, direct access on, DEV_INSTR_RD_CONFIG 0x0803008B (0x8B, 8 dummy cycles, data on 8 lines, command and address on 1) and DEV_SIZE_CONFIG NUM_ADDR_BYTES 2, and reads the image by direct access; TI: TRM SPRUJ52E 4.3.5 gives the protocol (1S-1S-8S, 8-bit command, 24-bit address, 0x8B from 0, 8 dummy cycles, 33 MHz), silent on the controller registers, on direct or indirect access and on the reference clock it divides; check: on a TDA4VP88 board, a tiboot3.bin whose R5 program prints 0x47040000, 0x47040004, 0x47040014 on the MCU UART before touching OSPI, booted with that board's OSPI pins: CONFIG bits 22:19 = 1 and bits 13:10 = 1110b, DEV_INSTR_RD_CONFIG 0x0803008B and DEV_SIZE_CONFIG bits 3:0 = 2 mean the model is right */
-#define J784S4_ROM_OSPI0_CFG        0x47040000ULL
-#define J784S4_ROM_OSPI0_DATA       0x500000000ULL
+/* HW-VERIFY(boot): after an OSPI boot (MCU_BOOTMODE B 0, A 001, BOOTMODE6 0) the ROM leaves MCU_OSPI0 with CONFIG MSTR_BAUD_DIV 1, PERIPH_CS_LINES selecting the boot chip select, direct access on, DEV_INSTR_RD_CONFIG 0x0803008B (0x8B, 8 dummy cycles, data on 8 lines, command and address on 1) and DEV_SIZE_CONFIG NUM_ADDR_BYTES 2, and reads the image by direct access; TI: TRM SPRUJ52E 4.3.5 gives the protocol (1S-1S-8S, 8-bit command, 24-bit address, 0x8B from 0, 8 dummy cycles, 33 MHz), silent on the controller registers, on direct or indirect access and on the reference clock it divides; check: on a board, a tiboot3.bin whose R5 program prints 0x47040000, 0x47040004, 0x47040014 on the MCU UART before touching OSPI, booted with the board's OSPI pins: CONFIG bits 22:19 = 1 and bits 13:10 = 1110b, DEV_INSTR_RD_CONFIG 0x0803008B and DEV_SIZE_CONFIG bits 3:0 = 2 mean the model is right */
+/*
+ * QSPI, SPI and xSPI boot through MCU_OSPI0/1 the same way (TRM SPRUJ52E
+ * 4.3.6-4.3.8), each in its own protocol, on the port and chip select
+ * j784s4_evm_rom_read_medium() takes from the pins:
+ *   QSPI (4.3.6): 1S-1S-4S only, 8-bit command, 24-bit address, read
+ *     0x6B from 0 with 8 dummy cycles, 33 MHz: DEV_INSTR_RD_CONFIG
+ *     0x0802006B (data on four lines), MSTR_BAUD_DIV 1.
+ *   SPI (4.3.7): 1S-1S-1S only, 8-bit command, 24-bit address, read 0x03
+ *     from 0 with no dummy cycles, 4.156 MHz: DEV_INSTR_RD_CONFIG
+ *     0x00000003, MSTR_BAUD_DIV 15 (133.33 MHz / 32 = 4.17 MHz, the
+ *     slowest the divider gives); BOOTMODE5 (Table 4-22) SPI mode 0
+ *     (SEL_CLK_POL 0, SEL_CLK_PHASE 0) or 3 (both 1).
+ *   xSPI (4.3.8 Table 4-27), SFDP off (BOOTMODE6 0): BOOTMODE5 the read
+ *     command, 0x0B (0) or 0xEE (1); BOOTMODE4 the mode:
+ *     0: 1S-1S-1S, 8-bit command, 24-bit address, 8 dummy cycles, 50 MHz:
+ *       DEV_INSTR_RD_CONFIG 0x080000<cmd>, MSTR_BAUD_DIV 1 (33.3 MHz:
+ *       the divider gives 66.7 or 33.3 MHz from OSPI_RCLK, not 50).
+ *     1: 8D-8D-8D, 8-bit command, 32-bit address, 16 (0x0B) or 20 (0xEE)
+ *       dummy cycles, 25 MHz: CONFIG ENABLE_DTR_PROTOCOL and
+ *       DUAL_BYTE_OPCODE_EN 1 (command and its extension byte,
+ *       OPCODE_EXT_LOWER as at reset), DEV_INSTR_RD_CONFIG INSTR_TYPE 3,
+ *       DDR_EN 1, address and data on eight lines, NUM_ADDR_BYTES 3 (4
+ *       bytes), MSTR_BAUD_DIV 2 (22.2 MHz). The flash must already be
+ *       in 8D-8D-8D out of power-on (its nonvolatile configuration): a
+ *       flash in 1S-1S-1S gives no image.
+ *   SFDP (BOOTMODE6 1) and Fast-xSPI: the SFDP parse and 8D switch
+ *     sequence are not modelled; they read the drive as before.
+ * The OSPI port 1 window is 0x7_0000_0000 (MCU_OSPI1 at 0x47050000).
+ */
+/* HW-VERIFY(boot): in QSPI, SPI and xSPI boot the ROM sets the MCU_OSPI controller of its port to its protocol and reads the image by direct access, leaving CONFIG MSTR_BAUD_DIV 1 (QSPI, xSPI 1S), 15 (SPI) or 2 (xSPI 8D), SEL_CLK_POL and SEL_CLK_PHASE both 1 for SPI mode 3, DEV_INSTR_RD_CONFIG 0x0802006B (QSPI), 0x00000003 (SPI), 0x0800000B/0x080000EE (xSPI 1S) or 0x1003370B/0x140337EE (xSPI 8D) and, for 8D, ENABLE_DTR_PROTOCOL and DUAL_BYTE_OPCODE_EN set and NUM_ADDR_BYTES 3; TI: TRM SPRUJ52E 4.3.6-4.3.8 give the protocols, commands, dummy cycles and the frequencies 33, 4.156, 50 and 25 MHz (4.156 = 133 MHz / 32; 50 MHz is no divider step of the 133.33 MHz OSPI_RCLK, the model takes 33.3 MHz), list "0x0b or 0xee ... 16 or 20 dummy cycles" for 8D without pairing them (the model pairs them in order), and are silent on the controller registers and the 8D command extension byte; check: on the EVM, a tiboot3.bin whose R5 program prints 0x47040000, 0x47040004, 0x47040014 and the same at 0x47050000 on the MCU UART before touching OSPI, booted in QSPI (B 0, A 010), SPI (B 1, A 110, BOOTMODE5 1) and xSPI (B 0, A 011, BOOTMODE4 0) from an image on the matching NOR: the values above mean the model is right */
+static const hwaddr j784s4_rom_ospi_cfg[TI_J784S4_OSPI_NUM] = {
+    0x47040000ULL, 0x47050000ULL,
+};
+static const hwaddr j784s4_rom_ospi_data[TI_J784S4_OSPI_NUM] = {
+    0x500000000ULL, 0x700000000ULL,
+};
 #define J784S4_ROM_OSPI_CONFIG      0x00
 #define J784S4_ROM_OSPI_RD_INSTR    0x04
 #define J784S4_ROM_OSPI_DEV_SIZE    0x14
-#define J784S4_ROM_OSPI_BAUD_MASK   (0xfu << 19)
-#define J784S4_ROM_OSPI_BAUD_33M    (1u << 19)
-#define J784S4_ROM_OSPI_CS_MASK     (0xfu << 10)
-#define J784S4_ROM_OSPI_SEL_DEC     (1u << 9)
-#define J784S4_ROM_OSPI_RD_1S1S8S   0x0803008Bu
+#define J784S4_ROM_OSPI_BAUD_SHIFT  19
+#define J784S4_ROM_OSPI_CFG_MASK    (BIT(30) | BIT(24) | (0xfu << 19) | \
+                                     (0xfu << 10) | BIT(9) | BIT(2) | BIT(1))
+#define J784S4_ROM_OSPI_CPOL_CPHA   (BIT(2) | BIT(1))
+#define J784S4_ROM_OSPI_DTR_DUAL    (BIT(30) | BIT(24))
 #define J784S4_ROM_OSPI_ADDR_MASK   0xfu
-#define J784S4_ROM_OSPI_ADDR_3B     2u
 
-static void j784s4_evm_rom_ospi_setup(J784S4EvmMachineState *s)
+/*
+ * The controller set-up of @mode on its @port and @cs with config pins
+ * @pins (BOOTMODE 6:4's places), kept in s->rom_spi[s->rom_spi_n];
+ * false for a mode the stand-in does not read through the controller.
+ */
+static bool j784s4_evm_rom_spi_proto(J784S4EvmMachineState *s,
+                                     const char *mode, int port, int cs,
+                                     uint32_t pins)
+{
+    uint32_t baud = 1, cfg = 0, rd, addr = 2;
+
+    if (!strcmp(mode, "ospi")) {
+        rd = 0x0803008B;                    /* 1S-1S-8S, 8 dummy */
+    } else if (!strcmp(mode, "qspi")) {
+        rd = 0x0802006B;                    /* 1S-1S-4S, 8 dummy */
+    } else if (!strcmp(mode, "spi")) {
+        rd = 0x00000003;                    /* 1S-1S-1S, no dummy */
+        baud = 15;
+        cfg = pins & BIT(5) ? J784S4_ROM_OSPI_CPOL_CPHA : 0;
+    } else if (!strcmp(mode, "xspi") && !(pins & BIT(6))) {
+        uint32_t cmd = pins & BIT(5) ? 0xEE : 0x0B;
+
+        if (pins & BIT(4)) {
+            /* 8D-8D-8D: 16 or 20 dummy, all on eight lines, DDR */
+            rd = ((cmd == 0xEE ? 20u : 16u) << 24) | (3u << 16) |
+                 (3u << 12) | BIT(10) | (3u << 8) | cmd;
+            baud = 2;
+            cfg = J784S4_ROM_OSPI_DTR_DUAL;
+            addr = 3;
+        } else {
+            rd = (8u << 24) | cmd;          /* 1S-1S-1S, 8 dummy */
+        }
+    } else {
+        return false;
+    }
+    cfg |= baud << J784S4_ROM_OSPI_BAUD_SHIFT;
+    if (s->rom_spi_n) {
+        /* read address 1 of the same mode: the set-up it already made */
+        typeof(s->rom_spi[0]) *e = &s->rom_spi[s->rom_spi_n - 1];
+
+        if (e->port == port && e->cs == cs && e->config == cfg &&
+            e->rd_instr == rd && e->addr_bytes == addr) {
+            return true;
+        }
+    }
+    assert(s->rom_spi_n < ARRAY_SIZE(s->rom_spi));
+    s->rom_spi[s->rom_spi_n].port = port;
+    s->rom_spi[s->rom_spi_n].cs = cs;
+    s->rom_spi[s->rom_spi_n].config = cfg;
+    s->rom_spi[s->rom_spi_n].rd_instr = rd;
+    s->rom_spi[s->rom_spi_n].addr_bytes = addr;
+    s->rom_spi_n++;
+    return true;
+}
+
+/* Program set-up @i of s->rom_spi into its controller */
+static void j784s4_evm_rom_spi_setup(J784S4EvmMachineState *s, int i)
 {
     AddressSpace *as = &address_space_memory;
-    hwaddr cfg = J784S4_ROM_OSPI0_CFG;
+    hwaddr cfg = j784s4_rom_ospi_cfg[s->rom_spi[i].port];
     uint32_t v;
 
     v = address_space_ldl_le(as, cfg + J784S4_ROM_OSPI_CONFIG,
                              MEMTXATTRS_UNSPECIFIED, NULL);
-    v &= ~(J784S4_ROM_OSPI_BAUD_MASK | J784S4_ROM_OSPI_CS_MASK |
-           J784S4_ROM_OSPI_SEL_DEC);
-    v |= J784S4_ROM_OSPI_BAUD_33M;
+    v &= ~J784S4_ROM_OSPI_CFG_MASK;
+    v |= s->rom_spi[i].config;
     /* PERIPH_CS_LINES, one hot low: CS0 4'b1110, CS1 4'b1101 */
-    v |= (0xfu & ~(1u << s->rom_ospi_cs)) << 10;
+    v |= (0xfu & ~(1u << s->rom_spi[i].cs)) << 10;
     address_space_stl_le(as, cfg + J784S4_ROM_OSPI_CONFIG, v,
                          MEMTXATTRS_UNSPECIFIED, NULL);
     address_space_stl_le(as, cfg + J784S4_ROM_OSPI_RD_INSTR,
-                         J784S4_ROM_OSPI_RD_1S1S8S,
-                         MEMTXATTRS_UNSPECIFIED, NULL);
+                         s->rom_spi[i].rd_instr, MEMTXATTRS_UNSPECIFIED, NULL);
     v = address_space_ldl_le(as, cfg + J784S4_ROM_OSPI_DEV_SIZE,
                              MEMTXATTRS_UNSPECIFIED, NULL);
-    v = (v & ~J784S4_ROM_OSPI_ADDR_MASK) | J784S4_ROM_OSPI_ADDR_3B;
+    v = (v & ~J784S4_ROM_OSPI_ADDR_MASK) | s->rom_spi[i].addr_bytes;
     address_space_stl_le(as, cfg + J784S4_ROM_OSPI_DEV_SIZE, v,
                          MEMTXATTRS_UNSPECIFIED, NULL);
 }
 
+/* Every set-up the ROM made, in its order (after a system reset) */
+static void j784s4_evm_rom_ospi_setup(J784S4EvmMachineState *s)
+{
+    for (int i = 0; i < s->rom_spi_n; i++) {
+        j784s4_evm_rom_spi_setup(s, i);
+    }
+}
+
 /*
- * Read @len bytes from offset @off of the flash on MCU_OSPI0 chip select
- * s->rom_ospi_cs through the controller, as the ROM does. At machine
- * init the controller (and the flash on its bus) has not been reset yet:
- * reset it first, as the ROM finds it after power-on.
+ * Read @len bytes from offset @off of the flash on the port and chip
+ * select of the newest set-up through its controller, as the ROM does.
+ * At machine init the controller (and the flash on its bus) has not been
+ * reset yet: reset it first, as the ROM finds it after power-on (a backup
+ * on the primary's port finds the primary's set-up: no reset).
  */
 static bool j784s4_evm_rom_ospi_read(J784S4EvmMachineState *s, uint8_t *buf,
                                      hwaddr off, hwaddr len)
 {
-    device_cold_reset(s->soc.ospi[0]);
-    j784s4_evm_rom_ospi_setup(s);
+    int i = s->rom_spi_n - 1, port = s->rom_spi[i].port;
+
+    if (i == 0 || s->rom_spi[0].port != port) {
+        device_cold_reset(s->soc.ospi[port]);
+    }
+    j784s4_evm_rom_spi_setup(s, i);
     return address_space_read(&address_space_memory,
-                              J784S4_ROM_OSPI0_DATA + off,
+                              j784s4_rom_ospi_data[port] + off,
                               MEMTXATTRS_UNSPECIFIED, buf, len) == MEMTX_OK;
 }
 
@@ -3003,6 +3215,228 @@ static bool j784s4_evm_rom_has_read1(J784S4EvmMachineState *s,
            (!strcmp(mode, "mmc-sd") && j784s4_evm_rom_mmcsd_raw(s, backup));
 }
 
+/*
+ * MMC/SD and eMMC file system boot (TRM SPRUJ52E 4.1.2 Table 4-1:
+ * MMCSD "Boot from User Data Area (UDA) or file system", eMMC "Boot from
+ * boot partition with auto-fall back to file system"; 4.4.9 Table 4-71:
+ * Mode 0x1144D091 file system, file name "\tiboot3.bin"; 4.6.8): the
+ * ROM stand-in finds tiboot3.bin in the root directory of a FAT12, FAT16
+ * or FAT32 volume and reads it cluster by cluster along its FAT chain.
+ * The volume is the whole medium (no partition table) or the first FAT
+ * partition of its MBR, the active one first.
+ */
+/* HW-VERIFY(boot): in file system boot the ROM reads FAT12, FAT16 and FAT32, on the first FAT partition of an MBR (the active one if any is marked) or on a medium without a partition table, and loads the root directory's TIBOOT3.BIN (8.3 name, any case) along its FAT chain; an eMMC whose enabled boot partition holds no image falls back to the same on its user area; TI: TRM SPRUJ52E 4.1.2 Table 4-1 and 4.4.9 Table 4-71 say file system boot and the file "\tiboot3.bin", silent on the FAT types, the partition table and which partition; check: on the EVM boot from SD (MCU_BOOTMODE 000h, BOOTMODE 41h) with tiboot3.bin on (a) a FAT32 first partition marked active (TI's SD card image), (b) a FAT16 first partition, (c) a FAT12 superfloppy without MBR, (d) a second FAT partition after a Linux first one: the R5 SPL banner on the MCU UART for each case says which the ROM reads */
+#define J784S4_ROM_FAT_NAME         "TIBOOT3 BIN"
+#define J784S4_ROM_FAT_HOPS         65536
+
+typedef struct J784S4RomFat {
+    BlockBackend *blk;
+    unsigned bits;                  /* 12, 16 or 32 */
+    uint32_t clus_bytes;
+    uint32_t clusters;              /* data clusters: 2 .. clusters + 1 */
+    int64_t fat;                    /* byte offset of the first FAT */
+    int64_t root;                   /* FAT12/16: the root directory */
+    uint32_t root_ents;
+    uint32_t root_clus;             /* FAT32: the root's first cluster */
+    int64_t data;                   /* byte offset of cluster 2 */
+} J784S4RomFat;
+
+static bool j784s4_rom_fat_rd(J784S4RomFat *f, int64_t off, void *buf,
+                              int64_t len)
+{
+    return blk_pread(f->blk, off, len, buf, 0) >= 0;
+}
+
+static bool j784s4_rom_fat_valid(J784S4RomFat *f, uint32_t c)
+{
+    return c >= 2 && c - 2 < f->clusters;
+}
+
+/* The cluster after @c, UINT32_MAX at its chain's end, 0 on an error */
+static uint32_t j784s4_rom_fat_next(J784S4RomFat *f, uint32_t c)
+{
+    uint8_t e[4];
+    uint32_t v;
+
+    if (f->bits == 12) {
+        if (!j784s4_rom_fat_rd(f, f->fat + c + c / 2, e, 2)) {
+            return 0;
+        }
+        v = lduw_le_p(e);
+        v = c & 1 ? v >> 4 : v & 0xfff;
+        return v >= 0xff8 ? UINT32_MAX : v;
+    }
+    if (f->bits == 16) {
+        if (!j784s4_rom_fat_rd(f, f->fat + 2 * (int64_t)c, e, 2)) {
+            return 0;
+        }
+        v = lduw_le_p(e);
+        return v >= 0xfff8 ? UINT32_MAX : v;
+    }
+    if (!j784s4_rom_fat_rd(f, f->fat + 4 * (int64_t)c, e, 4)) {
+        return 0;
+    }
+    v = ldl_le_p(e) & 0x0fffffff;
+    return v >= 0x0ffffff8 ? UINT32_MAX : v;
+}
+
+static int64_t j784s4_rom_fat_clus(J784S4RomFat *f, uint32_t c)
+{
+    return f->data + (int64_t)(c - 2) * f->clus_bytes;
+}
+
+/* A FAT boot sector @b at byte @base: the volume in *f; false if none */
+static bool j784s4_rom_fat_mount(J784S4RomFat *f, const uint8_t *b,
+                                 int64_t base)
+{
+    uint32_t bps = lduw_le_p(b + 11), spc = b[13], rsvd = lduw_le_p(b + 14);
+    uint32_t nfats = b[16], ents = lduw_le_p(b + 17);
+    uint32_t tot = lduw_le_p(b + 19) ? lduw_le_p(b + 19) : ldl_le_p(b + 32);
+    uint32_t fatsz = lduw_le_p(b + 22) ? lduw_le_p(b + 22) : ldl_le_p(b + 36);
+    uint32_t root_secs, first_data, clusters;
+    unsigned bits;
+
+    if ((b[0] != 0xeb && b[0] != 0xe9) || bps < 512 || bps > 4096 ||
+        !is_power_of_2(bps) || !spc || !is_power_of_2(spc) || !rsvd ||
+        !nfats || !fatsz || !tot) {
+        return false;
+    }
+    root_secs = DIV_ROUND_UP(ents * 32, bps);
+    first_data = rsvd + nfats * fatsz + root_secs;
+    if (tot <= first_data) {
+        return false;
+    }
+    clusters = (tot - first_data) / spc;
+    bits = clusters < 4085 ? 12 : clusters < 65525 ? 16 : 32;
+    if ((bits == 32) != !lduw_le_p(b + 22) || (bits == 32 && ents)) {
+        return false;
+    }
+    f->clusters = clusters;
+    f->bits = bits;
+    f->clus_bytes = bps * spc;
+    f->fat = base + (int64_t)rsvd * bps;
+    f->root = f->fat + (int64_t)nfats * fatsz * bps;
+    f->root_ents = ents;
+    f->root_clus = ldl_le_p(b + 44);
+    f->data = base + (int64_t)first_data * bps;
+    return true;
+}
+
+/* The 32-byte entries @d[@n]: TIBOOT3.BIN's cluster and size; -1 at the end */
+static int j784s4_rom_fat_match(const uint8_t *d, uint32_t n,
+                                uint32_t *clus, uint32_t *size, bool fat32)
+{
+    for (uint32_t i = 0; i < n; i++, d += 32) {
+        if (!d[0]) {
+            return -1;
+        }
+        if (d[0] == 0xe5 || (d[11] & 0x18) ||
+            g_ascii_strncasecmp((const char *)d, J784S4_ROM_FAT_NAME, 11)) {
+            continue;
+        }
+        *clus = lduw_le_p(d + 26) | (fat32 ? lduw_le_p(d + 20) << 16 : 0);
+        *size = ldl_le_p(d + 28);
+        return 1;
+    }
+    return 0;
+}
+
+/* tiboot3.bin in the root directory: its cluster and size; false if none */
+static bool j784s4_rom_fat_find(J784S4RomFat *f, uint32_t *clus,
+                                uint32_t *size)
+{
+    g_autofree uint8_t *d = NULL;
+    uint32_t c = f->root_clus;
+    int r = 0;
+
+    if (f->bits != 32) {
+        d = g_malloc(f->root_ents * 32);
+        return j784s4_rom_fat_rd(f, f->root, d, f->root_ents * 32) &&
+               j784s4_rom_fat_match(d, f->root_ents, clus, size, false) > 0;
+    }
+    d = g_malloc(f->clus_bytes);
+    for (int hops = 0; hops < J784S4_ROM_FAT_HOPS && !r; hops++) {
+        if (!j784s4_rom_fat_valid(f, c) ||
+            !j784s4_rom_fat_rd(f, j784s4_rom_fat_clus(f, c), d,
+                               f->clus_bytes)) {
+            return false;
+        }
+        r = j784s4_rom_fat_match(d, f->clus_bytes / 32, clus, size, true);
+        c = j784s4_rom_fat_next(f, c);
+    }
+    return r > 0;
+}
+
+static const uint8_t j784s4_rom_fat_types[] = {
+    0x01, 0x04, 0x06, 0x0b, 0x0c, 0x0e,
+};
+
+/*
+ * tiboot3.bin from the FAT volume at @base of @blk (an MBR there: its
+ * first FAT partition, the active one first); NULL with a warning if
+ * there is none. @what names the medium for messages.
+ */
+static uint8_t *j784s4_evm_rom_read_fat(BlockBackend *blk, int64_t base,
+                                        gsize *size, const char *what)
+{
+    J784S4RomFat f = { .blk = blk };
+    uint8_t b[512];
+    uint32_t c = 0, len = 0, got = 0, want;
+    uint8_t *buf;
+
+    if (!blk || !j784s4_rom_fat_rd(&f, base, b, sizeof(b))) {
+        warn_report("j784s4-evm: tiboot3=medium: no medium at %s", what);
+        return NULL;
+    }
+    if (!j784s4_rom_fat_mount(&f, b, base) && b[510] == 0x55 &&
+        b[511] == 0xaa) {
+        int64_t part = -1;
+
+        for (int pass = 0; pass < 2 && part < 0; pass++) {
+            for (int i = 0; i < 4 && part < 0; i++) {
+                const uint8_t *p = b + 446 + 16 * i;
+
+                if ((pass || p[0] == 0x80) &&
+                    memchr(j784s4_rom_fat_types, p[4],
+                           sizeof(j784s4_rom_fat_types))) {
+                    part = base + 512 * (int64_t)ldl_le_p(p + 8);
+                }
+            }
+        }
+        if (part < 0 || !j784s4_rom_fat_rd(&f, part, b, sizeof(b)) ||
+            !j784s4_rom_fat_mount(&f, b, part)) {
+            f.bits = 0;
+        }
+    }
+    if (!f.bits) {
+        warn_report("j784s4-evm: tiboot3=medium: %s holds no FAT volume",
+                    what);
+        return NULL;
+    }
+    if (!j784s4_rom_fat_find(&f, &c, &len) || !len) {
+        warn_report("j784s4-evm: tiboot3=medium: %s: no tiboot3.bin in the "
+                    "root directory", what);
+        return NULL;
+    }
+    want = MIN(len, J784S4_ROM_MEDIUM_MAX);
+    buf = g_malloc(want);
+    while (got < want) {
+        uint32_t n = MIN(f.clus_bytes, want - got);
+
+        if (!j784s4_rom_fat_valid(&f, c) ||
+            !j784s4_rom_fat_rd(&f, j784s4_rom_fat_clus(&f, c), buf + got,
+                               n)) {
+            g_free(buf);
+            warn_report("j784s4-evm: tiboot3=medium: %s: tiboot3.bin's "
+                        "cluster chain is broken", what);
+            return NULL;
+        }
+        got += n;
+        c = j784s4_rom_fat_next(&f, c);
+    }
+    return j784s4_evm_rom_check_medium(buf, want, size, what);
+}
+
 static uint8_t *j784s4_evm_rom_read_medium(J784S4EvmMachineState *s,
                                            const char *mode, bool backup,
                                            unsigned read, gsize *size,
@@ -3012,6 +3446,8 @@ static uint8_t *j784s4_evm_rom_read_medium(J784S4EvmMachineState *s,
     /* config pins: BOOTMODE 6:4; a backup mode's one pin: 7 (Table 4-11) */
     bool b6 = main & BIT(backup ? 7 : 6);
     bool b4 = !backup && (main & BIT(4));
+    /* the config pins in BOOTMODE 6:4's places (a backup's: 6 only) */
+    uint32_t pins = backup ? (b6 ? BIT(6) : 0) : main;
     BlockBackend *blk = NULL;
     DriveInfo *dinfo = NULL;
     int port = -1, cs = 0;
@@ -3019,19 +3455,8 @@ static uint8_t *j784s4_evm_rom_read_medium(J784S4EvmMachineState *s,
     uint8_t *buf;
 
     if (!strcmp(mode, "ospi")) {
-        /* through the controller, 1S-1S-8S (above) */
-        off = read ? J784S4_ROM_READ_ADDR1 : 0;
-        s->rom_ospi_cs = b4;
-        *what = g_strdup_printf("ospi: MCU_OSPI0 chip select %d at 0x%"
-                                PRIx64, s->rom_ospi_cs, off);
-        buf = g_malloc(J784S4_ROM_MEDIUM_MAX);
-        if (!j784s4_evm_rom_ospi_read(s, buf, off, J784S4_ROM_MEDIUM_MAX)) {
-            g_free(buf);
-            warn_report("j784s4-evm: tiboot3=medium: %s: read error", *what);
-            return NULL;
-        }
-        return j784s4_evm_rom_check_medium(buf, J784S4_ROM_MEDIUM_MAX,
-                                           size, *what);
+        port = 0;
+        cs = b4;
     } else if (!strcmp(mode, "qspi")) {
         port = b6 ? 0 : 1;
         cs = b4;
@@ -3046,13 +3471,38 @@ static uint8_t *j784s4_evm_rom_read_medium(J784S4EvmMachineState *s,
                                                  J784S4_ROM_READ_ADDR1;
         *what = g_strdup_printf("%s: MCU_OSPI%d chip select %d at 0x%"
                                 PRIx64, mode, port, cs, off);
-        if (cs == 0 && !(s->ospi_flash[port] &&
-                         !strcmp(s->ospi_flash[port], "none"))) {
-            dinfo = drive_get(IF_MTD, 0, port);
+    }
+    if (port >= 0 && j784s4_evm_rom_spi_proto(s, mode, port, cs, pins)) {
+        /* through the controller, in the mode's protocol (above) */
+        buf = g_malloc(J784S4_ROM_MEDIUM_MAX);
+        if (!j784s4_evm_rom_ospi_read(s, buf, off, J784S4_ROM_MEDIUM_MAX)) {
+            g_free(buf);
+            warn_report("j784s4-evm: tiboot3=medium: %s: read error", *what);
+            return NULL;
+        }
+        return j784s4_evm_rom_check_medium(buf, J784S4_ROM_MEDIUM_MAX,
+                                           size, *what);
+    }
+    if (port >= 0) {
+        if (cs < j784s4_evm_ospi_cs_num[port] &&
+            j784s4_evm_ospi_model(s, port, cs)) {
+            dinfo = drive_get(IF_MTD, 0,
+                              j784s4_evm_ospi_drive_index(port, cs));
         }
     } else if (!strcmp(mode, "emmc")) {
-        *what = g_strdup("emmc: MMCSD0 boot partition 1");
+        uint8_t first = 0;
+
         dinfo = drive_get(IF_SD, 0, 0);
+        blk = dinfo ? blk_by_legacy_dinfo(dinfo) : NULL;
+        if (blk && blk_getlength(blk) > 2 * J784S4_EVM_EMMC_BOOT_PART_SIZE &&
+            blk_pread(blk, 0, 1, &first, 0) >= 0 && first != 0x30) {
+            /* 4.1.2 Table 4-1: no image in the boot partition: the FS */
+            *what = g_strdup("emmc: MMCSD0 file system");
+            return j784s4_evm_rom_read_fat(blk,
+                                           2 * J784S4_EVM_EMMC_BOOT_PART_SIZE,
+                                           size, *what);
+        }
+        *what = g_strdup("emmc: MMCSD0 boot partition 1");
     } else if (!strcmp(mode, "mmc-sd")) {
         /*
          * Table 4-37: port 0 MMCSD0 (the eMMC, its user area behind the
@@ -3060,10 +3510,14 @@ static uint8_t *j784s4_evm_rom_read_medium(J784S4EvmMachineState *s,
          * Raw Offset 0 or 1 (Table 4-71), file system mode is not read.
          */
         if (!j784s4_evm_rom_mmcsd_raw(s, backup)) {
+            /* file system mode: the FAT volume on the card or user area */
             *what = g_strdup_printf("mmc-sd: MMCSD%d file system", b6);
-            warn_report("j784s4-evm: tiboot3=medium: the ROM stand-in reads "
-                        "no %s (raw mode only, BOOTMODE4 1)", *what);
-            return NULL;
+            dinfo = drive_get(IF_SD, 0, b6);
+            return j784s4_evm_rom_read_fat(dinfo ? blk_by_legacy_dinfo(dinfo)
+                                                 : NULL,
+                                           b6 ? 0 : 2 *
+                                           J784S4_EVM_EMMC_BOOT_PART_SIZE,
+                                           size, *what);
         }
         off = read ? J784S4_ROM_READ_ADDR1 : 0;
         *what = g_strdup_printf("mmc-sd: MMCSD%d raw at 0x%" PRIx64, b6, off);
@@ -3072,7 +3526,7 @@ static uint8_t *j784s4_evm_rom_read_medium(J784S4EvmMachineState *s,
         }
         dinfo = drive_get(IF_SD, 0, b6);
     } else if (!strcmp(mode, "i2c")) {
-        return j784s4_evm_rom_read_i2c(s, size, what);
+        return j784s4_evm_rom_read_i2c(s, backup, size, what);
     } else if (!strcmp(mode, "uart")) {
         /*
          * 4.3.16 Tables 4-48, 4-50: BOOTMODE4 (7 as a backup mode) 0
@@ -3263,6 +3717,7 @@ static uint32_t j784s4_evm_rom_try_one(J784S4EvmMachineState *s,
 
         j784s4_evm_rom_put(w->name, w->data, w->len, w->addr);
     }
+    s->rom_backup_booted = backup;
     trace_j784s4_evm_rom_medium(what, size);
     return entry;
 }
@@ -3278,15 +3733,17 @@ static uint32_t j784s4_evm_rom_try_one(J784S4EvmMachineState *s,
  * for the primary mode's read address 0, else 1.
  */
 /* HW-VERIFY(boot): the ROM tries the primary boot mode's read address 1 (OSPI, QSPI, xSPI 0x400000, SPI 0x4000, MMC/SD raw 0x400000) when the image at read address 0 is missing, unparsable or refused, before the backup boot mode, and writes the boot index 1 at 0x41CFDBFC after a boot from read address 1 as after a backup-mode boot, with the read address booted from in its table's Read Index / RawIndex; eMMC boot partition, I2C and UART have one read address; TI: TRM SPRUJ52E 4.4.5 Table 4-67, 4.4.6 Table 4-68 and 4.4.9 Table 4-71 give Read Addr 1 / Raw Offset 1 as the "Backup read address" and the index fields as "Index to the active read address (0-1)", 4.7.2 Table 4-82 the word before table 0 as "Parameter table index (currently active table, 0 or 1)", 4.1.2 and 4.2.3 Figure 4-2 the backup mode after a failed primary boot (Figure 4-2 also a retry, "> 5 failed loops", not modelled); TI is silent on the order of read address 1 and the backup mode, on whether a refused (not only a missing) image moves to read address 1, and on the index after a read-address-1 boot, which a user's EVM reported as 1 at 0x41CFDBFC (OSPI, offset 0 erased, image at 0x400000); check: on the EVM erase the OSPI NOR at 0 (sf erase 0 0x40000), write tiboot3.bin at 0x400000 (sf update <addr> 0x400000 <size>), power on with the OSPI pins and halt MCU R5 core 0 at 0x41C00000 in CCS: read 0x41CFDBFC (model 1) and 0x41CFDD24, table 0's Read Index (model 1); then put at 0 a GP image whose SBL hash is wrong (degenerate key): the same boot means refusals move on too; then BOOTMODE 3:1 = 110 (SPI backup) with no image on OSPI: 0x41CFDBFC 1 and table 1 at 0x41CFDE00 the SPI table */
-static uint32_t j784s4_evm_rom_boot_medium(J784S4EvmMachineState *s)
+static uint32_t j784s4_evm_rom_boot_from(J784S4EvmMachineState *s,
+                                         int first)
 {
     const char *mode[2];
     uint32_t entry = UINT32_MAX;
+    bool wait = false;
 
     j784s4_evm_boot_decode(s->soc.mcu_bootmode, s->soc.main_bootmode,
                            &mode[0], &mode[1]);
     j784s4_rom_try.soft = true;
-    for (int backup = 0; backup < 2 && entry == UINT32_MAX; backup++) {
+    for (int backup = first; backup < 2 && entry == UINT32_MAX; backup++) {
         if (backup && (!strcmp(mode[1], "none") ||
                        !strcmp(mode[1], "reserved"))) {
             break;
@@ -3305,11 +3762,12 @@ static uint32_t j784s4_evm_rom_boot_medium(J784S4EvmMachineState *s)
         if (!strcmp(mode[backup], "uart")) {
             /* the image comes over XMODEM after reset */
             j784s4_rom_try.uart_backup = backup;
+            wait = true;
             break;
         }
     }
     j784s4_rom_try.soft = false;
-    if (entry == UINT32_MAX && !s->rom_uart.img) {
+    if (entry == UINT32_MAX && !wait) {
         if (s->rom_fail_exit) {
             error_report("j784s4-evm: tiboot3=medium: no boot source gave "
                          "an image the ROM takes (rom-fail=exit)");
@@ -3319,6 +3777,11 @@ static uint32_t j784s4_evm_rom_boot_medium(J784S4EvmMachineState *s)
                     "image the ROM takes, the MCU R5 stays in reset");
     }
     return entry;
+}
+
+static uint32_t j784s4_evm_rom_boot_medium(J784S4EvmMachineState *s)
+{
+    return j784s4_evm_rom_boot_from(s, 0);
 }
 
 /*
@@ -3353,8 +3816,8 @@ static uint32_t j784s4_evm_load_tiboot3(J784S4EvmMachineState *s)
  * as tiboot3= would (the image's checks, its components, the boot data),
  * starting MCU R5F core 0. Errors (a bad frame, a frame broken off by the
  * inter-character timeout, an ack timeout with nothing received) count
- * up to the table's max error count, which aborts the boot: the R5 stays
- * in reset (the ROM's next boot source after an abort is not modelled).
+ * up to the table's max error count, which aborts the UART boot: a UART
+ * primary then goes to the backup mode (j784s4_evm_rom_uart_done()).
  */
 /* HW-VERIFY(boot): the UART boot ROM pings 'C' once per ack timeout (3 s), counts each unanswered ping and each bad or broken frame as one error, restarts the count at each good frame, aborts after the table's max error count (10, about 30 s of pings with no host), answers a repeated frame (the block number before the one expected: the host missed the ACK) with ACK without taking it again, answers EOT before any frame with NAK, and programs the divisor for 115200 baud from the UART's real functional clock (96 MHz on MCU_UART0/WKUP_UART0 in the model) though its table names a 48000 kHz reference; TI: TRM SPRUJ52E 4.6.9.1 says only that the pings go on "for few seconds", Table 4-72 gives the max error count, ack timeout 3 s and char timeout 20 ms without saying what counts as an error or whether the count restarts, 4.6.9.2.1 Table 4-80 shows only ACK (or NACK) per frame and EOT; check: on the EVM set the UART boot switches (MCU_BOOTMODE[5:3] = 111, BOOTMODE 00h), open MCU_UART0's USB serial port at 115200 8N1 with a timestamping terminal and power on: the time between 'C' characters, and how long they go on, give the ping period and the abort; then send a tiboot3.bin with sx -kb (1024-byte frames) and with one frame corrupted by a script: a NAK and the frame taken again means the error path is right */
 #define J784S4_XM_SOH       0x01
@@ -3419,13 +3882,15 @@ static void j784s4_evm_rom_uart_setup(J784S4EvmMachineState *s)
     uint64_t baudbase;
     uint32_t baud, div;
     uint8_t lcr;
+    uint8_t mac[6];
     Object *uart = OBJECT(s->rom_uart.base == J784S4_ROM_MCU_UART0 ?
                           &s->soc.mcu_uart0 : &s->soc.wkup_uart0);
 
     j784s4_evm_boot_decode(s->soc.mcu_bootmode, s->soc.main_bootmode,
                            &primary, &backup);
     memset(t, 0, sizeof(t));
-    j784s4_evm_rom_param_table(t, primary, s->soc.main_bootmode, false);
+    ti_j784s4_efuse_mac(&s->soc, mac);
+    j784s4_evm_rom_param_table(t, primary, s->soc.main_bootmode, false, mac);
     s->rom_uart.max_errors = t[260];
     s->rom_uart.ack_ns = t[261] * NANOSECONDS_PER_SECOND;
     s->rom_uart.char_ns = t[262] * SCALE_MS;
@@ -3444,15 +3909,45 @@ static void j784s4_evm_rom_uart_setup(J784S4EvmMachineState *s)
     j784s4_xm_wr(s, J784S4_XM_MDR1, 0);         /* UART 16x */
 }
 
+static void j784s4_xm_r5_on(CPUState *cs, run_on_cpu_data d);
+static void j784s4_evm_rom_pads(J784S4EvmMachineState *s);
+
+/*
+ * The UART boot ended with @entry (UINT32_MAX: the receiver aborted, its
+ * errors at the table's count or the image too big, or the image was
+ * refused). A UART primary that failed is a failed primary boot: the ROM
+ * tries the backup mode (4.2.3 Figure 4-3, Table 4-1 note 2; MCU Only:
+ * Table 4-6's fixed I2C), boot index 1, its pads after the UART's. When
+ * that fails too the R5 stays in reset (j784s4_evm_rom_boot_from()).
+ */
+static void j784s4_evm_rom_uart_done(J784S4EvmMachineState *s,
+                                     uint32_t entry)
+{
+    s->rom_uart.state = J784S4_XM_OFF;
+    if (entry == UINT32_MAX && !j784s4_rom_try.uart_backup) {
+        entry = j784s4_evm_rom_boot_from(s, 1);
+        if (entry != UINT32_MAX) {
+            j784s4_evm_rom_pads(s);
+        }
+    }
+    ti_dmsc_set_r5_rom_split(&s->soc.dmsc, s->rom_r5_split);
+    trace_j784s4_evm_tiboot3_entry(entry);
+    if (entry == UINT32_MAX) {
+        return;
+    }
+    s->r5f_entry = entry;
+    async_run_on_cpu(CPU(&s->soc.r5[0].cpu), j784s4_xm_r5_on,
+                     RUN_ON_CPU_HOST_PTR(s));
+}
+
 /* An error: at the table's count the boot is aborted (false) */
 static bool j784s4_evm_rom_uart_error(J784S4EvmMachineState *s,
                                       const char *why)
 {
     if (++s->rom_uart.errors >= s->rom_uart.max_errors) {
         warn_report("j784s4-evm: UART boot: %s, error %u: the ROM aborts "
-                    "the boot, the MCU R5 stays in reset", why,
-                    s->rom_uart.errors);
-        s->rom_uart.state = J784S4_XM_OFF;
+                    "the UART boot", why, s->rom_uart.errors);
+        j784s4_evm_rom_uart_done(s, UINT32_MAX);
         return false;
     }
     return true;
@@ -3471,9 +3966,9 @@ static void j784s4_evm_rom_uart_frame(J784S4EvmMachineState *s, int64_t now)
     if (good && f[1] == blk) {
         if (s->rom_uart.img->len + n > J784S4_ROM_MEDIUM_MAX) {
             warn_report("j784s4-evm: UART boot: the image passes %u KiB: "
-                        "the ROM aborts the boot, the MCU R5 stays in reset",
+                        "the ROM aborts the UART boot",
                         (unsigned)(J784S4_ROM_MEDIUM_MAX / KiB));
-            s->rom_uart.state = J784S4_XM_OFF;
+            j784s4_evm_rom_uart_done(s, UINT32_MAX);
             return;
         }
         g_byte_array_append(s->rom_uart.img, f + 3, n);
@@ -3507,14 +4002,7 @@ static void j784s4_evm_rom_uart_boot(J784S4EvmMachineState *s)
     j784s4_rom_try.soft = true;
     entry = j784s4_evm_rom_try_one(s, "uart", j784s4_rom_try.uart_backup, 0);
     j784s4_rom_try.soft = false;
-    ti_dmsc_set_r5_rom_split(&s->soc.dmsc, s->rom_r5_split);
-    trace_j784s4_evm_tiboot3_entry(entry);
-    if (entry == UINT32_MAX) {
-        return;
-    }
-    s->r5f_entry = entry;
-    async_run_on_cpu(CPU(&s->soc.r5[0].cpu), j784s4_xm_r5_on,
-                     RUN_ON_CPU_HOST_PTR(s));
+    j784s4_evm_rom_uart_done(s, entry);
 }
 
 static void j784s4_evm_rom_uart_poll(void *opaque)
@@ -3579,6 +4067,7 @@ static void j784s4_evm_rom_uart_poll(void *opaque)
 static void j784s4_evm_rom_uart_reset(J784S4EvmMachineState *s)
 {
     s->r5f_entry = UINT32_MAX;
+    s->rom_backup_booted = false;
     g_byte_array_set_size(s->rom_uart.img, 0);
     s->rom_uart.state = J784S4_XM_SETUP;
     s->rom_uart.blk = 1;
@@ -4055,7 +4544,9 @@ static void j784s4_evm_init(MachineState *machine)
         if (i == 1 && s->skip_evm_ospi1) {
             continue;
         }
-        j784s4_evm_create_ospi_flash(s, i);
+        for (int cs = 0; cs < j784s4_evm_ospi_cs_num[i]; cs++) {
+            j784s4_evm_create_ospi_flash(s, i, cs);
+        }
     }
     if (!s->skip_evm_emmc) {
         j784s4_evm_attach_emmc(s);
@@ -4092,14 +4583,16 @@ static void j784s4_evm_init(MachineState *machine)
          * The R5 boot path: the R5 starts in its SPL as TI's ROM leaves it;
          * the A72s stay off (start-powered-off) until the SPL starts them.
          */
-        s->rom_ospi_cs = -1;
+        s->rom_spi_n = 0;
         s->r5f_entry = s->soc.rom_boot ? j784s4_evm_load_tiboot3(s) :
                                          UINT32_MAX;
         /*
-         * the ROM's MCU_OSPI0 set-up, again after each system reset
+         * the ROM's MCU_OSPI set-ups, again after each system reset
          * (j784s4_evm_machine_reset(), once the devices are reset)
          */
-        s->rom_ospi_again = s->rom_ospi_cs >= 0;
+        s->rom_ospi_again = s->rom_spi_n > 0;
+        /* the ROM's pad set-up, at each system reset (machine reset) */
+        s->rom_pads = s->soc.rom_boot;
         /* the image's core_opts Split (Boot Info) */
         ti_dmsc_set_r5_rom_split(&s->soc.dmsc, s->rom_r5_split);
         if (s->r5f_entry == UINT32_MAX) {
@@ -4207,6 +4700,32 @@ static void j784s4_evm_set_ospi1_flash(Object *obj, const char *v,
     g_free(s->ospi_flash[1]);
     s->ospi_flash[1] = g_strdup(v);
 }
+
+/* ospi<I>-cs<C>-flash=: the flash on chip select C (1-3) of ospi<I> */
+#define J784S4_EVM_OSPI_CS_FLASH_PROP(I, C)                                  \
+static char *j784s4_evm_get_ospi##I##_cs##C##_flash(Object *obj,            \
+                                                   Error **errp)            \
+{                                                                           \
+    J784S4EvmMachineState *s = J784S4_EVM_MACHINE(obj);                     \
+                                                                            \
+    return g_strdup(s->ospi_cs_flash[I][C - 1] ?                            \
+                    s->ospi_cs_flash[I][C - 1] : "none");                   \
+}                                                                           \
+                                                                            \
+static void j784s4_evm_set_ospi##I##_cs##C##_flash(Object *obj,             \
+                                                  const char *v,            \
+                                                  Error **errp)             \
+{                                                                           \
+    J784S4EvmMachineState *s = J784S4_EVM_MACHINE(obj);                     \
+                                                                            \
+    g_free(s->ospi_cs_flash[I][C - 1]);                                     \
+    s->ospi_cs_flash[I][C - 1] = g_strdup(v);                               \
+}
+
+J784S4_EVM_OSPI_CS_FLASH_PROP(0, 1)
+J784S4_EVM_OSPI_CS_FLASH_PROP(0, 2)
+J784S4_EVM_OSPI_CS_FLASH_PROP(0, 3)
+J784S4_EVM_OSPI_CS_FLASH_PROP(1, 1)
 
 static char *j784s4_evm_get_board_serial(Object *obj, Error **errp)
 {
@@ -4886,12 +5405,272 @@ static void j784s4_evm_add_mcan_props(ObjectClass *oc)
 }
 
 /*
+ * The pads the ROM sets for its boot interface (TRM SPRUJ52E 4.3.4 to
+ * 4.3.17, the "Pin Usage" tables 4-14 to 4-52): each pad's PADCONFIG
+ * (WKUP_CTRL_MMR0 / CTRL_MMR0 + 0x1C000 + 4n, register workbook sheet 76)
+ * gets the table's pinmux (MUXMODE 3:0), pull enable (PULLUDEN 16, active
+ * low: every table says Disable, so 1), pull direction (PULLTYPESEL 17,
+ * Up 1, Down 0; Fast-xSPI's n/a leaves it), driver index 0 (DRV_STR
+ * 20:19) and Rx En/Dis (RXACTIVE 18); TX_DIS 21 is cleared (the tables
+ * are silent: HW-VERIFY below). The other bits keep their values. The
+ * primary mode's pads, then, when the ROM booted the backup mode
+ * (j784s4_evm_rom_boot_from()), the backup's, its one config pin
+ * BOOTMODE7 (Table 4-11) in its table's field. The device pins are the
+ * data sheet's (SPRSP79D Table 5-1) PADCONFIG numbers: MCU_OSPI0 CLK
+ * W0, LBCLKO W1, DQS W2, D0-D7 W3-W10, CSn0 W11, CSn1 W12, CSn2 W14, CSn3
+ * W15; MCU_OSPI1 CLK W16, D0-D3 W19-W22, CSn0 W23, CSn1 W24;
+ * WKUP_GPIO0_12/13 (MCU_UART0 TXD/RXD at mux 0) W60/W61; WKUP_UART0 RXD
+ * W44, TXD W45; MCU_I2C0 SCL W66, SDA W67; MMC1 DAT3-DAT0 60-63, CLKLB
+ * 64, CLK 65, CMD 66 (MAIN);
+ * MCU_RGMII1 TX_CTL W26, RX_CTL W27, TD3-TD0 W28-W31, TXC W32, RXC W33,
+ * RD3-RD0 W34-W37, MCU_MDIO0 MDIO W38, MDC W39 (TDA4VP data sheet Table
+ * 5-1, the same balls).
+ * Per mode and config pin (BOOTMODE 6:4, MCU Only = 1 reads them 0, the
+ * tables' "MCU Only=1 Value"):
+ *   OSPI, xSPI, Fast-xSPI, Serial NAND (Tables 4-16, 4-28, 4-34, 4-52):
+ *     MCU_OSPI0 all 13 pins, mux 0;
+ *   Hyperflash (Table 4-14): the same at mux 1, CSn2 and CSn3 at mux 2
+ *     with Rx;
+ *   QSPI (4-17): BOOTMODE6 1 port 0 (Table 4-18: OSPI0 CLK, D0-D3,
+ *     CSn0/1), 0 port 1 (4-19: the same of OSPI1);
+ *   SPI (4-22): BOOTMODE6 0 port 0 (4-23: OSPI0 CLK, D0, D1, CSn0/1),
+ *     1 port 1 (4-24);
+ *   I2C (4-36): MCU_I2C0 SCL and SDA, Rx on both;
+ *   UART (4-48): BOOTMODE4 0 MCU_UART0 on WKUP_GPIO0_12/13 (4-49), 1
+ *     WKUP_UART0 (4-50); TXD Rx off, RXD Rx on;
+ *   MMC/SD (4-37): BOOTMODE6 1 port 1 (4-38: DAT3-DAT0, CLKB, CLK, CMD;
+ *     BOOTMODE5 1, 1-bit: of the data lines DAT0 only); port 0 has no
+ *     pin mux (nor eMMC's port 0, 4.3.12);
+ *   Ethernet RGMII (4-41, 4-44): MCU_RGMII1's 12 pins at mux 0, pull
+ *     Down, Rx on RX_CTL, RXC, RD3-RD0; MCU_MDIO0 MDIO (Rx) and MDC, pull
+ *     Up, only with BOOTMODE4 0 (link status by MDIO PHY scan, note 1);
+ *   Ethernet RMII (4-42, 4-45): TX_CTL (CRS_DV), RX_CTL (RX_ER), TD1,
+ *     TD0, TXC (TX_EN), RXC (REF_CLK), RD1, RD0 at mux 1, pull Down, Rx
+ *     on CRS_DV, RX_ER, REF_CLK, RXD1/0; MCU_MDIO0 as above, always.
+ * Not set: eMMC port 1 (TI gives no table), MCU_CLKOUT0 of RMII's
+ * BOOTMODE6 (not in Table 4-45), MMC1_SDCD of Table 4-38 (the data
+ * sheet has no ball of that name: MMC1_SDCD is mux 8 of another pad, not
+ * Table 4-38's mux 0); USB and PCIe boot are out of scope.
+ */
+/* HW-VERIFY(boot): the ROM clears TX_DIS on every pad of its boot interface's "Pin Usage" table (inputs too) and leaves ST_EN, DEBOUNCE_SEL and the deep-sleep and wake fields at their reset values; it sets the pads before it reads the medium, the primary mode's first and the backup mode's only when it goes to the backup; MCU_MDIO0 is set in a backup RGMII boot (BOOTMODE7 0: Table 4-43 gives no link status field, read as PHY scan); TI's "MMC1_CLKB" of Table 4-38 is the MMC1_CLKLB pad (CTRL_MMR0 PADCONFIG64, no ball); TI: TRM SPRUJ52E Tables 4-14 to 4-52 give pull enable, pull direction, driver index, Rx and pinmux only, and name the pins without PADCONFIG numbers; check: on the EVM, a tiboot3.bin whose R5 program prints WKUP_PADCONFIG0-24 (0x4301C000-0x4301C060) before touching any pad, booted from OSPI (and QSPI, SPI, UART, I2C, SD from MMC1): bit 21 clear and bits 20:16 and 3:0 as the table says mean the model is right; the MAIN PADCONFIG64 (0x0011C100) value after an SD boot shows CLKB */
+typedef struct J784S4RomPad {
+    bool wkup;
+    uint8_t pad;
+    uint8_t mux;
+    bool rx;
+} J784S4RomPad;
+
+#define J784S4_PAD_MUXMODE      0xfu
+#define J784S4_PAD_PULLUDEN     (1u << 16)      /* 1: pull disabled */
+#define J784S4_PAD_PULLTYPESEL  (1u << 17)      /* 1: pull up */
+#define J784S4_PAD_RXACTIVE     (1u << 18)
+#define J784S4_PAD_DRV_STR      (3u << 19)
+#define J784S4_PAD_TX_DIS       (1u << 21)
+#define J784S4_PAD_FIRST        0x1c000
+
+/* MCU_OSPI0 CLK, LBCLKO, DQS, D0-D7, CSn0, CSn1 */
+static const J784S4RomPad j784s4_rom_pads_ospi0[] = {
+    { true, 0, 0, false }, { true, 1, 0, false }, { true, 2, 0, true },
+    { true, 3, 0, true }, { true, 4, 0, true }, { true, 5, 0, true },
+    { true, 6, 0, true }, { true, 7, 0, true }, { true, 8, 0, true },
+    { true, 9, 0, true }, { true, 10, 0, true },
+    { true, 11, 0, false }, { true, 12, 0, false },
+};
+/* Table 4-14: MCU_HYPERBUS0 on the same pins, CSn2/CSn3 at mux 2 */
+static const J784S4RomPad j784s4_rom_pads_hyperflash[] = {
+    { true, 0, 1, false }, { true, 1, 1, false }, { true, 2, 1, true },
+    { true, 3, 1, true }, { true, 4, 1, true }, { true, 5, 1, true },
+    { true, 6, 1, true }, { true, 7, 1, true }, { true, 8, 1, true },
+    { true, 9, 1, true }, { true, 10, 1, true },
+    { true, 11, 1, false }, { true, 12, 1, false },
+    { true, 14, 2, true }, { true, 15, 2, true },
+};
+static const J784S4RomPad j784s4_rom_pads_qspi0[] = {
+    { true, 0, 0, false }, { true, 3, 0, true }, { true, 4, 0, true },
+    { true, 5, 0, true }, { true, 6, 0, true },
+    { true, 11, 0, false }, { true, 12, 0, false },
+};
+static const J784S4RomPad j784s4_rom_pads_qspi1[] = {
+    { true, 16, 0, false }, { true, 19, 0, true }, { true, 20, 0, true },
+    { true, 21, 0, true }, { true, 22, 0, true },
+    { true, 23, 0, false }, { true, 24, 0, false },
+};
+static const J784S4RomPad j784s4_rom_pads_spi0[] = {
+    { true, 0, 0, false }, { true, 3, 0, true }, { true, 4, 0, true },
+    { true, 11, 0, false }, { true, 12, 0, false },
+};
+static const J784S4RomPad j784s4_rom_pads_spi1[] = {
+    { true, 16, 0, false }, { true, 19, 0, true }, { true, 20, 0, true },
+    { true, 23, 0, false }, { true, 24, 0, false },
+};
+static const J784S4RomPad j784s4_rom_pads_i2c[] = {
+    { true, 66, 0, true }, { true, 67, 0, true },
+};
+static const J784S4RomPad j784s4_rom_pads_uart0[] = {
+    { true, 60, 0, false }, { true, 61, 0, true },
+};
+static const J784S4RomPad j784s4_rom_pads_uart1[] = {
+    { true, 45, 0, false }, { true, 44, 0, true },
+};
+/* Table 4-44: MCU_RGMII1 at mux 0; MCU_MDIO0 MDIO, MDC */
+static const J784S4RomPad j784s4_rom_pads_rgmii[] = {
+    { true, 26, 0, false }, { true, 27, 0, true }, { true, 28, 0, false },
+    { true, 29, 0, false }, { true, 30, 0, false }, { true, 31, 0, false },
+    { true, 32, 0, false }, { true, 33, 0, true }, { true, 34, 0, true },
+    { true, 35, 0, true }, { true, 36, 0, true }, { true, 37, 0, true },
+};
+static const J784S4RomPad j784s4_rom_pads_mdio[] = {
+    { true, 38, 0, true }, { true, 39, 0, false },
+};
+/* Table 4-45: MCU_RMII1 on the RGMII1 pads at mux 1 */
+static const J784S4RomPad j784s4_rom_pads_rmii[] = {
+    { true, 26, 1, true }, { true, 27, 1, true }, { true, 30, 1, false },
+    { true, 31, 1, false }, { true, 32, 1, false }, { true, 33, 1, true },
+    { true, 36, 1, true }, { true, 37, 1, true },
+};
+/* Table 4-38: DAT0 first (the 1-bit mode's), then DAT1-DAT3 */
+static const J784S4RomPad j784s4_rom_pads_mmc1[] = {
+    { false, 63, 0, true }, { false, 64, 0, true }, { false, 65, 0, true },
+    { false, 66, 0, true },
+    { false, 62, 0, true }, { false, 61, 0, true }, { false, 60, 0, true },
+};
+
+/* pull direction: Up, Down, or n/a (left) */
+enum { J784S4_ROM_PULL_NA, J784S4_ROM_PULL_UP, J784S4_ROM_PULL_DOWN };
+
+static void j784s4_evm_rom_pad_set(J784S4EvmMachineState *s,
+                                   const J784S4RomPad *p, int pull)
+{
+    TIK3CtrlMmrState *mmr = p->wkup ? &s->soc.wkup_ctrlmmr :
+                                      TI_K3_CTRLMMR(s->soc.main_ctrlmmr);
+    hwaddr off = J784S4_PAD_FIRST + 4 * p->pad;
+    uint32_t mask = J784S4_PAD_MUXMODE | J784S4_PAD_PULLUDEN |
+                    J784S4_PAD_RXACTIVE | J784S4_PAD_DRV_STR |
+                    J784S4_PAD_TX_DIS;
+    uint32_t v = p->mux | J784S4_PAD_PULLUDEN |
+                 (p->rx ? J784S4_PAD_RXACTIVE : 0);
+
+    if (pull != J784S4_ROM_PULL_NA) {
+        mask |= J784S4_PAD_PULLTYPESEL;
+        v |= pull == J784S4_ROM_PULL_UP ? J784S4_PAD_PULLTYPESEL : 0;
+    }
+    if (!ti_k3_ctrlmmr_rw_force(mmr, off, v, mask) ||
+        !ti_k3_ctrlmmr_rw_get(mmr, off, &v)) {
+        return;
+    }
+    /* the pad model: a GPIO pad muxed away, as on a guest's write */
+    ti_j784s4_pad_written(&s->soc, p->wkup, off, v);
+}
+
+static void j784s4_evm_rom_pads_set(J784S4EvmMachineState *s,
+                                    const J784S4RomPad *t, size_t n,
+                                    int pull)
+{
+    for (size_t i = 0; i < n; i++) {
+        j784s4_evm_rom_pad_set(s, &t[i], pull);
+    }
+}
+
+/* The pads of @mode, its config pins @pins in BOOTMODE 6:4's places */
+static void j784s4_evm_rom_mode_pads(J784S4EvmMachineState *s,
+                                     const char *mode, uint32_t pins)
+{
+    const J784S4RomPad *t = NULL;
+    size_t n = 0;
+    int pull = J784S4_ROM_PULL_UP;
+
+#define J784S4_ROM_PADS(a) (t = (a), n = ARRAY_SIZE(a))
+    if (!strcmp(mode, "ospi") || !strcmp(mode, "xspi") ||
+        !strcmp(mode, "serial-nand")) {
+        J784S4_ROM_PADS(j784s4_rom_pads_ospi0);
+    } else if (!strcmp(mode, "fast-xspi")) {
+        J784S4_ROM_PADS(j784s4_rom_pads_ospi0);
+        pull = J784S4_ROM_PULL_NA;              /* Table 4-34: n/a */
+    } else if (!strcmp(mode, "hyperflash")) {
+        J784S4_ROM_PADS(j784s4_rom_pads_hyperflash);
+    } else if (!strcmp(mode, "qspi")) {
+        if (pins & BIT(6)) {
+            J784S4_ROM_PADS(j784s4_rom_pads_qspi0);
+        } else {
+            J784S4_ROM_PADS(j784s4_rom_pads_qspi1);
+        }
+    } else if (!strcmp(mode, "spi")) {
+        if (pins & BIT(6)) {
+            J784S4_ROM_PADS(j784s4_rom_pads_spi1);
+        } else {
+            J784S4_ROM_PADS(j784s4_rom_pads_spi0);
+        }
+    } else if (!strcmp(mode, "i2c")) {
+        J784S4_ROM_PADS(j784s4_rom_pads_i2c);
+    } else if (!strcmp(mode, "uart")) {
+        if (pins & BIT(4)) {
+            J784S4_ROM_PADS(j784s4_rom_pads_uart1);
+        } else {
+            J784S4_ROM_PADS(j784s4_rom_pads_uart0);
+        }
+    } else if (!strcmp(mode, "mmc-sd") && (pins & BIT(6))) {
+        J784S4_ROM_PADS(j784s4_rom_pads_mmc1);
+        if (pins & BIT(5)) {
+            n = 4;                              /* 1-bit: DAT0 only */
+        }
+    } else if (!strcmp(mode, "ethernet-rgmii")) {
+        J784S4_ROM_PADS(j784s4_rom_pads_rgmii);
+        pull = J784S4_ROM_PULL_DOWN;
+        if (!(pins & BIT(4))) {                 /* MDIO PHY scan */
+            j784s4_evm_rom_pads_set(s, j784s4_rom_pads_mdio,
+                                    ARRAY_SIZE(j784s4_rom_pads_mdio),
+                                    J784S4_ROM_PULL_UP);
+        }
+    } else if (!strcmp(mode, "ethernet-rmii")) {
+        J784S4_ROM_PADS(j784s4_rom_pads_rmii);
+        pull = J784S4_ROM_PULL_DOWN;
+        j784s4_evm_rom_pads_set(s, j784s4_rom_pads_mdio,
+                                ARRAY_SIZE(j784s4_rom_pads_mdio),
+                                J784S4_ROM_PULL_UP);
+    }
+#undef J784S4_ROM_PADS
+    j784s4_evm_rom_pads_set(s, t, n, pull);
+}
+
+/*
+ * The primary mode's pads, then the backup's when it booted. The backup's
+ * one config pin, BOOTMODE7 (TRM SPRUJ52E 4.3.2.4 Table 4-11), is the
+ * field each mode's table names: SPI and MMC/SD the port (Tables 4-22,
+ * 4-37, "6 (7)"), UART the port (Table 4-50, "4 (7)"), Ethernet the
+ * interface (Table 4-43: 0 RGMII with internal Tx delay, 1 RMII with
+ * external clock); the other fields read 0. MCU Only = 1: Table 4-6's
+ * fixed backup, config pins 0.
+ */
+static void j784s4_evm_rom_pads(J784S4EvmMachineState *s)
+{
+    uint32_t main = s->soc.main_bootmode;
+    uint32_t pins = s->soc.mcu_bootmode & BIT(6) ? 0 : main;
+    bool b7 = !(s->soc.mcu_bootmode & BIT(6)) && (main & BIT(7));
+    const char *primary, *backup;
+
+    j784s4_evm_boot_decode(s->soc.mcu_bootmode, main, &primary, &backup);
+    j784s4_evm_rom_mode_pads(s, primary, pins);
+    if (!s->rom_backup_booted) {
+        return;
+    }
+    pins = 0;
+    if (!strcmp(backup, "spi") || !strcmp(backup, "mmc-sd")) {
+        pins = b7 ? BIT(6) : 0;
+    } else if (!strcmp(backup, "uart")) {
+        pins = b7 ? BIT(4) : 0;
+    } else if (!strcmp(backup, "ethernet")) {
+        backup = b7 ? "ethernet-rmii" : "ethernet-rgmii";
+    }
+    j784s4_evm_rom_mode_pads(s, backup, pins);
+}
+
+/*
  * The devices' reset, then the SoC's hold while the VTM's maximum
- * temperature alert is high (ti_j784s4_reset_end()). After an OSPI boot
- * the ROM sets MCU_OSPI0 up again once the controller is reset: here,
- * not in a qemu_register_reset() handler, which runs before the system
- * bus's devices (registered after machine init) and whose writes the
- * controller's reset would undo.
+ * temperature alert is high (ti_j784s4_reset_end()). After an OSPI, QSPI,
+ * SPI or xSPI boot the ROM sets MCU_OSPI0/1 up again once the controller
+ * is reset: here, not in a qemu_register_reset() handler, which runs
+ * before the system bus's devices (registered after machine init) and
+ * whose writes the controller's reset would undo.
  */
 static void j784s4_evm_machine_reset(MachineState *machine, ResetType type)
 {
@@ -4901,6 +5680,9 @@ static void j784s4_evm_machine_reset(MachineState *machine, ResetType type)
     qemu_devices_reset(type);
     if (s->rom_ospi_again) {
         j784s4_evm_rom_ospi_setup(s);
+    }
+    if (s->rom_pads) {
+        j784s4_evm_rom_pads(s);
     }
     ti_j784s4_reset_end(&s->soc);
 }
@@ -4946,6 +5728,30 @@ static void j784s4_evm_machine_class_init(ObjectClass *oc, const void *data)
                                   j784s4_evm_set_ospi1_flash);
     object_class_property_set_description(oc, "ospi1-flash",
         "m25p80 flash model on ospi1 chip select 0 (default mt25qu512a)");
+    object_class_property_add_str(oc, "ospi0-cs1-flash",
+                                  j784s4_evm_get_ospi0_cs1_flash,
+                                  j784s4_evm_set_ospi0_cs1_flash);
+    object_class_property_set_description(oc, "ospi0-cs1-flash",
+        "m25p80 flash model on ospi0 chip select 1 (default none; "
+        "-drive if=mtd,index=2)");
+    object_class_property_add_str(oc, "ospi0-cs2-flash",
+                                  j784s4_evm_get_ospi0_cs2_flash,
+                                  j784s4_evm_set_ospi0_cs2_flash);
+    object_class_property_set_description(oc, "ospi0-cs2-flash",
+        "m25p80 flash model on ospi0 chip select 2 (default none; "
+        "-drive if=mtd,index=3)");
+    object_class_property_add_str(oc, "ospi0-cs3-flash",
+                                  j784s4_evm_get_ospi0_cs3_flash,
+                                  j784s4_evm_set_ospi0_cs3_flash);
+    object_class_property_set_description(oc, "ospi0-cs3-flash",
+        "m25p80 flash model on ospi0 chip select 3 (default none; "
+        "-drive if=mtd,index=4)");
+    object_class_property_add_str(oc, "ospi1-cs1-flash",
+                                  j784s4_evm_get_ospi1_cs1_flash,
+                                  j784s4_evm_set_ospi1_cs1_flash);
+    object_class_property_set_description(oc, "ospi1-cs1-flash",
+        "m25p80 flash model on ospi1 chip select 1 (default none; "
+        "-drive if=mtd,index=5)");
     object_class_property_add_str(oc, "ddr-layout",
                                   j784s4_evm_get_ddr_layout,
                                   j784s4_evm_set_ddr_layout);
@@ -5375,6 +6181,9 @@ static void j784s4_evm_instance_finalize(Object *obj)
 
     for (int i = 0; i < TI_J784S4_OSPI_NUM; i++) {
         g_free(s->ospi_flash[i]);
+        for (int cs = 0; cs < ARRAY_SIZE(s->ospi_cs_flash[i]); cs++) {
+            g_free(s->ospi_cs_flash[i][cs]);
+        }
     }
     for (int c = 0; c < TI_J784S4_CPSW_NUM; c++) {
         for (int n = 0; n < TI_J784S4_CPSW9G_PORTS; n++) {

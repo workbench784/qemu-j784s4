@@ -1006,6 +1006,7 @@ struct TIDmscState {
      * the secure-rx-threads lists for these clients.
      */
     uint32_t hfosc0_hz;     /* "hfosc0-hz": PLL reference; 0: the SoC's */
+    uint32_t hfosc1_hz;     /* "hfosc1-hz": the board's HFOSC1; 0: none */
     /*
      * HFOSC0 has stopped toggling (the SoC's "hfosc0-stopped", a board
      * fault): the PLLs on it lose their reference; the MCU PLLs move to
@@ -1121,6 +1122,9 @@ struct TIDmscState {
     void (*clk_reg_write)(void *opaque, unsigned int dom, hwaddr offset,
                           uint32_t value, uint32_t mask);
     void *clk_reg_opaque;
+    /* Called when BOARD_CONFIG_PM is received (NULL: none) */
+    void (*pm_bcfg_hook)(void *opaque);
+    void *pm_bcfg_opaque;
     int *clk_link_idx;        /* clock table index of each engine link */
     uint32_t vm_num_clk_outs;
     /* Lengths of the arrays above, for the vmstate (SoC data, fixed). */
@@ -1477,6 +1481,13 @@ void ti_dmsc_set_pscs(TIDmscState *s, TIK3PscState *const psc[3],
 /* The DMSC itself is moving a PSC (an "lpsc-on" edge is its own echo) */
 bool ti_dmsc_psc_driving(TIDmscState *s);
 
+/*
+ * @fn runs when a PM board configuration (BOARD_CONFIG_PM) is received:
+ * the SoC re-initialises the PLLs TI's firmware sets up at that point.
+ */
+void ti_dmsc_set_pm_bcfg_hook(TIDmscState *s, void (*fn)(void *opaque),
+                              void *opaque);
+
 void ti_dmsc_set_clk_regs(TIDmscState *s,
                           uint32_t (*read)(void *opaque, unsigned int dom,
                                            unsigned int slot, hwaddr offset),
@@ -1492,6 +1503,7 @@ void ti_dmsc_clk_regs_changed(TIDmscState *s);
 struct TIDmscClkNode;
 uint64_t ti_dmsc_clk_node_rate(TIDmscState *s, const struct TIDmscClkNode *n);
 uint64_t ti_dmsc_hfosc0_rate(TIDmscState *s);
+uint64_t ti_dmsc_hfosc1_rate(TIDmscState *s);
 /*
  * HFOSC0 stops (@stopped) or toggles again; the caller re-evaluates the
  * engine (ti_dmsc_clk_regs_changed()).
@@ -1537,6 +1549,11 @@ void ti_dmsc_next_reset_warm(TIDmscState *s);
 void ti_dmsc_next_reset_cold(TIDmscState *s);
 void ti_dmsc_set_soc_uid(TIDmscState *s, const uint8_t uid[32]);
 bool ti_dmsc_dev_is_main(const TIDmscState *s, uint16_t id);
+/*
+ * 1: every LPSC of device @id is reset-isolated (MDCTL.RESETISO) in the
+ * PSCs as they stand: a MAIN warm reset left it alone (ti-k3-psc.c)
+ */
+bool ti_dmsc_dev_reset_isolated(TIDmscState *s, uint16_t id);
 
 /* @fn does TISCI SYS_RESET's reset instead of qemu_system_reset_request(). */
 void ti_dmsc_set_sys_reset(TIDmscState *s, void (*fn)(void *opaque),

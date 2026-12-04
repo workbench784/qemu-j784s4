@@ -37,6 +37,7 @@
 #define NU_CONTROL      0x20004
 #define   NU_CTL_VLAN_AWARE     (1u << 1)
 #define   NU_CTL_P0_ENABLE      (1u << 2)
+#define   NU_CTL_P0_RX_PAD      (1u << 14)
 #define   NU_CTL_P0_TX_CRC_REMOVE (1u << 13)
 #define NU_STAT_PORT_EN 0x20014
 #define P0(off)         (0x21000 + (off))
@@ -240,7 +241,8 @@ static void h_up(H *h, int nfdq)
     h->qts = qtest_init(cmd->str);
     close(sv[1]);
 
-    cwr(h, NU_CONTROL, NU_CTL_P0_ENABLE | NU_CTL_P0_TX_CRC_REMOVE);
+    cwr(h, NU_CONTROL, NU_CTL_P0_ENABLE | NU_CTL_P0_RX_PAD |
+        NU_CTL_P0_TX_CRC_REMOVE);
     cwr(h, NU_STAT_PORT_EN, 0x1ff);
     cwr(h, P1(PN_MAC_CONTROL), MAC_UP);
     cwr(h, ALE(ALE_CONTROL), ALE_CLEAR_TABLE);
@@ -390,7 +392,8 @@ static void test_host_pcp(void)
      * (CPSW9G VLAN entry: members 8:0, unregistered flood 20:12,
      * registered flood 44:36, VLAN_ID 59:48, type 61:60 = 2)
      */
-    cwr(&h, NU_CONTROL, NU_CTL_P0_ENABLE | NU_CTL_P0_TX_CRC_REMOVE |
+    cwr(&h, NU_CONTROL, NU_CTL_P0_ENABLE | NU_CTL_P0_RX_PAD |
+        NU_CTL_P0_TX_CRC_REMOVE |
         NU_CTL_VLAN_AWARE);
     cwr(&h, ALE(ALE_CONTROL), ALE_ENABLE | ALE_VLAN_AWARE);
     cwr(&h, ALE(ALE_TBLW0), 0x3 | (0x3 << 12));
@@ -419,9 +422,104 @@ static void test_host_pcp(void)
     h_end(&h);
 }
 
+/*
+ * Host port 0 egress, VLAN-aware (TRM 12.2.2.3.6.2.1 process (4)): a tag
+ * is removed when the VLAN entry's force-untagged mask names port 0 (CPSW9G
+ * VLAN entry bits 32:24, port 0 = bit 24); with the mask clear the tag is
+ * kept. An untagged frame reaches the host untagged: no tag is added
+ * (the model's reading, HW-VERIFY(cpsw) in hw/net/ti-k3-cpsw.c).
+ */
+static void test_host_untag(void)
+{
+    H h;
+    uint8_t f[64], b[RXBUFLEN];
+    int n;
+
+    h_up(&h, 4);
+    cwr(&h, NU_CONTROL, NU_CTL_P0_ENABLE | NU_CTL_P0_RX_PAD |
+        NU_CTL_P0_TX_CRC_REMOVE | NU_CTL_VLAN_AWARE);
+    cwr(&h, ALE(ALE_CONTROL), ALE_ENABLE | ALE_VLAN_AWARE);
+    cwr(&h, P1(PN_PORT_VLAN), 100);
+    /* VLAN 100: ports 0 and 1, both floods, port 0 forced untagged */
+    cwr(&h, ALE(ALE_TBLW0), 0x3 | (0x3 << 12) | (1u << 24));
+    cwr(&h, ALE(ALE_TBLW1), (2u << 28) | (100u << 16) | (0x3 << 4));
+    cwr(&h, ALE(ALE_TBLW2), 0);
+    cwr(&h, ALE(ALE_TBLCTL), TBLCTL_WRITE | 0);
+
+    /* tagged VID 100: the tag is removed, the rest as sent */
+    bcast_tagged(f, 2, 100);
+    sock_send(&h, f, 64);
+    n = host_rx(&h, b, sizeof(b));
+    g_assert_cmpint(n, >=, 60);
+    g_assert_cmpmem(b, 12, f, 12);
+    g_assert_cmphex(lduw_be_p(b + 12), ==, 0x88b5);
+    g_assert_cmpmem(b + 14, 46, f + 18, 46);
+    g_assert_cmpuint(ring_occ(&h, R_RX), ==, 0);
+
+    /* untagged (port VLAN 100): reaches the host untagged, as sent */
+    memcpy(b, f, 12);
+    stw_be_p(b + 12, 0x88b5);
+    memcpy(b + 14, f + 18, 46);
+    memcpy(f, b, 60);
+    memset(f + 60, 0x5a, 4);
+    sock_send(&h, f, 64);
+    n = host_rx(&h, b, sizeof(b));
+    g_assert_cmpint(n, ==, 64);
+    g_assert_cmpmem(b, 64, f, 64);
+    g_assert_cmpuint(ring_occ(&h, R_RX), ==, 0);
+
+    /* force-untagged mask clear: the tag is kept */
+    cwr(&h, ALE(ALE_TBLW0), 0x3 | (0x3 << 12));
+    cwr(&h, ALE(ALE_TBLW1), (2u << 28) | (100u << 16) | (0x3 << 4));
+    cwr(&h, ALE(ALE_TBLW2), 0);
+    cwr(&h, ALE(ALE_TBLCTL), TBLCTL_WRITE | 0);
+    bcast_tagged(f, 2, 100);
+    expect_host_pcp(&h, f, 2);
+    h_end(&h);
+}
+
+/*
+ * MDIO_CONTROL INT_TEST_ENABLE (bit 17, sheet 71): while set, software
+ * sets USERINTRAW / LINKINTRAW bits by writing 1 (the model's reading,
+ * HW-VERIFY(cpsw)); clear again, a written 1 clears them
+ */
+#define MDIO(off)       (0xF00 + (off))
+static void test_mdio_int_test(void)
+{
+    H h;
+
+    h_up(&h, 4);
+    g_assert_cmphex(crd(&h, MDIO(0x20)), ==, 0);
+    cwr(&h, MDIO(0x04), (1u << 30) | (1u << 17) | 0xff);
+    g_assert_cmphex(crd(&h, MDIO(0x04)) & (1u << 17), ==, 1u << 17);
+    cwr(&h, MDIO(0x20), 0x3);
+    g_assert_cmphex(crd(&h, MDIO(0x20)), ==, 0x3);
+    g_assert_cmphex(crd(&h, MDIO(0x24)), ==, 0);    /* masked off */
+    cwr(&h, MDIO(0x28), 0x1);                       /* unmask channel 0 */
+    g_assert_cmphex(crd(&h, MDIO(0x24)), ==, 0x1);
+    cwr(&h, MDIO(0x10), 0x1);
+    g_assert_cmphex(crd(&h, MDIO(0x10)) & 1, ==, 1);
+    /* a written 0 changes nothing */
+    cwr(&h, MDIO(0x20), 0);
+    g_assert_cmphex(crd(&h, MDIO(0x20)), ==, 0x3);
+    /* enable clear: write 1 to clear */
+    cwr(&h, MDIO(0x04), (1u << 30) | 0xff);
+    cwr(&h, MDIO(0x20), 0x3);
+    cwr(&h, MDIO(0x10), 0x1);
+    g_assert_cmphex(crd(&h, MDIO(0x20)), ==, 0);
+    g_assert_cmphex(crd(&h, MDIO(0x24)), ==, 0);
+    g_assert_cmphex(crd(&h, MDIO(0x10)) & 1, ==, 0);
+    /* enable clear: a written 1 does not set a clear bit */
+    cwr(&h, MDIO(0x20), 0x1);
+    g_assert_cmphex(crd(&h, MDIO(0x20)), ==, 0);
+    h_end(&h);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("/j784s4-cpsw0-avb/host-pcp", test_host_pcp);
+    qtest_add_func("/j784s4-cpsw0-avb/host-untag", test_host_untag);
+    qtest_add_func("/j784s4-cpsw0-avb/mdio-int-test", test_mdio_int_test);
     return g_test_run();
 }

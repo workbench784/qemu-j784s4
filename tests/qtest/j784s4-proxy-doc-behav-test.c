@@ -297,6 +297,95 @@ static void test_proxy_perm_inherit(void)
     stop();
 }
 
+/*
+ * TRM 10.2.4.2.2.4-8: the ring memory access of a push keeps the pusher's
+ * command attributes (Priv-ID, secure, privilege); only address and Route
+ * ID are replaced. The ring's ISC region (workbook RINGACC0_ISC
+ * RING_CONTROL_j: ENABLE 3:0 0xA, PRIV_ID 15:8, PASS 21, PRIV 25:24,
+ * NOPRIV 27:26) replaces them when enabled. The ring lives in NAVSS0
+ * MSRAM (0x30000000), behind firewall 4161 region 0, which lets only
+ * Priv-ID 1 non-secure supervisor write; firewall 4128 lets Priv-ID 1
+ * supervisor and user reach the ring's FIFO window.
+ */
+#define MSRAM_RING      0x30008000ULL
+#define RA_ISC          0x45870000ULL       /* + 0x20 * ring */
+
+static void push8(int p, uint32_t v)
+{
+    wr(px_data(p, 8, 0), v);
+    wr(px_data(p, 8, 1), v + 1);
+}
+
+static void test_ring_mem_creds(void)
+{
+    const int p = 32, es8 = 1;
+    const uint64_t tail = RING_FIFO + 0x1000ULL * RING + 0x3f8;
+    const uint64_t isc = RA_ISC + 0x20ULL * RING;
+    int k;
+
+    start();
+    for (k = 0; k < 16; k++) {
+        wr(MSRAM_RING + 4 * k, 0);
+    }
+    ring_setup(RING, MSRAM_RING, QM_MSG, es8, 8);
+    /* 4128 channel RING: Priv-ID 1, NS supervisor and user read/write */
+    wr(FW_REG(4128, RING, 1), 0x013300);
+    wr(FW_REG(4128, RING, 2), 0);
+    wr(FW_REG(4128, RING, 3), 0);
+    wr(FW_REG(4128, RING, 0), 0x20a);
+    /* 4161 region 0 (MSRAM0, START/END at reset): Priv-ID 1 NS sup R/W */
+    wr(FW_REG(4161, 0, 1), 0x010300);
+    wr(FW_REG(4161, 0, 2), 0);
+    wr(FW_REG(4161, 0, 3), 0);
+    wr(FW_REG(4161, 0, 0), 0x20a);
+    px_ctl(p, RING, MODE_TAIL, es8);
+
+    /* 1: host 1 supervisor: the ring memory write is its own, it lands */
+    as_host(1, false);
+    push8(p, 0x1110);
+    /* 2: host 1 user: the same push, refused at the MSRAM firewall */
+    as_host(1, true);
+    push8(p, 0x2220);
+    /* 3: ISC PRIV bit 0 set (PRIV_ID 1): the user's push is privileged */
+    as_qtest();
+    wr(isc, 1u << 24 | 1u << 8 | 0xa);
+    as_host(1, true);
+    push8(p, 0x3330);
+    /* 4: ISC PRIV_ID 5 replaces the supervisor's Priv-ID 1: refused */
+    as_qtest();
+    wr(isc, 1u << 24 | 5u << 8 | 0xa);
+    as_host(1, false);
+    push8(p, 0x4440);
+    /* 5: PASS keeps Priv-ID 1: lands */
+    as_qtest();
+    wr(isc, 1u << 21 | 5u << 8 | 0xa);
+    as_host(1, false);
+    push8(p, 0x5550);
+    /* 6: NOPRIV bit 0 clears the supervisor's privilege: refused */
+    as_qtest();
+    wr(isc, 1u << 26 | 1u << 21 | 0xa);
+    as_host(1, false);
+    push8(p, 0x6660);
+    /* 7: ISC disabled, host 1 supervisor straight to the FIFO window */
+    as_qtest();
+    wr(isc, 0);
+    as_host(1, false);
+    qtest_writeq(qts, tail, 0x777100007770ULL);
+    as_qtest();
+
+    g_assert_cmpuint(ring_occ(RING), ==, 7);
+    g_assert_cmphex(rd(MSRAM_RING + 0), ==, 0x1110);
+    g_assert_cmphex(rd(MSRAM_RING + 4), ==, 0x1111);
+    g_assert_cmphex(rd(MSRAM_RING + 8), ==, 0);
+    g_assert_cmphex(rd(MSRAM_RING + 16), ==, 0x3330);
+    g_assert_cmphex(rd(MSRAM_RING + 24), ==, 0);
+    g_assert_cmphex(rd(MSRAM_RING + 32), ==, 0x5550);
+    g_assert_cmphex(rd(MSRAM_RING + 40), ==, 0);
+    g_assert_cmphex(rd(MSRAM_RING + 48), ==, 0x7770);
+    g_assert_cmphex(rd(MSRAM_RING + 52), ==, 0x7771);
+    stop();
+}
+
 /* ====================================================================
  * 10.2.6 Secure proxy
  * ==================================================================== */
@@ -458,6 +547,8 @@ int main(int argc, char **argv)
                    test_proxy_peek_write_ignored);
     qtest_add_func("/j784s4-proxy-doc-behav/proxy/perm-inherit",
                    test_proxy_perm_inherit);
+    qtest_add_func("/j784s4-proxy-doc-behav/ring/mem-creds",
+                   test_ring_mem_creds);
     qtest_add_func("/j784s4-proxy-doc-behav/secproxy/error-clear-idle",
                    test_sp_error_clear_idle);
     qtest_add_func("/j784s4-proxy-doc-behav/secproxy/error-per-thread",

@@ -472,6 +472,64 @@ static void test_peer(void)
  * TEARDOWN: answered at once, the tchan torn down; unpaired: dropped,
  * the tchan stays enabled.
  */
+static void tx_settle(QTestState *q);
+
+/*
+ * TCHAN_TCFG TX_TDTYPE (bit 9, sheet 165): 0, a graceful teardown of an
+ * idle tchan completes at once, its CSI_TX_IF thread left enabled; 1,
+ * the completion waits for the thread's answer: answered at once while
+ * the thread's PEER8 ENABLE is set (ENABLE then reads 0); with the
+ * thread not enabled the tchan stays at TDOWN | EN, no TDOWN_COMPLETE,
+ * until the thread is enabled.  A forced teardown does not wait.
+ */
+static void test_tx_tdtype(void)
+{
+    QTestState *q = start();
+    uint64_t tc = bq_addr(C_BASE, BQ_TCHAN, 7, 0);
+    uint64_t t7 = bq_addr(C_BASE, BQ_TCHANRT, 7, 0);
+    uint64_t rr7 = bq_addr(C_BASE, BQ_RINGRT, 7, 0);
+
+    qtest_writel(q, tc + TCH_THREAD, 0xc907);
+    /* TX_TDTYPE 0: at once, the thread stays enabled */
+    qtest_writel(q, t7 + RT_PEER8, BIT(31));
+    qtest_writel(q, t7 + RT_CTL, CTL_EN);
+    qtest_writel(q, t7 + RT_CTL, CTL_EN | CTL_TDOWN);
+    g_assert_cmphex(qtest_readl(q, t7 + RT_CTL), ==, CTL_TDOWN);
+    g_assert_cmphex(qtest_readl(q, rr7 + RR_ROCC), ==, BIT(31));
+    g_assert_cmphex(qtest_readl(q, t7 + RT_PEER8), ==, BIT(31));
+    qtest_writel(q, rr7 + RR_RDB, BIT(31));
+
+    /* TX_TDTYPE 1, thread enabled: answered, its ENABLE cleared */
+    qtest_writel(q, tc + TCH_TCFG, 0x000a0400 | BIT(9));
+    g_assert_cmphex(qtest_readl(q, tc + TCH_TCFG), ==, 0x000a0600);
+    qtest_writel(q, t7 + RT_CTL, CTL_EN);
+    qtest_writel(q, t7 + RT_CTL, CTL_EN | CTL_TDOWN);
+    g_assert_cmphex(qtest_readl(q, t7 + RT_CTL), ==, CTL_TDOWN);
+    g_assert_cmphex(qtest_readl(q, rr7 + RR_ROCC), ==, BIT(31));
+    g_assert_cmphex(qtest_readl(q, t7 + RT_PEER8), ==, 0);
+    qtest_writel(q, rr7 + RR_RDB, BIT(31));
+
+    /* TX_TDTYPE 1, thread not enabled: pending until it is */
+    qtest_writel(q, t7 + RT_CTL, CTL_EN);
+    qtest_writel(q, t7 + RT_CTL, CTL_EN | CTL_TDOWN);
+    tx_settle(q);
+    g_assert_cmphex(qtest_readl(q, t7 + RT_CTL), ==, CTL_EN | CTL_TDOWN);
+    g_assert_cmphex(qtest_readl(q, rr7 + RR_ROCC), ==, 0);
+    qtest_writel(q, t7 + RT_PEER8, BIT(31));
+    tx_settle(q);
+    g_assert_cmphex(qtest_readl(q, t7 + RT_CTL), ==, CTL_TDOWN);
+    g_assert_cmphex(qtest_readl(q, rr7 + RR_ROCC), ==, BIT(31));
+    g_assert_cmphex(qtest_readl(q, t7 + RT_PEER8), ==, 0);
+    qtest_writel(q, rr7 + RR_RDB, BIT(31));
+
+    /* a forced teardown does not wait for the thread */
+    qtest_writel(q, t7 + RT_CTL, CTL_EN);
+    qtest_writel(q, t7 + RT_CTL, CTL_EN | CTL_TDOWN | CTL_FTDOWN);
+    g_assert_cmphex(qtest_readl(q, t7 + RT_CTL), ==, CTL_TDOWN);
+    g_assert_cmphex(qtest_readl(q, rr7 + RR_ROCC), ==, BIT(31));
+    qtest_quit(q);
+}
+
 static void test_tx_peer(void)
 {
     QTestState *q = start();
@@ -604,6 +662,50 @@ static void tx_settle(QTestState *q)
  *  - a graceful teardown with a descriptor held (waiting for its
  *    trigger) completes after it; a forced one returns it unfinished.
  */
+/*
+ * TCHAN_TCFG TX_NOTDPKT (bit 8, sheet 165) suppresses the teardown
+ * packet to the CSI_TX_IF thread.  With TX_TDTYPE 1 the thread then
+ * never answers: a graceful teardown stays at TDOWN | EN, no
+ * TDOWN_COMPLETE, the thread left enabled, until a forced teardown.
+ * With TX_TDTYPE 0 the teardown completes at once as before.
+ */
+static void test_tx_notdpkt(void)
+{
+    QTestState *q = start();
+    uint64_t tc = bq_addr(C_BASE, BQ_TCHAN, 7, 0);
+    uint64_t t7 = bq_addr(C_BASE, BQ_TCHANRT, 7, 0);
+    uint64_t rr7 = bq_addr(C_BASE, BQ_RINGRT, 7, 0);
+
+    qtest_writel(q, tc + TCH_THREAD, 0xc907);
+    qtest_writel(q, t7 + RT_PEER8, BIT(31));
+
+    /* TX_TDTYPE 0, TX_NOTDPKT 1: at once */
+    qtest_writel(q, tc + TCH_TCFG, 0x000a0400 | BIT(8));
+    g_assert_cmphex(qtest_readl(q, tc + TCH_TCFG), ==, 0x000a0500);
+    qtest_writel(q, t7 + RT_CTL, CTL_EN);
+    qtest_writel(q, t7 + RT_CTL, CTL_EN | CTL_TDOWN);
+    g_assert_cmphex(qtest_readl(q, t7 + RT_CTL), ==, CTL_TDOWN);
+    g_assert_cmphex(qtest_readl(q, rr7 + RR_ROCC), ==, BIT(31));
+    qtest_writel(q, rr7 + RR_RDB, BIT(31));
+
+    /* TX_TDTYPE 1, TX_NOTDPKT 1, thread enabled: no answer */
+    qtest_writel(q, tc + TCH_TCFG, 0x000a0400 | BIT(9) | BIT(8));
+    g_assert_cmphex(qtest_readl(q, tc + TCH_TCFG), ==, 0x000a0700);
+    qtest_writel(q, t7 + RT_CTL, CTL_EN);
+    qtest_writel(q, t7 + RT_CTL, CTL_EN | CTL_TDOWN);
+    tx_settle(q);
+    g_assert_cmphex(qtest_readl(q, t7 + RT_CTL), ==, CTL_EN | CTL_TDOWN);
+    g_assert_cmphex(qtest_readl(q, rr7 + RR_ROCC), ==, 0);
+    g_assert_cmphex(qtest_readl(q, t7 + RT_PEER8), ==, BIT(31));
+
+    /* a forced teardown ends it */
+    qtest_writel(q, t7 + RT_CTL, CTL_EN | CTL_TDOWN | CTL_FTDOWN);
+    g_assert_cmphex(qtest_readl(q, t7 + RT_CTL), ==, CTL_TDOWN);
+    g_assert_cmphex(qtest_readl(q, rr7 + RR_ROCC), ==, BIT(31));
+    g_assert_cmphex(qtest_readl(q, t7 + RT_PEER8), ==, BIT(31));
+    qtest_quit(q);
+}
+
 static void test_tx_run(void)
 {
     QTestState *q = start();
@@ -728,6 +830,61 @@ static void test_tx_run(void)
     /* the teardown resets the counters (10.1.3.27): /tdown-counters */
     g_assert_cmphex(qtest_readl(q, rt + RT_PCNT), ==, 0);
 #undef TX_PUSH
+    qtest_quit(q);
+}
+
+/*
+ * TCFG TX_PAUSE_ON_ERR (sheet 165: "Channel will pause and wait for SW
+ * to investigate and un-pause the channel"; TRM Table 10-97: pause
+ * selectable, just that TR) inside a descriptor: tchan 6's two-TR
+ * descriptor, TR 0 ICNT0 0: response 03h, TX_ERROR and PAUSE set, the
+ * channel stops after TR 0 (TR 1 unrun, no bytes, the descriptor held:
+ * STATUS0 BUSY, ROCC 0); CTL written without PAUSE: TR 1 runs (64
+ * bytes, response 0) and the descriptor completes.
+ */
+static void test_tx_pause_tr(void)
+{
+    QTestState *q = start();
+    uint64_t tc = bq_addr(C_BASE, BQ_TCHAN, 6, 0);
+    uint64_t rt = bq_addr(C_BASE, BQ_TCHANRT, 6, 0);
+    uint64_t rr = bq_addr(C_BASE, BQ_RINGRT, 6, 0);
+    uint64_t ring = DDR + 0x1000, d = DDR + 0x2000, src = DDR + 0x10000;
+
+    qtest_writel(q, bq_addr(C_BASE, BQ_RING, 6, RING_BA_LO), (uint32_t)ring);
+    qtest_writel(q, bq_addr(C_BASE, BQ_RING, 6, RING_SIZE), 8);
+    qtest_writel(q, tc + TCH_THREAD, 0xc906);
+    qtest_writel(q, tc + TCH_TCFG, BIT(31));            /* PAUSE_ON_ERR */
+
+    tx_desc(q, d, 1, 0, 1, src);                        /* TR 0: ICNT0 0 */
+    qtest_writel(q, d, (3U << 30) | 1);                 /* two TRs */
+    qtest_writel(q, d + 0x40, 1);                       /* TR 1: type 1 */
+    qtest_writew(q, d + 0x44, 64);
+    qtest_writew(q, d + 0x46, 1);
+    qtest_writeq(q, d + 0x48, src);
+    qtest_writel(q, d + 0x50, 64);
+    qtest_writel(q, d + 0x60, 0xffffffff);              /* responses */
+    qtest_writel(q, d + 0x64, 0xffffffff);
+    qtest_writel(q, rt + RT_PEER8, BIT(31));
+    qtest_writel(q, rt + RT_CTL, CTL_EN);
+    qtest_writeq(q, ring, d);
+    qtest_writel(q, rr + RR_FDB, 1);
+    tx_wait(q, rt + RT_CTL, CTL_EN | CTL_PAUSE | 1);
+    tx_settle(q);
+    g_assert_cmphex(qtest_readl(q, d + 0x60), ==, 0x03);
+    g_assert_cmphex(qtest_readl(q, d + 0x64), ==, 0xffffffff);
+    g_assert_cmphex(qtest_readl(q, rt + RT_BCNT), ==, 0);
+    g_assert_cmphex(qtest_readl(q, rt + RT_PCNT), ==, 0);
+    g_assert_cmphex(qtest_readl(q, rr + RR_FOCC), ==, 1);
+    g_assert_cmphex(qtest_readl(q, rr + RR_ROCC), ==, 0);
+    g_assert_cmphex(qtest_readl(q, rt + RT_STATUS0), ==, BIT(31) | BIT(25));
+
+    qtest_writel(q, rt + RT_CTL, CTL_EN);               /* un-pause */
+    tx_wait(q, rr + RR_ROCC, 1);
+    g_assert_cmphex(qtest_readl(q, d + 0x64), ==, 0);
+    g_assert_cmphex(qtest_readl(q, rt + RT_BCNT), ==, 64);
+    g_assert_cmphex(qtest_readl(q, rt + RT_PCNT), ==, 1);
+    g_assert_cmphex(qtest_readl(q, rr + RR_FOCC), ==, 0);
+    g_assert_cmphex(qtest_readl(q, rt + RT_CTL), ==, CTL_EN);
     qtest_quit(q);
 }
 
@@ -1108,8 +1265,11 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-bcdma-regs/ctl", test_ctl);
     qtest_add_func("/j784s4-bcdma-regs/peer", test_peer);
     qtest_add_func("/j784s4-bcdma-regs/tx-peer", test_tx_peer);
+    qtest_add_func("/j784s4-bcdma-regs/tx-tdtype", test_tx_tdtype);
+    qtest_add_func("/j784s4-bcdma-regs/tx-notdpkt", test_tx_notdpkt);
     qtest_add_func("/j784s4-bcdma-regs/tx-run", test_tx_run);
     qtest_add_func("/j784s4-bcdma-regs/tx-reload", test_tx_reload);
+    qtest_add_func("/j784s4-bcdma-regs/tx-pause-tr", test_tx_pause_tr);
     qtest_add_func("/j784s4-bcdma-regs/tx-copies", test_tx_copies);
     qtest_add_func("/j784s4-bcdma-regs/tx-pause-tdown", test_tx_pause_tdown);
     qtest_add_func("/j784s4-bcdma-regs/tx-sched", test_tx_sched);

@@ -2,7 +2,8 @@
  * QTest for the Epson RX6110 RTC (-device rx6110 on j784s4-evm's
  * mcu_i2c1, address 0x32), reached through the OMAP I2C (V2) registers: the running clock
  * from -rtc base=, Linux's rtc-rx6110 init and set_time sequence, STOP,
- * the dead-cell VLF flag, user RAM and a system reset.
+ * the dead-cell VLF flag, user RAM, a system reset, and the alarm,
+ * fixed-cycle timer and time update interrupts on the /IRQ pin.
  *
  * Copyright (c) 2026 Vectorfield
  *
@@ -53,6 +54,21 @@
 #define R_IRQ           0x32
 #define FLAG_VLF        0x02
 #define FLAG_AF         0x08
+#define FLAG_TF         0x10
+#define FLAG_UF         0x20
+#define R_ALHOUR        0x19
+#define R_ALWD          0x1a
+#define R_TC0           0x1b
+#define R_TC1           0x1c
+#define EXT_TE          0x10
+#define EXT_USEL        0x20
+#define EXT_WADA        0x08
+#define CTRL_AIE        0x08
+#define CTRL_TIE        0x10
+#define CTRL_UIE        0x20
+#define CTRL_TSTP       0x04
+#define AL_AE           0x80
+#define MS              (1000 * 1000LL)
 #define CTRL_STOP       0x40
 #define READ_FLAG       0x80    /* Linux's regmap read_flag_mask */
 
@@ -222,7 +238,143 @@ static void test_ram_reset(void)
     i2c_reset(qts);
     rtc_read(qts, R_USER0 + 0xc, b, 4);
     g_assert_cmpmem(b, 4, ram, 4);
-    g_assert_cmphex(rtc_read1(qts, R_FLAG), ==, 0);   /* no new power-up */
+    /* no new power-up (UF counts the seconds since) */
+    g_assert_cmphex(rtc_read1(qts, R_FLAG) & ~FLAG_UF, ==, 0);
+    qtest_quit(qts);
+}
+
+/* -device rx6110 with id=rtc, its /IRQ pin ("nirq") intercepted */
+static QTestState *rtc_init_irq(const char *base)
+{
+    QTestState *qts = qtest_initf("-global ti-k3-i2c.bus-timing=off "
+                                  "-machine j784s4-evm -device rx6110,"
+                                  "bus=i2c-bus.8,address=0x32,id=rtc "
+                                  "-rtc base=%s,clock=vm", base);
+
+    i2c_reset(qts);
+    qtest_irq_intercept_out_named(qts, "/machine/peripheral/rtc", "nirq");
+    return qts;
+}
+
+/* The /IRQ pin: true = released (high), false = driven low */
+static bool nirq(QTestState *qts)
+{
+    return qtest_get_irq(qts, 0);
+}
+
+/*
+ * Alarm: compared at each minute carry, AE (bit 7) masks a field; a match
+ * sets AF whether or not AIE; /IRQ is low while AF and AIE, released by
+ * writing AF 0. WADA 1 compares the day of the month.
+ */
+static void test_alarm(void)
+{
+    QTestState *qts = rtc_init_irq("2026-01-01T00:00:30");   /* Thursday */
+
+    rtc_write1(qts, R_ALMIN, 0x01);
+    rtc_write1(qts, R_ALHOUR, 0x00);
+    rtc_write1(qts, R_ALWD, 0x10);          /* Thursday */
+    rtc_write1(qts, R_CTRL, CTRL_AIE);
+    rtc_write1(qts, R_FLAG, 0);
+    g_assert_true(nirq(qts));
+    qtest_clock_step(qts, 20 * NANOSECONDS_PER_SECOND);      /* 00:00:50 */
+    g_assert_cmphex(rtc_read1(qts, R_FLAG) & FLAG_AF, ==, 0);
+    g_assert_true(nirq(qts));
+    qtest_clock_step(qts, 20 * NANOSECONDS_PER_SECOND);      /* 00:01:10 */
+    g_assert_false(nirq(qts));
+    g_assert_cmphex(rtc_read1(qts, R_FLAG) & FLAG_AF, ==, FLAG_AF);
+    rtc_write1(qts, R_FLAG, (uint8_t)~FLAG_AF);
+    g_assert_cmphex(rtc_read1(qts, R_FLAG) & FLAG_AF, ==, 0);
+    g_assert_true(nirq(qts));
+
+    /* minute 02 on a Friday only: no match today */
+    rtc_write1(qts, R_ALMIN, 0x02);
+    rtc_write1(qts, R_ALWD, 0x20);
+    qtest_clock_step(qts, 60 * NANOSECONDS_PER_SECOND);      /* 00:02:10 */
+    g_assert_cmphex(rtc_read1(qts, R_FLAG) & FLAG_AF, ==, 0);
+    g_assert_true(nirq(qts));
+
+    /* WADA 1: day 01, hour and minute masked: every minute today */
+    rtc_write1(qts, R_ALMIN, AL_AE);
+    rtc_write1(qts, R_ALHOUR, AL_AE);
+    rtc_write1(qts, R_ALWD, 0x01);
+    rtc_write1(qts, R_EXT, EXT_WADA);
+    qtest_clock_step(qts, 60 * NANOSECONDS_PER_SECOND);      /* 00:03:10 */
+    g_assert_cmphex(rtc_read1(qts, R_FLAG) & FLAG_AF, ==, FLAG_AF);
+    g_assert_false(nirq(qts));
+    rtc_write1(qts, R_CTRL, 0);             /* AIE 0 releases, AF stays */
+    g_assert_true(nirq(qts));
+    g_assert_cmphex(rtc_read1(qts, R_FLAG) & FLAG_AF, ==, FLAG_AF);
+    qtest_quit(qts);
+}
+
+/*
+ * Fixed-cycle timer: preset 5 at 1 Hz (TSEL 2); TE 0 -> 1 starts it; at
+ * zero TF is set, the preset reloads, and with TIE /IRQ pulses low for
+ * 7.57 ms. TSTP pauses it.
+ */
+static void test_timer(void)
+{
+    QTestState *qts = rtc_init_irq("2026-01-01T00:00:00");
+
+    rtc_write1(qts, R_TC0, 5);
+    rtc_write1(qts, R_TC1, 0);
+    rtc_write1(qts, R_CTRL, CTRL_TIE);
+    rtc_write1(qts, R_FLAG, 0);
+    rtc_write1(qts, R_EXT, EXT_TE | 2);
+    qtest_clock_step(qts, 5 * NANOSECONDS_PER_SECOND - MS);
+    g_assert_cmphex(rtc_read1(qts, R_FLAG) & FLAG_TF, ==, 0);
+    g_assert_true(nirq(qts));
+    qtest_clock_step(qts, 2 * MS);
+    g_assert_false(nirq(qts));
+    g_assert_cmphex(rtc_read1(qts, R_FLAG) & FLAG_TF, ==, FLAG_TF);
+    qtest_clock_step(qts, 8 * MS);
+    g_assert_true(nirq(qts));                       /* pulse ended */
+    g_assert_cmphex(rtc_read1(qts, R_TC0), ==, 5);  /* preset reads back */
+
+    rtc_write1(qts, R_FLAG, (uint8_t)~FLAG_TF);
+    qtest_clock_step(qts, 5 * NANOSECONDS_PER_SECOND);         /* reloaded */
+    g_assert_cmphex(rtc_read1(qts, R_FLAG) & FLAG_TF, ==, FLAG_TF);
+
+    /* TSTP: no count while paused */
+    rtc_write1(qts, R_FLAG, (uint8_t)~FLAG_TF);
+    rtc_write1(qts, R_CTRL, CTRL_TIE | CTRL_TSTP);
+    qtest_clock_step(qts, 12 * NANOSECONDS_PER_SECOND);
+    g_assert_cmphex(rtc_read1(qts, R_FLAG) & FLAG_TF, ==, 0);
+    g_assert_true(nirq(qts));
+
+    /* TE 0: stopped */
+    rtc_write1(qts, R_CTRL, CTRL_TIE);
+    rtc_write1(qts, R_EXT, 2);
+    qtest_clock_step(qts, 12 * NANOSECONDS_PER_SECOND);
+    g_assert_cmphex(rtc_read1(qts, R_FLAG) & FLAG_TF, ==, 0);
+    qtest_quit(qts);
+}
+
+/*
+ * Time update: each second (USEL 0) or minute (USEL 1) carry sets UF,
+ * with or without UIE; with UIE /IRQ pulses low for 7.57 ms.
+ */
+static void test_update(void)
+{
+    QTestState *qts = rtc_init_irq("2026-01-01T00:00:10");
+
+    rtc_write1(qts, R_FLAG, 0);
+    qtest_clock_step(qts, NANOSECONDS_PER_SECOND + MS);
+    g_assert_cmphex(rtc_read1(qts, R_FLAG) & FLAG_UF, ==, FLAG_UF);
+    g_assert_true(nirq(qts));                       /* UIE 0 */
+
+    rtc_write1(qts, R_EXT, EXT_USEL);
+    rtc_write1(qts, R_FLAG, 0);
+    qtest_clock_step(qts, 5 * NANOSECONDS_PER_SECOND);       /* 00:00:16 */
+    g_assert_cmphex(rtc_read1(qts, R_FLAG) & FLAG_UF, ==, 0);
+    rtc_write1(qts, R_CTRL, CTRL_UIE);
+    /* the once-a-second tick sees the carry 1 ms after it */
+    qtest_clock_step(qts, 44 * NANOSECONDS_PER_SECOND + 2 * MS);
+    g_assert_false(nirq(qts));
+    g_assert_cmphex(rtc_read1(qts, R_FLAG) & FLAG_UF, ==, FLAG_UF);
+    qtest_clock_step(qts, 10 * MS);
+    g_assert_true(nirq(qts));                       /* pulse ended */
     qtest_quit(qts);
 }
 
@@ -234,6 +386,9 @@ int main(int argc, char **argv)
     qtest_add_func("/rx6110/linux-set-time", test_linux_set_time);
     qtest_add_func("/rx6110/battery-off", test_battery_off);
     qtest_add_func("/rx6110/ram-reset", test_ram_reset);
+    qtest_add_func("/rx6110/alarm", test_alarm);
+    qtest_add_func("/rx6110/timer", test_timer);
+    qtest_add_func("/rx6110/update", test_update);
 
     return g_test_run();
 }

@@ -1356,6 +1356,123 @@ out:
     g_free(f.mirror);
 }
 
+/*
+ * More flashes on the other chip selects (TRM SPRUJ52E 1.2.39 "OSPI
+ * supports up to 4 devices"; 12.3.2.1.1: MCU_FSS0_OSPI0 has four chip
+ * selects, MCU_FSS0_OSPI1 two; 12.3.2.2 Table 12-211 N_SS_OUT0-3 and
+ * N_SS_OUT0-1): ospi0-cs1-flash=mt25qu512a (backed by -drive
+ * if=mtd,index=2), ospi0-cs3-flash=mt35xu01g (blank), ospi1-cs1-flash=
+ * s28hs512t (index 5). CONFIG PERIPH_CS_LINES with PERIPH_SEL_DEC 0
+ * (one of four selects low: xxx0 CS0, xx01 CS1, x011 CS2, 0111 CS3)
+ * picks the flash a STIG Read ID and a direct read reach; CS2 of ospi0
+ * has none. The board's flash stays on chip select 0 of each.
+ */
+#define CFG_CS_SHIFT        10
+#define CFG_CS_MASK         (0xfu << CFG_CS_SHIFT)
+#define CS_PATTERN0         0x1122334455667788ULL
+#define CS_PATTERN1         0x99aabbccddeeff00ULL
+
+static void ospi_select(QTestState *qts, const OspiCase *c, uint32_t lines)
+{
+    uint32_t v = qtest_readl(qts, c->base + CONFIG);
+
+    qtest_writel(qts, c->base + CONFIG,
+                 (v & ~CFG_CS_MASK) | (lines << CFG_CS_SHIFT));
+    g_assert_cmphex((qtest_readl(qts, c->base + CONFIG) & CFG_CS_MASK) >>
+                    CFG_CS_SHIFT, ==, lines);
+}
+
+static int cs_image(const uint64_t pattern, char **path)
+{
+    int fd = g_file_open_tmp("qtest-j784s4-ospi-cs-XXXXXX", path, NULL);
+    uint64_t q = cpu_to_le64(pattern);
+
+    g_assert_cmpint(fd, >=, 0);
+    g_assert_cmpint(ftruncate(fd, FLASH_SIZE), ==, 0);
+    g_assert_cmpint(pwrite(fd, &q, 8, 0), ==, 8);
+    return fd;
+}
+
+static void test_ospi_chip_selects(void)
+{
+    static const OspiCase mt25_on_0 = {
+        "ospi0", 0x47040000ULL, 0x500000000ULL,
+        { 0x20, 0xbb, 0x20, 0x10, 0x44, 0x00 }, false, false,
+    };
+    static const OspiCase mt35_on_0 = {
+        "ospi0", 0x47040000ULL, 0x500000000ULL,
+        { 0x2c, 0x5b, 0x1b, 0x10, 0x41, 0x00 }, false, false,
+    };
+    static const OspiCase s28_on_1 = {
+        "ospi1", 0x47050000ULL, 0x700000000ULL,
+        { 0x34, 0x5b, 0x1a, 0x0f, 0x03, 0x90 }, false, false,
+    };
+    char *path0 = NULL, *path1 = NULL;
+    int fd0 = cs_image(CS_PATTERN0, &path0);
+    int fd1 = cs_image(CS_PATTERN1, &path1);
+    QTestState *qts;
+    uint32_t id;
+
+    qts = qtest_initf("-machine j784s4-evm,ospi0-cs1-flash=mt25qu512a,"
+                      "ospi0-cs3-flash=mt35xu01g,ospi1-cs1-flash=s28hs512t "
+                      "-drive if=mtd,index=2,format=raw,file=%s "
+                      "-drive if=mtd,index=5,format=raw,file=%s",
+                      path0, path1);
+
+    /* reset: PERIPH_CS_LINES 0000 selects CS0, the board's flashes */
+    test_ospi_id(qts, &cases[0]);
+    test_ospi_id(qts, &cases[1]);
+
+    /* ospi0: CS1, CS3, then CS2 (nothing there), then CS0 again */
+    ospi_select(qts, &cases[0], 0xd);
+    test_ospi_id(qts, &mt25_on_0);
+    ospi_select(qts, &cases[0], 0x7);
+    test_ospi_id(qts, &mt35_on_0);
+    ospi_select(qts, &cases[0], 0xb);
+    stig(qts, &cases[0], CMD_OPCODE(RDID) | CMD_RD(3));
+    id = qtest_readl(qts, cases[0].base + CMD_RD_LO) & 0xffffff;
+    g_assert_true(id == 0 || id == 0xffffff);
+    ospi_select(qts, &cases[0], 0xe);
+    test_ospi_id(qts, &cases[0]);
+
+    /* ospi0 CS1's flash holds its drive (index 2): STIG and direct reads */
+    ospi_select(qts, &cases[0], 0xd);
+    ospi_setup(qts, &cases[0]);
+    g_assert_cmphex(stig_read(qts, &cases[0], READ4, 0, 8, 0), ==,
+                    CS_PATTERN0);
+    g_assert_cmphex(qtest_readq(qts, cases[0].data), ==, CS_PATTERN0);
+    /* CS0's S28HS512T (no drive) is blank there */
+    ospi_select(qts, &cases[0], 0xe);
+    g_assert_cmphex(qtest_readq(qts, cases[0].data), ==, UINT64_MAX);
+
+    /* ospi1: CS1 holds the S28HS512T and its drive (index 5) */
+    ospi_select(qts, &cases[1], 0xd);
+    test_ospi_id(qts, &s28_on_1);
+    ospi_setup(qts, &cases[1]);
+    g_assert_cmphex(qtest_readq(qts, cases[1].data), ==, CS_PATTERN1);
+    ospi_select(qts, &cases[1], 0xe);
+    test_ospi_id(qts, &cases[1]);
+    g_assert_cmphex(qtest_readq(qts, cases[1].data), ==, UINT64_MAX);
+    qtest_quit(qts);
+
+    /* without the properties chip selects 1-3 have no flash (TI's EVM) */
+    qts = qtest_init("-machine j784s4-evm");
+    for (int k = 0; k < 2; k++) {
+        ospi_select(qts, &cases[k], 0xd);
+        stig(qts, &cases[k], CMD_OPCODE(RDID) | CMD_RD(3));
+        id = qtest_readl(qts, cases[k].base + CMD_RD_LO) & 0xffffff;
+        g_assert_true(id == 0 || id == 0xffffff);
+    }
+    qtest_quit(qts);
+
+    close(fd0);
+    close(fd1);
+    unlink(path0);
+    unlink(path1);
+    g_free(path0);
+    g_free(path1);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -1369,6 +1486,7 @@ int main(int argc, char **argv)
                    test_ospi_8d_reg_latency);
     qtest_add_func("/j784s4-ospi/s28hs01gt", test_ospi_s28hs01gt);
     qtest_add_func("/j784s4-ospi/mt35xu01g", test_ospi_mt35xu01g);
+    qtest_add_func("/j784s4-ospi/chip-selects", test_ospi_chip_selects);
     qtest_add_func("/j784s4-ospi/sync-stop-exit", test_ospi_sync_stop_exit);
     qtest_add_func("/j784s4-ospi/sync-cs-held-bulk-erases",
                    test_ospi_sync_cs_held);

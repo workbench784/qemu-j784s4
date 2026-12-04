@@ -908,6 +908,45 @@ static void test_adma_length(void)
     stop(q);
 }
 
+/*
+ * after an ADMA error the driver writes 1 to ADMA_ERR_STATE (12.3.6.4.1.7.2.3
+ * step 14): the register is read-only (sheet ADMA_ERR_STATUS, access R), so
+ * the write leaves it; clearing ADMA Error in ERROR_INTR_STS leaves it too,
+ * for step 15 to read the cause; Software Reset For All clears it
+ */
+static void test_adma_err_write(void)
+{
+    QTestState *q = start_emmc();
+    uint8_t d[8] = { 0x23, 0, 0x00, 0x02 };
+    uint8_t v;
+
+    emmc_up(q);
+    d[4] = (uint8_t)BUF;
+    d[5] = (uint8_t)(BUF >> 8);
+    d[6] = (uint8_t)(BUF >> 16);
+    d[7] = (uint8_t)(BUF >> 24);
+    qtest_memwrite(q, DESC, d, sizeof(d));
+    qtest_writeb(q, SD0 + HOSTCTL1, 0x10);          /* ADMA2, 32 bit */
+    qtest_writel(q, SD0 + ADMASA, (uint32_t)DESC);
+    qtest_writel(q, SD0 + BLKSIZE, 0x00020200);
+    cmd(q, SD0, 18, 0, R1 | DATA, TM_DMA | TM_BCNT | TM_READ | TM_MULTI);
+    g_assert_true(wait_reg(q, SD0 + ERRINTSTS, 2, EI_ADMA, EI_ADMA,
+                           100 * MS));
+    v = qtest_readb(q, SD0 + ADMAERR);
+    g_assert_cmphex(v & 0x04, ==, 0x04);
+    g_assert_cmphex(v & 0x03, !=, 0x02);            /* never 10b */
+    qtest_writeb(q, SD0 + ADMAERR, 0x03);           /* step 14 */
+    g_assert_cmphex(qtest_readb(q, SD0 + ADMAERR), ==, v);
+    qtest_writel(q, SD0 + ADMAERR, 0xffffffff);
+    g_assert_cmphex(qtest_readl(q, SD0 + ADMAERR), ==, v);
+    qtest_writew(q, SD0 + ERRINTSTS, EI_ADMA);
+    g_assert_cmphex(qtest_readw(q, SD0 + ERRINTSTS) & EI_ADMA, ==, 0);
+    g_assert_cmphex(qtest_readb(q, SD0 + ADMAERR), ==, v);
+    qtest_writeb(q, SD0 + SWRST, 0x01);             /* For All */
+    g_assert_cmphex(qtest_readb(q, SD0 + ADMAERR), ==, 0);
+    stop(q);
+}
+
 /* ---- 12.3.6.4.1.12 Stop At Block Gap / Continue ---- */
 
 /*
@@ -974,6 +1013,49 @@ static void test_gap_read(void)
                     ==, NI_CMD);
     qtest_writeb(q, SD0 + SWRST, 0x06);
     qtest_writeb(q, SD0 + BLKGAP, 0x80);
+    g_assert_cmpuint(card_state(q, SD0), ==, 4);
+    stop(q);
+}
+
+/*
+ * a read stop with Read Wait on (RDWAIT_CTRL 1): the stop is accepted at
+ * the gap as without it, DATA_LINE_ACTIVE 0 and Block Gap Event first,
+ * RD_XFER_ACTIVE 0 with Transfer Complete once the buffer is read;
+ * RDWAIT_CTRL keeps its 1 through the stop and the Continue
+ * (12.3.6.4.1.12.3)
+ */
+static void test_gap_read_wait(void)
+{
+    QTestState *q = start_emmc();
+    uint32_t ps;
+
+    emmc_up(q);
+    qtest_writel(q, SD0 + BLKSIZE, 0x00040200);
+    cmd(q, SD0, 18, 8 * 512, R1 | DATA,
+        TM_BCNT | TM_ACMD12 | TM_READ | TM_MULTI);
+    qtest_writeb(q, SD0 + BLKGAP, 0x85);    /* Read Wait, stop at the gap */
+    read_block(q, SD0, 8);
+    g_assert_true(wait_reg(q, SD0 + NORINTSTS, 2, NI_GAP | NI_BRR,
+                           NI_GAP | NI_BRR, 10 * MS));
+    g_assert_cmphex(qtest_readw(q, SD0 + NORINTSTS) & NI_XFER, ==, 0);
+    ps = qtest_readl(q, SD0 + PRNSTS);
+    g_assert_cmphex(ps & (PS_DAT_ACTIVE | PS_RD_ACTIVE), ==, PS_RD_ACTIVE);
+    read_block(q, SD0, 9);
+    g_assert_true(wait_reg(q, SD0 + NORINTSTS, 2, NI_XFER, NI_XFER, MS));
+    g_assert_cmphex(qtest_readl(q, SD0 + PRNSTS) & PS_RD_ACTIVE, ==, 0);
+    g_assert_cmphex(qtest_readb(q, SD0 + BLKGAP) & 0x07, ==, 0x05);
+    /* the driver clears the request, then Continue */
+    clr(q, SD0);
+    qtest_writeb(q, SD0 + BLKGAP, 0x84);
+    qtest_writeb(q, SD0 + BLKGAP, 0x86);
+    g_assert_cmphex(qtest_readb(q, SD0 + BLKGAP) & 0x07, ==, 0x04);
+    ps = qtest_readl(q, SD0 + PRNSTS);
+    g_assert_cmphex(ps & PS_RD_ACTIVE, ==, PS_RD_ACTIVE);
+    read_block(q, SD0, 10);
+    read_block(q, SD0, 11);
+    g_assert_true(wait_reg(q, SD0 + NORINTSTS, 2, NI_XFER, NI_XFER, MS));
+    g_assert_cmphex(qtest_readw(q, SD0 + NORINTSTS) & NI_GAP, ==, 0);
+    g_assert_cmphex(qtest_readl(q, SD0 + PRNSTS) & PS_RD_ACTIVE, ==, 0);
     g_assert_cmpuint(card_state(q, SD0), ==, 4);
     stop(q);
 }
@@ -1654,7 +1736,10 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-mmcsd-doc/xfer/sdma-v4", test_sdma_v4);
     qtest_add_func("/j784s4-mmcsd-doc/xfer/adma2-v4-64", test_adma2_v4_64);
     qtest_add_func("/j784s4-mmcsd-doc/xfer/adma-length", test_adma_length);
+    qtest_add_func("/j784s4-mmcsd-doc/xfer/adma-err-write",
+                   test_adma_err_write);
     qtest_add_func("/j784s4-mmcsd-doc/gap/read", test_gap_read);
+    qtest_add_func("/j784s4-mmcsd-doc/gap/read-wait", test_gap_read_wait);
     qtest_add_func("/j784s4-mmcsd-doc/gap/last-block", test_gap_last_block);
     qtest_add_func("/j784s4-mmcsd-doc/lines/levels", test_line_levels);
     qtest_add_func("/j784s4-mmcsd-doc/wakeup/insert-remove", test_wakeup);

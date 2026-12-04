@@ -100,11 +100,12 @@
  *   stop request, register accesses do not reach the two modules; with
  *   WKUP_CTRL_MMR0 WKUP_GPIO_CTRL bit 0 (WAKEN) set the modules keep a
  *   clock and still latch enabled edges ("lvl-irq" to the SMS), with it
- *   clear their clock is stopped and they detect nothing. Not modelled:
- *   WKUP_GPIO_CLKSEL (the wake clock's rate, so no "2 clock periods"
- *   minimum for a transition) and the other states without a clock
- *   (SwRstDisable, the reset state of the PSC model: see the last
- *   HW-VERIFY(gpio) line below).
+ *   clear their clock is stopped and they detect nothing. Their clock is
+ *   the one WKUP_GPIO_CLKSEL WAKE_CLK_SEL picks: with CLK_32K or
+ *   CLK_12M_RC a pin transition is detected only once it has held 2 of
+ *   its periods (j784s4_wkup_gpio_hold_ns()). Not modelled: the other
+ *   states without a clock (SwRstDisable, the reset state of the PSC
+ *   model: see the last HW-VERIFY(gpio) line below).
  * - Debounce: see j784s4_pad_debounce_ns(); the GPIO model holds a
  *   change back for the period (ti_k3_gpio_set_debounce_fn()).
  *
@@ -136,6 +137,7 @@
  * HW-VERIFY(gpio): GLOBAL_WUEN 0 keeps a pad from latching WKUP_EVT, MAIN pads by PMCTRL_IO_1 and MCU/WKUP pads by PMCTRL_IO_0; TI: sheet 76 GLOBAL_WUEN 0 gates every pad's own WUEN, PMCTRL_IO_0 covers the safety-island pads and PMCTRL_IO_1 the VD_CORE (main SoC) pads, silent on whether the pad's own latch is gated or only the chain; check: WKUP_EN 1, GLOBAL_WUEN 0, toggle the ball, read bit 30
  * HW-VERIFY(gpio): on the ADC pads (WKUP_PADCONFIG77-92) VGPIO_SEL picks the instance whose per-pin interrupt leaves for WKUP_GPIO0_71-83, both WKUP_GPIO0 and WKUP_GPIO1 read the pad, DEBOUNCE_SEL holds it back, and a GPIO set as an output does not drive it; TI: data sheet SPRSP79D Table 5-1 gives these pins as inputs (I) with mode "7 (1)", sheet 76 gives these pads VGPIO_SEL and DEBOUNCE_SEL, silent on how they act there; check: MCU_ADC0_CTRL GPI_MODE_EN 1 (0x40F040B0 bit 16), 1.8 V on MCU_ADC0_AIN0, read bit 7 of IN_DATA45 of WKUP_GPIO0 (0x42110070) and WKUP_GPIO1 (0x42100070); then WKUP_GPIO0 DIR45 bit 7 0 and CLR_DATA45 bit 7: still 1
  * HW-VERIFY(gpio): a pad whose LOCK bit is set still latches WKUP_EVT; TI: sheet 76 LOCK "locked from further writes", silent on the status bit; check: set LOCK with WKUP_EN, toggle the ball, read bit 30
+ * HW-VERIFY(gpio): a WKUP_GPIO0/1 pin transition held shorter than 2 periods of the WAKE_CLK_SEL clock (CLK_32K, CLK_12M_RC) is never detected, one held 2 nominal periods (61035 ns, 160 ns) always, in every clock state, the pad's debounce period applying if longer; TI: TRM 5.5.16.3 asks for 2 maximum periods "to ensure proper detection" in DeepSleep, process variance of the RC clocks included, and sheet 76 says WAKE_CLK_SEL must be MCU_SYSCLK0/8 while the VBUS interface is enabled; check: in the WAKEN clock stop with WAKE_CLK_SEL 2, pulse WKUP_GPIO0_0 for 30 us and for 70 us and read INTSTAT once clocked again
  * HW-VERIFY(gpio): the registers of a GPIO module answer and work while its TISCI device is off (LPSC in SwRstDisable; for WKUP_GPIO0/1 only the Disable state, the clock stop request of TRM 5.5.16.3, blocks them); TI: TRM Table 12-6 lists the module's clock and reset, silent on an access with the LPSC off; check: turn GPIO2 off with TISCI SET_DEVICE and read its PID
  *
  * - Deep sleep (sheet 76 PADCONFIG DS_EN, DSOUT_VAL, DSOUT_DIS,
@@ -195,6 +197,8 @@
 /* WKUP_CTRL_MMR0 WKUP_GPIO_CTRL (sheet 76: bit 0 WAKEN), WKUP_PSC0 */
 #define J784S4_WKUP_GPIO_CTRL   0x4020
 #define J784S4_LPSC_WKUP_GPIO   3
+/* WKUP_CTRL_MMR0 WKUP_GPIO_CLKSEL (sheet 76: WAKE_CLK_SEL 1:0) */
+#define J784S4_WKUP_GPIO_CLKSEL 0x8070
 #define PSC_STATE_DISABLE       2
 #define J784S4_DBOUNCE_CFG(k)   (0x4084 + 4 * ((k) - 1))
 /* WKUP_CTRL_MMR0 PMCTRL_IO_0 (the MCU/WKUP IOs), _1 (the MAIN IOs) */
@@ -467,6 +471,28 @@ static int j784s4_wkup_gpio_clk(void *opaque, TIK3GpioState *g)
     return v & 1 ? TI_K3_GPIO_CLK_WAKE : TI_K3_GPIO_CLK_STOPPED;
 }
 
+/*
+ * How long a transition on a WKUP_GPIO0/1 pin must hold to be detected
+ * (TRM SPRUJ52E 5.5.16.3: "at least 2 of the selected functional clock
+ * (CLK_32K or CLK_12M_RC) maximum periods"): WKUP_GPIO_CLKSEL
+ * WAKE_CLK_SEL (sheet 76) 0, 1 MCU_SYSCLK0 / 8, 2 CLK_32K (32.768 kHz,
+ * as Table 5-10), 3 CLK_12M_RC (12.5 MHz, TRM 5.4.5.2); 0 for
+ * MCU_SYSCLK0 / 8, whose periods the model does not time.
+ */
+static int64_t j784s4_wkup_gpio_hold_ns(TIJ784S4State *s)
+{
+    uint32_t v = 0;
+
+    ti_k3_ctrlmmr_rw_get(&s->wkup_ctrlmmr, J784S4_WKUP_GPIO_CLKSEL, &v);
+    switch (v & 3) {
+    case 2:
+        return muldiv64(2, NANOSECONDS_PER_SECOND, 32768);
+    case 3:
+        return muldiv64(2, NANOSECONDS_PER_SECOND, 12500000);
+    }
+    return 0;
+}
+
 /* Is the wake-up enable of @wkup's pads let through (GLOBAL_WUEN)? */
 static bool j784s4_pad_wuen(TIJ784S4State *s, bool wkup)
 {
@@ -649,11 +675,12 @@ static int64_t j784s4_pad_debounce_ns(void *opaque, TIK3GpioState *g,
     TIJ784S4State *s = opaque;
     int inst = g - s->gpio;
     int pad = j784s4_pin_pad(inst, pin);
+    bool wkup = j784s4_pad_wkup(inst);
+    int64_t d = pad < 0 ? 0 :
+                ti_j784s4_pad_debounce_period_ns(s, wkup, pad);
 
-    if (pad < 0) {
-        return 0;
-    }
-    return ti_j784s4_pad_debounce_period_ns(s, j784s4_pad_wkup(inst), pad);
+    /* WKUP_GPIO0/1 on a slow clock: the 2-period hold (TRM 5.5.16.3) */
+    return wkup ? MAX(d, j784s4_wkup_gpio_hold_ns(s)) : d;
 }
 
 /* The debounce period PADCONFIG @pad (WKUP or MAIN) selects; 0: bypassed */

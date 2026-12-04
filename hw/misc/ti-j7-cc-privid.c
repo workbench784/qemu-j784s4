@@ -28,19 +28,28 @@
  *   priv-id list: every A72 host is 1), unlocked.
  * Stored only: CACHEACC_PRIVID (QEMU's A72 has no L2 of its own that
  * writes back or snoops: its accesses go straight out as the core's),
- * the C7x cores' Priv IDs (no C7x core runs) and the DBG_CFG
- * authentication fields (no external debugger: QEMU's gdbstub does not
- * consult them, and the A72's DBGAUTHSTATUS_EL1 is QEMU's).
+ * the C7x cores' Priv IDs (no C7x core runs), the MSMC DBG_CFG words and
+ * the SPIDEN/SPNIDEN fields (no external debugger: QEMU's gdbstub does
+ * not consult them, and the A72's DBGAUTHSTATUS_EL1 is QEMU's).
+ * - COREPAC0/1_COREc_DBG_CFG DBGEN (3:0) and NIDEN (7:4) drive A72 core
+ *   4p + c's debug authentication inputs (TRM 13.3.12: the security
+ *   manager may allow non-invasive debug only), enabled at Ah as the
+ *   R5F's SEC_MMR DBG_CFG: DBGEN low, the core ignores debug events
+ *   (breakpoints, watchpoints, software step); DBGEN and NIDEN both
+ *   low, its PMU event counters stop (the cycle counter too with
+ *   PMCR.DP), as arm_cpu_set_debug_auth() gives.
  * Their resets and access (PRIVID 7:0, LOCK 0, DBG 15:0, the rest R 0)
  * are qtest /j784s4-evm/cc/privid.
  *
  * HW-VERIFY(bus): CACHEACC_PRIVID of a COREPAC is the Priv ID of its cluster cache's own (write-back, snoop) transactions, so a firewall sees it only on such traffic, which QEMU's A72 (no L2 of its own) never makes; TI: sheet 61 gives the register with reset 5, Ah, 19h, 1Eh, 23h, 28h and "configuration" only, TRM 6.1 is silent; check: on a board, a firewall region at a DDR page allowing only Priv ID 1 (A72): dirty that page from Linux and evict it (or let L2 write it back): a firewall exception naming Priv ID 5 means it is the cache's
  * HW-VERIFY(bus): CC_COREPAC4-7_COREc_CPU_PRIVID (C71SS0-3) are the C7x cores' Priv IDs on their accesses; no C7x core runs in the model, so they only store (and lock); TI: sheet 61 resets 15h-18h, 1Ah-1Dh, 1Fh-22h, 24h-27h, TISCI J784S4 priv-id list (C7x hosts); check: with C7x firmware up, a firewall region allowing only the C7x's TISCI Priv ID: its accesses pass, and a change of 0x45830400 to another value makes them fault
- * HW-VERIFY(a72): the DBG_CFG fields (DBGEN 3:0, NIDEN 7:4, SPIDEN 11:8, SPNIDEN 15:12, reset Ah each, Reset Source mod_por_rst_n) drive the cores' and the MSMC's debug authentication inputs, which only an external debugger (DAP, CTI) sees; QEMU has none (DBGAUTHSTATUS_EL1 stays QEMU's own); the power-on-only reset is not separate from the block's other registers (a MAIN reset keeps the whole block); TI: sheet 61 field names only, TRM 6.3.2.10 is silent on the encoding; check: from the MCU R5 (CCS) write 0x45900010 = 0x5555 and read A72 core 0's DBGAUTHSTATUS_EL1 through the DAP: its NSID/SID fields change if the encoding is "Ah enabled"
+ * HW-VERIFY(a72): the DBG_CFG fields (DBGEN 3:0, NIDEN 7:4, SPIDEN 11:8, SPNIDEN 15:12, reset Ah each, Reset Source mod_por_rst_n) drive the cores' and the MSMC's debug authentication inputs, enabled only at Ah as SEC_MMR0's R5F DBG_CFG (the model: DBGEN and NIDEN reach the A72 core, SPIDEN/SPNIDEN and the MSMC words are stored only, DBGAUTHSTATUS_EL1 stays QEMU's own, and Secure PMU counting follows MDCR_EL3.SPME alone); the power-on-only reset is not separate from the block's other registers (a MAIN reset keeps the whole block); TI: sheet 61 field names only, TRM 6.3.2.10 is silent on the encoding; check: from the MCU R5 (CCS) write 0x45900010 = 0x5555 and read A72 core 0's DBGAUTHSTATUS_EL1 through the DAP: its NSID/SID fields change if the encoding is "Ah enabled"
  */
 #include "qemu/osdep.h"
 #include "qemu/log.h"
 #include "hw/core/qdev-properties.h"
+#include "hw/core/cpu.h"
+#include "target/arm/cpu.h"
 #include "migration/vmstate.h"
 #include "hw/misc/ti-j7-cc-privid.h"
 
@@ -131,6 +140,34 @@ static uint32_t *ti_j7_cc_dbg_reg(TIJ7CcPrividState *s, hwaddr addr)
     return NULL;
 }
 
+#define DBG_DBGEN(v)    ((v) & 0xfu)
+#define DBG_NIDEN(v)    (((v) >> 4) & 0xfu)
+
+/* COREPAC @p CORE @c's DBG_CFG to its A72 core's DBGEN and NIDEN inputs */
+static void ti_j7_cc_dbg_apply(TIJ7CcPrividState *s, unsigned p, unsigned c)
+{
+    CPUState *cs;
+
+    if (!(PAC_A72 & (1u << p))) {
+        return;
+    }
+    cs = s->a72_cpu[4 * p + c];
+    if (cs) {
+        arm_cpu_set_debug_auth(ARM_CPU(cs),
+                               DBG_DBGEN(s->core_dbg[p][c]) == 0xa,
+                               DBG_NIDEN(s->core_dbg[p][c]) == 0xa);
+    }
+}
+
+static void ti_j7_cc_dbg_apply_all(TIJ7CcPrividState *s)
+{
+    for (unsigned p = 0; p < 2; p++) {
+        for (unsigned c = 0; c < 4; c++) {
+            ti_j7_cc_dbg_apply(s, p, c);
+        }
+    }
+}
+
 static uint64_t ti_j7_cc_dbg_read(void *opaque, hwaddr addr, unsigned size)
 {
     uint32_t *r = ti_j7_cc_dbg_reg(opaque, addr);
@@ -146,7 +183,8 @@ static uint64_t ti_j7_cc_dbg_read(void *opaque, hwaddr addr, unsigned size)
 static void ti_j7_cc_dbg_write(void *opaque, hwaddr addr, uint64_t val,
                                unsigned size)
 {
-    uint32_t *r = ti_j7_cc_dbg_reg(opaque, addr);
+    TIJ7CcPrividState *s = opaque;
+    uint32_t *r = ti_j7_cc_dbg_reg(s, addr);
 
     if (!r) {
         qemu_log_mask(LOG_GUEST_ERROR, "ti-j7-cc-privid: debug write of 0x%"
@@ -154,6 +192,9 @@ static void ti_j7_cc_dbg_write(void *opaque, hwaddr addr, uint64_t val,
         return;
     }
     *r = val & DBG_MASK;
+    if (addr >= 0x10 && addr < 0x30) {
+        ti_j7_cc_dbg_apply(s, addr / 0x10 - 1, (addr & 0xf) / 4);
+    }
 }
 
 static const MemoryRegionOps ti_j7_cc_privid_ops = {
@@ -200,6 +241,13 @@ static void ti_j7_cc_privid_reset(DeviceState *dev)
     for (unsigned n = 0; n < TI_J7_CC_PRIVID_NDBG; n++) {
         s->msmc_dbg[n] = DBG_RESET;
     }
+    ti_j7_cc_dbg_apply_all(s);
+}
+
+static int ti_j7_cc_privid_post_load(void *opaque, int version_id)
+{
+    ti_j7_cc_dbg_apply_all(opaque);
+    return 0;
 }
 
 static void ti_j7_cc_privid_init(Object *obj)
@@ -218,6 +266,7 @@ static const VMStateDescription vmstate_ti_j7_cc_privid = {
     .name = TYPE_TI_J7_CC_PRIVID,
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = ti_j7_cc_privid_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_2DARRAY(privid, TIJ7CcPrividState,
                                TI_J7_CC_PRIVID_NPAC, 5),

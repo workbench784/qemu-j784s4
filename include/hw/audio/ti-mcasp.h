@@ -38,6 +38,7 @@ struct TIMcaspState {
     QEMUTimer *xtimer, *rtimer; /* one tick per time slot */
     QEMUTimer *xchk, *rchk;     /* the clock failure checks' measurement */
     qemu_irq pin_out[TI_MCASP_NUM_PINS];
+    qemu_irq clkstop_ack;       /* clock stop acknowledge to the LPSC */
 
     /* properties */
     uint32_t id;                /* instance number, for the log */
@@ -68,6 +69,7 @@ struct TIMcaspState {
     uint32_t wfifo[TI_MCASP_AFIFO_WORDS], wlvl, whead;
     uint32_t rfifo[TI_MCASP_AFIFO_WORDS], rlvl, rhead;
     uint32_t wev_left, rev_left;    /* words left of the host's event */
+    bool cs_req, cs_ack;        /* LPSC clock stop request, acknowledge */
     bool xmreq, rmreq;          /* McASP request the AFIFO has not served */
 };
 

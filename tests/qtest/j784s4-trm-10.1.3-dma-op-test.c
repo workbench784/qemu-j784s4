@@ -41,7 +41,7 @@
 #define BUF(i)      (MEM + 0x200000 + (uint64_t)(i) * 0x1000)
 
 enum { QM_RING = 0 };
-enum { ES4 = 0, ES8 = 1, ES64 = 4 };
+enum { ES4 = 0, ES8 = 1, ES32 = 3, ES64 = 4 };
 
 /* TCHANRT_CTL / RCHANRT_CTL (sheet 209) */
 #define CTL_EN      (1u << 31)
@@ -326,6 +326,95 @@ static void test_rx_pbv_level(void)
     stop();
 }
 
+/*
+ * Element k of a 32-byte-element Rx TR queue (RINGMEM(5)): one TR record
+ * of type 0-3 (Table 10-47: type 0 fills 16 bytes, types 1-3 32) with the
+ * given counts and strides, CMD_ID cmd_id, then its doorbell.
+ */
+static void rx_pbv_tr32(Pair *p, int k, unsigned type, uint64_t addr,
+                        const uint16_t *icnt, const int32_t *dim,
+                        uint8_t cmd_id)
+{
+    uint64_t a = RINGMEM(5) + 32ULL * k;
+
+    qtest_memset(qts, a, 0, 32);
+    wr(a + 0, TRF_TYPE(type) | TRF_CMD_ID(cmd_id));
+    wr(a + 4, icnt[0] | (type >= 1 ? (uint32_t)icnt[1] << 16 : 0));
+    qtest_writeq(qts, a + 8, addr);
+    if (type >= 1) {
+        wr(a + 16, (uint32_t)dim[1]);
+    }
+    if (type >= 2) {
+        wr(a + 20, icnt[2] | (type >= 3 ? (uint32_t)icnt[3] << 16 : 0));
+        wr(a + 24, (uint32_t)dim[2]);
+    }
+    if (type >= 3) {
+        wr(a + 28, (uint32_t)dim[3]);
+    }
+    ring_db(p->fq, 1);
+}
+
+/*
+ * 10.1.2.7.2 (Figure 10-7): a pass by
+ * value queue holds whole TRs in its entries, of mixed types.  The Rx TR
+ * queue is a ring of 32-byte elements holding a type 0, a type 1, a type
+ * 2 and a type 3 TR, each placing 48 bytes in its own pattern (one row of
+ * 48; 3 rows of 16 at a 32-byte pitch; 3 planes of 16 at 64; 3 cubes of
+ * 2 rows of 8 at 16, cube pitch 128).  The Tx side sends four 48-byte
+ * packets: each lands in its TR's pattern, the four responses come in
+ * order with status 0 and the TRs' CMD_IDs, the TR queue is empty.
+ */
+static void test_pbv_mixed_types(void)
+{
+    static const uint16_t icnt[4][4] = {
+        { 48, 1, 1, 1 }, { 16, 3, 1, 1 }, { 16, 1, 3, 1 }, { 8, 2, 1, 3 },
+    };
+    static const int32_t dim[4][4] = {
+        { 0, 0, 0, 0 }, { 0, 32, 0, 0 }, { 0, 0, 64, 0 }, { 0, 16, 0, 128 },
+    };
+    Pair p;
+
+    start();
+    pair_setup(&p);
+    ring_setup(p.fq, RINGMEM(5), QM_RING, ES32, 64);
+    for (int k = 0; k < 4; k++) {
+        fill(BUF(k), 48, 5 + 40 * k);
+        qtest_memset(qts, BUF(8 + k), 0, 0x200);
+        rx_pbv_tr32(&p, k, k, BUF(8 + k), icnt[k], dim[k], 0x10 + k);
+    }
+    g_assert_cmpuint(ring_occ(p.fq), ==, 4);
+    for (int k = 0; k < 4; k++) {
+        tx_tr(&p, DESC(k), BUF(k), 48);
+        WAIT_FOR(ring_occ(p.rq) == k + 1);
+        g_assert_cmpuint(ring_occ(p.rq), ==, k + 1);
+    }
+    /* type 0: one row */
+    g_assert_true(same(BUF(0), BUF(8), 48));
+    /* type 1: rows of 16 at 0, 32, 64 */
+    for (int j = 0; j < 3; j++) {
+        g_assert_true(same(BUF(1) + 16 * j, BUF(9) + 32 * j, 16));
+    }
+    g_assert_cmphex(qtest_readb(qts, BUF(9) + 16), ==, 0);
+    /* type 2: planes of 16 at 0, 64, 128 */
+    for (int j = 0; j < 3; j++) {
+        g_assert_true(same(BUF(2) + 16 * j, BUF(10) + 64 * j, 16));
+    }
+    g_assert_cmphex(qtest_readb(qts, BUF(10) + 16), ==, 0);
+    /* type 3: cubes at 0, 128, 256, each 2 rows of 8 at 0 and 16 */
+    for (int j = 0; j < 3; j++) {
+        g_assert_true(same(BUF(3) + 16 * j, BUF(11) + 128 * j, 8));
+        g_assert_true(same(BUF(3) + 16 * j + 8, BUF(11) + 128 * j + 16, 8));
+    }
+    g_assert_cmphex(qtest_readb(qts, BUF(11) + 8), ==, 0);
+    for (int k = 0; k < 4; k++) {
+        g_assert_cmphex(rx_pbv_resp(k), ==, (uint32_t)(0x10 + k) << 16);
+    }
+    g_assert_cmpuint(ring_occ(p.fq), ==, 0);
+    g_assert_cmpuint(rd(rrt(p.rc) + RT_PCNT), ==, 4);
+    g_assert_cmphex(rd(rrt(p.rc)) & CTL_ERROR, ==, 0);
+    stop();
+}
+
 #define ADD(path, fn) \
     qtest_add_func("/j784s4-trm-10.1.3-dma-op/" path, fn)
 
@@ -340,5 +429,7 @@ int main(int argc, char **argv)
     ADD("udma/rx-pbv-run", test_rx_pbv_run);
     /* D193 */
     ADD("udma/rx-pbv-level", test_rx_pbv_level);
+    /* 10.1.2.7.2 */
+    ADD("udma/pbv-mixed-types", test_pbv_mixed_types);
     return g_test_run();
 }

@@ -47,6 +47,7 @@
 #define NU_CONTROL      0x004
 #define   NU_VLAN_AWARE         (1u << 1)
 #define   NU_P0_ENABLE          (1u << 2)
+#define   NU_P0_RX_PAD          (1u << 14)
 #define   NU_P0_TX_CRC_REMOVE   (1u << 13)
 #define   NU_EST_ENABLE         (1u << 18)
 #define NU_STAT_PORT_EN 0x014
@@ -302,7 +303,8 @@ static bool h_up(H *h, int nfdq)
     h->qts = qtest_init(cmd);
     close(sv[1]);
 
-    wr(h, CPSW1 + NU + NU_CONTROL, NU_P0_ENABLE | NU_P0_TX_CRC_REMOVE);
+    wr(h, CPSW1 + NU + NU_CONTROL, NU_P0_ENABLE | NU_P0_RX_PAD |
+        NU_P0_TX_CRC_REMOVE);
     wr(h, CPSW1 + NU + NU_STAT_PORT_EN, 0x3);
     wr(h, CPSW1 + P1 + PN_MAC_CONTROL, MAC_UP);
     wr(h, CPSW1 + ALE + ALE_CONTROL, ALE_CLEAR_TABLE);
@@ -964,7 +966,7 @@ static void test_intervlan(void)
      * frame is routed out of port 1 in VLAN 123h
      */
     wr(&h, CPSW1 + NU + NU_CONTROL,
-       NU_P0_ENABLE | NU_P0_TX_CRC_REMOVE | NU_VLAN_AWARE);
+       NU_P0_ENABLE | NU_P0_RX_PAD | NU_P0_TX_CRC_REMOVE | NU_VLAN_AWARE);
     wr(&h, CPSW1 + ALE + ALE_CONTROL, ALE_ENABLE | ALE_VLAN_AWARE);
     ale_vlan(&h, 30, 100, 0x3, 0);
     wr(&h, CPSW1 + P0 + PN_PORT_VLAN, 100);
@@ -1153,7 +1155,7 @@ static void test_classify(void)
 
     /* the VLAN entry: VLAN aware, VLAN 100 of both ports */
     wr(&h, CPSW1 + NU + NU_CONTROL,
-       NU_P0_ENABLE | NU_P0_TX_CRC_REMOVE | NU_VLAN_AWARE);
+       NU_P0_ENABLE | NU_P0_RX_PAD | NU_P0_TX_CRC_REMOVE | NU_VLAN_AWARE);
     wr(&h, CPSW1 + ALE + ALE_CONTROL, ALE_ENABLE | ALE_VLAN_AWARE);
     ale_vlan(&h, 30, 100, 0x3, 0);
     ale_vlan(&h, 31, 101, 0x3, 0);
@@ -1205,7 +1207,8 @@ static bool est_bufact(H *h)
 static void est_on(H *h, bool on)
 {
     wr(h, CPSW1 + NU + NU_CONTROL,
-       NU_P0_ENABLE | NU_P0_TX_CRC_REMOVE | (on ? NU_EST_ENABLE : 0));
+       NU_P0_ENABLE | NU_P0_RX_PAD | NU_P0_TX_CRC_REMOVE |
+       (on ? NU_EST_ENABLE : 0));
 }
 
 /*

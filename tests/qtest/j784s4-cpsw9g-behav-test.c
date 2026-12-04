@@ -767,6 +767,7 @@ static void test_link_status(void)
 #define NU              (C9 + 0x20000)
 #define NU_CONTROL      0x004
 #define   NU_CTL_P0_ENABLE  (1u << 2)
+#define   NU_CTL_P0_RX_PAD  (1u << 14)
 #define NU_STAT_PORT_EN 0x014
 #define P0_FLOW_ID_OFFSET (C9 + 0x21008)
 #define PN_MAC_CONTROL(n) (C9 + 0x22000 + 0x1000 * ((n) - 1) + 0x330)
@@ -926,7 +927,7 @@ static void host_start(Host *h)
     }
     h->q = q = qtest_init(cmd->str);
 
-    qtest_writel(q, NU + NU_CONTROL, NU_CTL_P0_ENABLE);
+    qtest_writel(q, NU + NU_CONTROL, NU_CTL_P0_ENABLE | NU_CTL_P0_RX_PAD);
     qtest_writel(q, NU + NU_STAT_PORT_EN, 0x1ff);
     qtest_writel(q, PN_MAC_CONTROL(1), MAC_UP);
     qtest_writel(q, PN_MAC_CONTROL(2), MAC_UP);

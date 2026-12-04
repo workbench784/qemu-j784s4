@@ -94,12 +94,13 @@ Source: `tests/qtest/j784s4-clec-ipc-behav-test.c`
 
 Covers: The J784S4 CLEC's C7x messaging path.
 
-Cases (4):
+Cases (5):
 
 - `/j784s4-clec-ipc-behav/c7x/single-cast`
 - `/j784s4-clec-ipc-behav/c7x/broadcast`
 - `/j784s4-clec-ipc-behav/c7x/not-sent`
 - `/j784s4-clec-ipc-behav/c7x/mailbox`
+- `/j784s4-clec-ipc-behav/c7x/core-input`
 
 ## j784s4-gic-behav-test
 

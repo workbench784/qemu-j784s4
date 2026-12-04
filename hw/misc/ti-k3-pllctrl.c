@@ -33,8 +33,10 @@
  *   MCU_PLL0 clock to WKUP_PLLCTRL0"): PLLDIV1 0x8000 and PLLDIV2 0 (the
  *   values of Table 5-55), PLLCTL 0x20 (PLLENSRC: SYSCLKOUT follows the
  *   PLL's lock; inferred from Table 5-55 clearing PLLENSRC before using
- *   PLLEN), PLLSTAT LOCK 1. REVID: no value in TI's documents we hold
- *   (searched as above, and TI Linux, U-Boot, TF-A): reads 0.
+ *   PLLEN). PLLSTAT LOCK: the lock of the PLL under the controller
+ *   (MCU_PLL0 / PLL0), as the SoC reports it; 1 without one. REVID: no
+ *   value in TI's documents we hold (searched as above, and TI Linux,
+ *   U-Boot, TF-A): reads 0.
  * - Behaviour: a PLLDIVn write is held (DCHANGE bit n - 1) until GOSET goes
  *   from 0 to 1, then applies at once (GOSTAT reads 0). DnEN, ALNCTL and
  *   PLLCTL's other bits are stored, not acted on (TI's TF-A and U-Boot read
@@ -98,12 +100,30 @@ uint32_t ti_k3_pllctrl_div(TIK3PllCtrlState *s, unsigned n)
 }
 
 /* HW-VERIFY(clk): SYSCLKOUT of a PLL controller is the PLL (PLL0 / MCU_PLL0 HSDIV0 output) while PLLCTL.PLLENSRC is set, and with PLLENSRC clear the PLL if PLLEN = 1, else the bypass reference (HFOSC0 as MAIN_PLL0_CLKSEL / MCU_PLL_CLKSEL select it); TI: TRM SPRUJ52E Table 5-55 gives only the sequence (clear PLLENSRC, clear PLLEN, program, set PLLEN); the rule is TI TF-A v2.16 drivers/ti/clk/ti_clk_pllctrl.c l.42-61; check: no safe direct check (it switches the domain's SYSCLK0 to 19.2 MHz); closest: from JTAG with the A72s halted clear bits 5 and 0 of PLLCTL 0x00410100 and measure MAIN_SYSCLK0 on OBSCLK0, or time a MAIN timer clocked from MAIN_SYSCLK0 against one on HFOSC0, then set bit 0 again */
+/*
+ * PLLSTAT.LOCK: the lock of the PLL the controller sits on (PLL0 /
+ * MCU_PLL0, its STAT.LOCK), read through the SoC's callback; without one
+ * the PLL is taken as locked.
+ */
+/* HW-VERIFY(clk): PLLSTAT.LOCK (bit 1) of PLLCTRL0 / WKUP_PLLCTRL0 follows STAT.LOCK of MAIN PLL0 / MCU PLL0, so with No boot (no PLL locked) it reads 0 and SYSCLKOUT is the bypass reference while PLLENSRC is set; TI: TRM SPRUJ52E 4.3.3 says no PLL is locked in No boot and 4.2.3 Figure 4-3 has the SMS ROM configure PLLCTRL and lock the MCU PLL, Table 5-55 names PLLSTAT.LOCK without its source; TI TF-A v2.16 ti_clk_pllctrl.c l.42-61 takes SYSCLKOUT from LOCK when PLLENSRC is set; check: EVM in No boot (MCU_BOOTMODE[5:3] 111, BOOTMODE[0] 1, BOOTMODE[4] 1), attach CCS after power-on, read 0x4201013C and 0x0041013C: bit 1 clear means the model is right */
+static bool ti_k3_pllctrl_locked(TIK3PllCtrlState *s)
+{
+    return s->lock_fn ? s->lock_fn(s->lock_opaque) : true;
+}
+
 bool ti_k3_pllctrl_pll_selected(TIK3PllCtrlState *s)
 {
     if (s->pllctl & PLLCTL_PLLENSRC) {
-        return true;                    /* PLLSTAT.LOCK is always 1 */
+        return ti_k3_pllctrl_locked(s);
     }
     return s->pllctl & PLLCTL_PLLEN;
+}
+
+void ti_k3_pllctrl_set_lock_source(TIK3PllCtrlState *s,
+                                   bool (*fn)(void *), void *opaque)
+{
+    s->lock_fn = fn;
+    s->lock_opaque = opaque;
 }
 
 void ti_k3_pllctrl_set_notify(TIK3PllCtrlState *s, void (*fn)(void *),
@@ -136,8 +156,9 @@ static uint64_t ti_k3_pllctrl_read(void *opaque, hwaddr addr, unsigned size)
     case R_PLLCMD:
         return s->pllcmd;
     case R_PLLSTAT:
-        /* HW-VERIFY(clk): a PLLDIVn ratio written to PLLCTRL0 / WKUP_PLLCTRL0 is held (DCHANGE bit n-1 set) until PLLCMD.GOSET goes 0 to 1, then applies at once: PLLSTAT.GOSTAT (bit 0) always reads 0, PLLSTAT.LOCK (bit 1) always 1; TI: TRM SPRUJ52E Table 5-55: GOSET "to initiate the divider change" and a wait for GOSTAT to clear; no timing, and DCHANGE is from TI Linux drivers/clk/davinci/pll.c only; check: side effect: PLLDIV1 divides MAIN_SYSCLK0 / MCU_SYSCLK0, the whole domain's bus clock, so do it from JTAG with the SoC otherwise idle: write PLLDIV2 0x4201011C = 0x8001 (CHIP_DIV24, the safer one), read DCHANGE 0x42010144 (model: 0x2), write PLLCMD 0x42010138 = 1, read PLLSTAT 0x4201013C at once (model: GOSTAT already 0) and DCHANGE (model: 0) */
-        return PLLSTAT_LOCK;            /* GOSTAT 0: a GO completes at once */
+        /* HW-VERIFY(clk): a PLLDIVn ratio written to PLLCTRL0 / WKUP_PLLCTRL0 is held (DCHANGE bit n-1 set) until PLLCMD.GOSET goes 0 to 1, then applies at once: PLLSTAT.GOSTAT (bit 0) always reads 0, PLLSTAT.LOCK (bit 1) the PLL's lock; TI: TRM SPRUJ52E Table 5-55: GOSET "to initiate the divider change" and a wait for GOSTAT to clear; no timing, and DCHANGE is from TI Linux drivers/clk/davinci/pll.c only; check: side effect: PLLDIV1 divides MAIN_SYSCLK0 / MCU_SYSCLK0, the whole domain's bus clock, so do it from JTAG with the SoC otherwise idle: write PLLDIV2 0x4201011C = 0x8001 (CHIP_DIV24, the safer one), read DCHANGE 0x42010144 (model: 0x2), write PLLCMD 0x42010138 = 1, read PLLSTAT 0x4201013C at once (model: GOSTAT already 0) and DCHANGE (model: 0) */
+        /* GOSTAT 0: a GO completes at once */
+        return ti_k3_pllctrl_locked(s) ? PLLSTAT_LOCK : 0;
     case R_ALNCTL:
         return s->alnctl;
     case R_DCHANGE:

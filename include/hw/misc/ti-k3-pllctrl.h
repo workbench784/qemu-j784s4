@@ -31,6 +31,8 @@ struct TIK3PllCtrlState {
 
     void (*notify)(void *opaque);
     void *notify_opaque;
+    bool (*lock_fn)(void *opaque);  /* the PLL's STAT.LOCK; none: 1 */
+    void *lock_opaque;
 };
 
 /* The divider PLLDIV1 (n = 0) or PLLDIV2 (n = 1) applies: 1-32. */
@@ -39,5 +41,7 @@ uint32_t ti_k3_pllctrl_div(TIK3PllCtrlState *s, unsigned n);
 bool ti_k3_pllctrl_pll_selected(TIK3PllCtrlState *s);
 void ti_k3_pllctrl_set_notify(TIK3PllCtrlState *s, void (*fn)(void *),
                               void *opaque);
+void ti_k3_pllctrl_set_lock_source(TIK3PllCtrlState *s,
+                                   bool (*fn)(void *), void *opaque);
 
 #endif

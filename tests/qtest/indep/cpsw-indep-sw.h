@@ -105,7 +105,8 @@ static inline void sw_setup(Sw *sw, int nports, uint32_t alectl)
 {
     QTestState *qts = sw->qts;
 
-    wr(qts, sw->base + NU_OFF + NU_CONTROL, NU_CTL_P0_ENABLE);
+    wr(qts, sw->base + NU_OFF + NU_CONTROL, NU_CTL_P0_ENABLE |
+        NU_CTL_P0_RX_PAD);
     wr(qts, sw->base + NU_OFF + NU_STAT_PORT_EN, 0x1ff);
     for (int p = 1; p <= nports; p++) {
         wr(qts, sw->base + PN_OFF(p) + PN_MAC_CONTROL,

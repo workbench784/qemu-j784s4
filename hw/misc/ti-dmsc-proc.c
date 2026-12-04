@@ -438,7 +438,18 @@ static void core_start(TIDmscState *s, int core)
      * BQL there, and then the core reads as running at the first vector
      * until the second start runs).
      */
-    ret = arm_set_cpu_on(core_mpidr(s, core), s->proc_bootvector[core],
+    /*
+     * TRM SPRUJ52E 6.2.2.10, Table 6-13 note 1: RST_VEC_LO/HI hold up to
+     * 49 bits, but the SoC supports a 40-bit reset base vector; the core
+     * starts at the latched RVBAR (RVBARADDR[39:2]), so bits above 39 of
+     * the vector do not move it. The registers and GET_STATUS still read
+     * back the vector as written.
+     */
+    uint64_t entry = firmware_like(s) ?
+                     s->proc_bootvector[core] & RVBARADDR_MASK :
+                     s->proc_bootvector[core];
+
+    ret = arm_set_cpu_on(core_mpidr(s, core), entry,
                          0, /* target_el */ 3, /* target_aa64 */ true);
     /*
      * arm_set_cpu_on() only queues the start: power_state stays PSCI_OFF
@@ -1842,14 +1853,23 @@ void ti_dmsc_r5_reset(TIDmscState *s)
 /*
  * A MAIN-domain reset: the MAIN R5 clusters (R5FSS0-2, table entries 2-7)
  * back to their reset state and stopped; MCU R5FSS0 (entries 0 and 1)
- * keeps owner, boot vector, config, control flags and run state.
+ * keeps owner, boot vector, config, control flags and run state. So does
+ * a MAIN R5F core whose LPSC a MAIN warm reset left alone (MDCTL.RESETISO,
+ * TRM SPRUJ52E 5.3.7.5 step 3 and its Note: "resets and clocks are not
+ * affected"), and its cluster's configuration with it: the core runs on.
  */
 void ti_dmsc_r5_main_reset(TIDmscState *s)
 {
+    uint32_t iso_clusters = 0;
+
     if (!s->r5_table) {
         return;
     }
     for (size_t r5 = 2; r5 < s->r5_table->num_r5s; r5++) {
+        if (ti_dmsc_dev_reset_isolated(s, s->r5_table->r5s[r5].dev_id)) {
+            iso_clusters |= 1U << (r5 / 2);
+            continue;
+        }
         r5_set_bootvector(s, r5, R5_BOOTVEC_RESET_MAIN);
         s->r5_config[r5] = R5_CFG_RESET;
         s->r5_dbg_cfg[r5] = R5_DBG_CFG_RESET;
@@ -1859,6 +1879,9 @@ void ti_dmsc_r5_main_reset(TIDmscState *s)
         ti_dmsc_r5_update(s, r5);
     }
     for (int c = 1; c < TI_DMSC_R5_CLUSTERS; c++) {
+        if (iso_clusters & (1U << c)) {
+            continue;
+        }
         s->r5_clstr_cfg[c] = 0;
         s->r5_lockstep = (s->r5_lockstep & ~(1U << c)) |
                          (s->r5_lockstep_en & (1U << c));
@@ -2358,6 +2381,17 @@ const VMStateDescription vmstate_ti_dmsc_r5 = {
 };
 
 /*
+ * Core @i of the R5 table out of its local reset: its device on and
+ * SET_DEVICE_RESETS bit 0 clear. MCU R5FSS0 core 0, the boot core, always.
+ */
+static bool r5_out_of_reset(TIDmscState *s, size_t i)
+{
+    return i == 0 ||
+           (ti_dmsc_r5_dev_on(s, i) &&
+            !(s->dev_resets[s->r5_table->r5s[i].dev_id] & TI_DMSC_R5_LRST));
+}
+
+/*
  * Split mode core order (PSC limitation: TI Linux 61f6f68447ab "Wait for
  * core0 power-up before powering up core1": "the PSC controller has a
  * limitation that it can only power-up the second core when the first
@@ -2384,6 +2418,17 @@ bool ti_dmsc_r5_order_ok(TIDmscState *s, uint32_t dev_id, uint8_t state)
             return true;
         }
         other_on = ti_dmsc_r5_dev_on(s, i ^ 1) || (i ^ 1) == 0;
+        if ((i & 1) && on && other_on && !ti_dmsc_r5_dev_on(s, i) &&
+            !(s->dev_resets[dev_id] & TI_DMSC_R5_LRST) &&
+            !r5_out_of_reset(s, i ^ 1)) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "ti-dmsc: SET_DEVICE ON of R5 core 1 (device %u, "
+                          "local reset released) while its core 0 (device "
+                          "%u) is in local reset: split mode, core 1 cannot "
+                          "be out of reset if core 0 is not: NAK\n",
+                          dev_id, other);
+            return false;
+        }
         if ((i & 1) && on && !other_on) {
             qemu_log_mask(LOG_GUEST_ERROR,
                           "ti-dmsc: SET_DEVICE ON of R5 core 1 (device %u) "
@@ -2398,6 +2443,63 @@ bool ti_dmsc_r5_order_ok(TIDmscState *s, uint32_t dev_id, uint8_t state)
                           "ti-dmsc: SET_DEVICE put of R5 core 0 (device %u) "
                           "while its core 1 (device %u) is on: split mode "
                           "powers core 1 down first: NAK\n", dev_id, other);
+            return false;
+        }
+        return true;
+    }
+    return true;
+}
+
+/*
+ * Split mode, local resets (TRM SPRUJ52E 6.3.2.2: "CPU0 must be in a higher
+ * power/reset state than CPU1. For instance, CPU1 cannot be out of reset if
+ * CPU0 is not"; 6.3.2.4.1 the same). A TISCI SET_DEVICE_RESETS that would
+ * break it is refused (NAK and a guest-error line), as the power order is
+ * (ti_dmsc_r5_order_ok()): releasing core 1's local reset (bit 0 from 1 to
+ * 0) while core 1 is powered and core 0 is in local reset or off, and
+ * asserting core 0's local reset while core 1 is out of reset and released
+ * to run (CORE_HALT clear). A core 1 that is held halted may stay out of
+ * reset under a core 0 reset: TI's SBL boots each core from a halted state
+ * after powering all LPSCs, and TI Linux (k3_r5_rproc_unprepare: "do not
+ * allow core 0 to be reset before core 1") stops core 1 first. MCU R5FSS0
+ * core 0 is the boot core: not checked (ROM- and SBL-driven resets).
+ * False: refused.
+ */
+/* HW-VERIFY(r5f): a TISCI SET_DEVICE_RESETS that releases core 1's local reset while core 0 of the same split-mode MAIN R5F cluster is in local reset, or asserts core 0's local reset while core 1 is out of reset with CORE_HALT clear, is NAKed by the firmware; TI: TRM 6.3.2.2 and 6.3.2.4.1 give the rule ("CPU1 cannot be out of reset if CPU0 is not"), not what the firmware or silicon does when software breaks it, nor whether a halted core counts as out of reset; check: EVM, MAIN R5FSS0 both devices ON (339, 340), SET_DEVICE_RESETS (0x0202) 339 resets 1, then 340 resets 1 then 0: a NAK of the last means the model is right; an ACK, then GET_DEVICE 340 resets 0, means the firmware allows it and the rule is the software's */
+bool ti_dmsc_r5_lrst_order_ok(TIDmscState *s, uint32_t dev_id,
+                              uint32_t resets)
+{
+    const TIDmscR5Table *t = s->r5_table;
+    bool was = s->dev_resets[dev_id] & TI_DMSC_R5_LRST;
+    bool now = resets & TI_DMSC_R5_LRST;
+
+    for (size_t i = 0; t && i < t->num_r5s; i++) {
+        size_t o = i ^ 1;
+
+        if (t->r5s[i].dev_id != dev_id || o >= t->num_r5s) {
+            continue;
+        }
+        if ((s->r5_lockstep | s->r5_lockstep_eff) & (1U << (i / 2))) {
+            return true;
+        }
+        if ((i & 1) && was && !now && ti_dmsc_r5_dev_on(s, i) &&
+            !r5_out_of_reset(s, o)) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "ti-dmsc: SET_DEVICE_RESETS releases R5 core 1 "
+                          "(device %u) while its core 0 (device %u) is not "
+                          "out of reset: split mode, core 1 cannot be out of "
+                          "reset if core 0 is not: NAK\n",
+                          dev_id, t->r5s[o].dev_id);
+            return false;
+        }
+        if (!(i & 1) && i != 0 && !was && now && r5_out_of_reset(s, o) &&
+            !(s->r5_ctrl[o] & TI_DMSC_R5_CTRL_CORE_HALT)) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "ti-dmsc: SET_DEVICE_RESETS puts R5 core 0 "
+                          "(device %u) in local reset while its core 1 "
+                          "(device %u) is out of reset and released: split "
+                          "mode, core 1 goes into reset first: NAK\n",
+                          dev_id, t->r5s[o].dev_id);
             return false;
         }
         return true;

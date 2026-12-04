@@ -62,11 +62,15 @@ DECLARE_INSTANCE_CHECKER(SDBus, SDHCI_BUS,
 #define TI_K3_TRNS_RESP_R5      0x0040   /* RESP_TYPE: 0 R1, 1 R5 */
 #define TI_K3_TRNS_RESP_CHK     0x0080   /* RESP_ERR_CHK_ENA */
 #define TI_K3_TRNS_RESP_INT_DIS 0x0100   /* RESP_INTR_DIS */
+#define TI_K3_CMD_CRC_CHK       0x0008   /* COMMAND CMD_CRC_CHK_ENA */
+#define TI_K3_CMD_IDX_CHK       0x0010   /* COMMAND CMD_INDEX_CHK_ENA */
 #define TI_K3_R1_CHECKED        0xe6b80000u /* 31:29, 26:25, 23, 21:19 */
 #define TI_K3_R5_CHECKED        0x0000008bu /* 7, 3, 1, 0 */
 #define SDHC_EIS_RESP           0x0800   /* Response Error */
 #define TI_K3_ACMDERR_MASK      0x00bf   /* AUTOCMD_ERR_STS bits 7, 5:0 */
 #define TI_K3_ACMD12_NOT_EXEC   0x0001   /* AUTOCMD_ERR_STS ACMD12_NOT_EXEC */
+#define TI_K3_ACMD_CMD_NOT_ISS  0x0080   /* AUTOCMD_ERR_STS CMD_NOT_ISSUED */
+#define TI_K3_PRNSTS_NOT_ISS    (1u << 27) /* PRESENTSTATE CMD_NOT_ISS_BY_ERR */
 #define TI_K3_ADMA3_ADDR        0x78     /* ADMA3 Integrated Descriptor */
 #define TI_K3_TUNING_MAX_CMDS   40       /* TRM 12.3.6.4.2.3.3 */
 #define SDHC_NIS_CQE            0x4000   /* command queueing interrupt */
@@ -557,6 +561,19 @@ static void sdhci_set_error(SDHCIState *s, uint16_t bits)
     }
 }
 
+/*
+ * "inject-error" bit 8 (Auto CMD Error): which fault the Auto CMD meets on
+ * the bus. Bits 17-20 give AUTOCMD_ERR_STS bits 1-4 (timeout, CRC, end bit,
+ * index; TRM 12.3.6.4.1.10.2, sheets 159/160 AUTOCMD_ERR_STS); none of them
+ * set means a timeout, no response.
+ */
+static uint16_t sdhci_inject_acmd_bits(SDHCIState *s)
+{
+    uint16_t bits = (s->inject_now >> 16) & 0x1e;
+
+    return bits ? bits : R_SDHC_ACMD12ERRSTS_TIMEOUT_ERR_MASK;
+}
+
 static void sdhci_send_auto_cmd23(SDHCIState *s)
 {
     SDRequest request;
@@ -705,6 +722,7 @@ static void sdhci_send_command(SDHCIState *s)
     size_t rlen;
     bool timeout = false;
     bool tuning_cmd;
+    uint16_t rsp_err;
 
     if (!s->ti_k3) {
         s->errintsts = 0;
@@ -747,9 +765,11 @@ static void sdhci_send_command(SDHCIState *s)
         (s->trnmod & SDHC_TRNS_MULTI) &&
         (s->cmdreg & SDHC_CMD_DATA_PRESENT)) {
         if (s->inject_now & SDHC_EIS_CMD12ERR) {
-            /* no response to the Auto CMD23: the command is not issued */
+            /* an Auto CMD23 error: the command is not issued */
+            uint16_t acmd_err = sdhci_inject_acmd_bits(s);
+
             s->inject_now = 0;
-            s->acmd12errsts |= R_SDHC_ACMD12ERRSTS_TIMEOUT_ERR_MASK;
+            s->acmd12errsts |= acmd_err;
             sdhci_set_error(s, SDHC_EIS_CMD12ERR);
             sdhci_update_irq(s);
             return;
@@ -774,12 +794,24 @@ static void sdhci_send_command(SDHCIState *s)
     } else {
         rlen = sdhci_bus_command(s, &request, response, sizeof(response));
     }
-    if ((s->inject_now & SDHC_EIS_CMD_LINE & ~SDHC_EIS_CMDTIMEOUT) &&
-        (s->cmdreg & SDHC_CMD_RESPONSE) && !tuning_cmd) {
+    /*
+     * TI K3: the host checks a response's CRC only with COMMAND
+     * CMD_CRC_CHK_ENA 1 and its index only with CMD_INDEX_CHK_ENA 1
+     * (sheets 159/160 COMMAND; TRM 12.3.6.4.1.6 step 4: a bad CRC of the
+     * CMD8 response gives Command CRC Error): with the check off a
+     * response with a bad CRC or index is taken as it is, no error.
+     */
+    rsp_err = s->inject_now & SDHC_EIS_CMD_LINE & ~SDHC_EIS_CMDTIMEOUT;
+    if (s->ti_k3 && !(s->cmdreg & TI_K3_CMD_CRC_CHK)) {
+        rsp_err &= ~SDHC_EIS_CMDCRC;
+    }
+    if (s->ti_k3 && !(s->cmdreg & TI_K3_CMD_IDX_CHK)) {
+        rsp_err &= ~SDHC_EIS_CMDIDX;
+    }
+    if (rsp_err && (s->cmdreg & SDHC_CMD_RESPONSE) && !tuning_cmd) {
         /* a response that fails its CRC, end bit or index check */
         timeout = true;
-        sdhci_set_error(s, s->inject_now & SDHC_EIS_CMD_LINE &
-                        ~SDHC_EIS_CMDTIMEOUT);
+        sdhci_set_error(s, rsp_err);
     } else if (s->cmdreg & SDHC_CMD_RESPONSE) {
         if (rlen == 4) {
             s->rspreg[0] = ldl_be_p(response);
@@ -812,7 +844,22 @@ static void sdhci_send_command(SDHCIState *s)
             }
         }
 
-        if (!(s->quirks & SDHCI_QUIRK_NO_BUSY_IRQ) &&
+        if (!timeout && (s->inject_now & SDHC_EIS_DATATIMEOUT) &&
+            !(s->cmdreg & SDHC_CMD_DATA_PRESENT) &&
+            (s->cmdreg & SDHC_CMD_RESPONSE) == SDHC_CMD_RSP_WITH_BUSY) {
+            /*
+             * "inject-error" Data Timeout on a command with busy and no
+             * data (R1b, CMD12 among them): the card holds DAT0 busy past
+             * the timeout, so the host ends the command with Data Timeout
+             * Error and no Transfer Complete (sheets 159/160
+             * ERROR_INTR_STS DATA_TIMEOUT: busy timeout of R1b; TRM
+             * 12.3.6.4.1.10.2 step 5: a recovery CMD12 with only this
+             * error is recoverable). The card model's own busy ends at
+             * once.
+             */
+            s->inject_now &= ~SDHC_EIS_DATATIMEOUT;
+            sdhci_set_error(s, SDHC_EIS_DATATIMEOUT);
+        } else if (!(s->quirks & SDHCI_QUIRK_NO_BUSY_IRQ) &&
             (s->norintstsen & SDHC_NISEN_TRSCMP) &&
             (s->cmdreg & SDHC_CMD_RESPONSE) == SDHC_CMD_RSP_WITH_BUSY) {
             s->norintsts |= SDHC_NIS_TRSCMP;
@@ -880,10 +927,17 @@ static void sdhci_end_transfer(SDHCIState *s)
 
         request.cmd = 0x0C;
         request.arg = 0;
+        uint16_t acmd_err = 0;
+
         trace_sdhci_end_transfer(request.cmd, request.arg);
         if (s->inject_now & SDHC_EIS_CMD12ERR) {
-            rlen = 0;   /* "inject-error": no response to the Auto CMD12 */
+            /* "inject-error": the Auto CMD12's fault on the bus */
+            acmd_err = sdhci_inject_acmd_bits(s);
+        }
+        if (acmd_err & R_SDHC_ACMD12ERRSTS_TIMEOUT_ERR_MASK) {
+            rlen = 0;   /* no response to the Auto CMD12 */
         } else {
+            /* a CRC, end bit or index error: the card got the CMD12 */
             rlen = sdhci_bus_command(s, &request, response,
                                      sizeof(response));
         }
@@ -893,7 +947,10 @@ static void sdhci_end_transfer(SDHCIState *s)
             s->rspreg[3] = ldl_be_p(response);
         } else {
             trace_sdhci_error("timeout waiting for Auto CMD12 response");
-            s->acmd12errsts |= R_SDHC_ACMD12ERRSTS_TIMEOUT_ERR_MASK;
+            acmd_err |= R_SDHC_ACMD12ERRSTS_TIMEOUT_ERR_MASK;
+        }
+        if (acmd_err) {
+            s->acmd12errsts |= acmd_err;
             if (s->errintstsen & SDHC_EISEN_CMD12ERR) {
                 s->errintsts |= SDHC_EIS_CMD12ERR;
                 s->norintsts |= SDHC_NIS_ERR;
@@ -1815,6 +1872,25 @@ static void sdhci_resume_pending_transfer(SDHCIState *s)
  * - Block Gap Control keeps BOOT_ACK_ENA (reset 1), ALT_BOOT_MODE,
  *   BOOT_ENABLE, SPI_MODE, INTRPT_AT_BLK_GAP and RDWAIT_CTRL as written;
  *   the boot operation itself is not modelled.
+ * - Stop At Block Gap on a read is accepted at the gap whatever
+ *   RDWAIT_CTRL: with 1 the host holds the card by Read Wait, with 0 it
+ *   stops the SD clock; both look the same to software.
+ *   HW-VERIFY(mmcsd-read-wait): a read stop is taken at the gap with
+ *   RDWAIT_CTRL 0 too; TI: the stop is accepted when read wait can be
+ *   asserted and RDWAIT_CTRL is 1, and "if Read Wait is not supported, Host
+ *   Controller stops SD Clock at the block gap" (12.3.6.4.1.12.3); check: a
+ *   multi-block eMMC read with STOP_AT_BLK_GAP 1, RDWAIT_CTRL 0, look for
+ *   Block Gap Event and DATA_LINE_ACTIVE 0 at the gap.
+ * - ADMA_ERR_STATUS (0x54) is read-only as the sheets give it: a write,
+ *   1 to ADMA_ERR_STATE too, leaves it, so the state and ADMA_LENGTH_ERR
+ *   stay readable after ADMA Error is cleared in ERROR_INTR_STS; Software
+ *   Reset For All clears it.
+ *   HW-VERIFY(mmcsd-adma-err): ADMA_ERR_STATUS ignores writes; TI: the
+ *   sheets give ADMA_ERR_STATE and ADMA_LENGTH_ERR access R, yet
+ *   12.3.6.4.1.7.2.3 step 14 writes 1 to ADMA_ERR_STATE "to clear this
+ *   bit" and step 15 reads the register afterwards for the cause; check:
+ *   an ADMA2 read whose End descriptor comes before the block count, then
+ *   write 03h to 54h and read it back.
  * - BOOT_TIMEOUT_CONTROL (0xf4) is stored. VENDOR_REGISTER (0xf8, reset
  *   4E20h): EMMC_HW_RESET 1 drives the eMMC's RST_n low (sdbus_hw_reset on
  *   its rising edge); AUTOGATE_SDCLK, CMD11_PD_TIMER and ENHANCED_STROBE
@@ -2048,6 +2124,24 @@ uint64_t sdhci_sdclk_hz(SDHCIState *s)
     return n ? base / (2 * n) : base;           /* divided clock mode */
 }
 
+/*
+ * TI K3 (Version 4.10): Command Inhibit (CMD) "keeps indicating 1 while
+ * any of response error statuses is set to 1, Command Not Issued by Error
+ * in this register is set to 1 or Command Not Issued by Auto CMD12 Error
+ * in the Auto CMD Error Status register is set to 1. Software Reset For
+ * CMD Line is used to clear the error statuses above and this status"
+ * (sheets 159/160 PRESENTSTATE[0]). The response error statuses are
+ * ERROR_INTR_STS 3:0 and Response Error (11), the ones SWRST_FOR_CMD
+ * clears (sdhci_reset_write).
+ */
+static bool sdhci_ti_cmd_held(SDHCIState *s)
+{
+    return s->ti_k3 &&
+           ((s->errintsts & (SDHC_EIS_CMD_LINE | SDHC_EIS_RESP)) ||
+            (s->prnsts & TI_K3_PRNSTS_NOT_ISS) ||
+            (s->acmd12errsts & TI_K3_ACMD_CMD_NOT_ISS));
+}
+
 bool sdhci_cmd_idle(SDHCIState *s)
 {
     return !(s->prnsts & SDHC_CMD_INHIBIT);
@@ -2153,6 +2247,9 @@ static uint64_t sdhci_read(void *opaque, hwaddr offset, unsigned size)
         break;
     case SDHC_PRNSTS:
         ret = s->prnsts;
+        if (sdhci_ti_cmd_held(s)) {
+            ret |= SDHC_CMD_INHIBIT;
+        }
         ret = FIELD_DP32(ret, SDHC_PRNSTS, DAT_LVL,
                          sdbus_get_dat_lines(&s->sdbus));
         ret = FIELD_DP32(ret, SDHC_PRNSTS, CMD_LVL,
@@ -2273,7 +2370,7 @@ static inline void sdhci_reset_write(SDHCIState *s, uint8_t value)
         return;
     }
     if (value & SDHC_RESET_CMD) {
-        s->prnsts &= ~SDHC_CMD_INHIBIT;
+        s->prnsts &= ~(SDHC_CMD_INHIBIT | TI_K3_PRNSTS_NOT_ISS);
         s->norintsts &= ~SDHC_NIS_CMDCMP;
         if (s->ti_k3) {
             /*
@@ -2293,6 +2390,14 @@ static inline void sdhci_reset_write(SDHCIState *s, uint8_t value)
              * reads 0310 (clear with `mw.w 0x04f80032 0xffff`)
              */
             s->errintsts &= ~(SDHC_EIS_CMD_LINE | SDHC_EIS_RESP);
+            /*
+             * and the other statuses that hold Command Inhibit (CMD):
+             * CMD_NOT_ISS_BY_ERR above and AUTOCMD_ERR_STS CMD_NOT_ISSUED
+             * (sheets 159/160 PRESENTSTATE[0] "Software Reset For CMD
+             * Line is used to clear the error statuses above and this
+             * status"; sdhci_ti_cmd_held)
+             */
+            s->acmd12errsts &= ~TI_K3_ACMD_CMD_NOT_ISS;
             if (!s->errintsts) {
                 s->norintsts &= ~SDHC_NIS_ERR;
             }
@@ -2409,6 +2514,34 @@ sdhci_write(void *opaque, hwaddr offset, uint64_t val, unsigned size)
             /* the CQE has the bus until software halts it */
             qemu_log_mask(LOG_GUEST_ERROR, "sdhci: command written while "
                           "the command queueing engine runs (not halted)\n");
+            break;
+        }
+        if (sdhci_ti_cmd_held(s)) {
+            /*
+             * TI K3: a command written while Command Inhibit (CMD) is
+             * held by an error is not issued: PRESENTSTATE
+             * CMD_NOT_ISS_BY_ERR "is set to 1 when Host Controller cannot
+             * issue a command after setting Command register"; Command
+             * Inhibit (CMD) "shall remain 1 and the Command Complete is
+             * not set" (sheets 159/160 PRESENTSTATE[27], [0]; TRM
+             * 12.3.6.4.1.10 row M158). SWRST_FOR_CMD clears it.
+             * HW-VERIFY(mmc): the command is dropped, not issued later
+             * once the error status is cleared, and a write-1-to-clear of
+             * the response error alone leaves CMD_NOT_ISS_BY_ERR and
+             * Command Inhibit (CMD) at 1; TI: PRESENTSTATE[27] names only
+             * the setting and SWRST_FOR_CMD as its clear; check: U-Boot
+             * prompt on the EVM, MMCSD0 idle after `mmc dev 0`:
+             * `mw.w 0x04f80052 1` (forced Command Timeout), `mw.l
+             * 0x04f80008 0x10000`, `mw.l 0x04f8000c 0x0d1a0000` (CMD13),
+             * `md.l 0x04f80024 1` reads bits 27 and 0 set and `md.w
+             * 0x04f80030 1` bit 0 clear; `mw.w 0x04f80032 1` then `md.l
+             * 0x04f80024 1` still bits 27 and 0; `mw.b 0x04f8002f 2`
+             * clears both
+             */
+            s->prnsts |= TI_K3_PRNSTS_NOT_ISS;
+            qemu_log_mask(LOG_GUEST_ERROR, "sdhci: CMD%u written while "
+                          "Command Inhibit (CMD) is held by an error: not "
+                          "issued\n", s->cmdreg >> 8);
             break;
         }
 
@@ -2529,7 +2662,7 @@ sdhci_write(void *opaque, hwaddr offset, uint64_t val, unsigned size)
         break;
     case SDHC_ADMAERR:
         if (s->ti_k3) {
-            /* ADMA_ERR_STATUS: access R (sheets 159/160) */
+            /* ADMA_ERR_STATUS: access R (sheets 159/160); HW-VERIFY above */
             break;
         }
         MASKED_WRITE(s->admaerr, mask, value);
@@ -2641,6 +2774,16 @@ sdhci_write(void *opaque, hwaddr offset, uint64_t val, unsigned size)
                        value >> shift, value >> shift);
 }
 
+/*
+ * 8- and 16-bit accesses are taken as on a standard host (Linux's sdhci
+ * core reads and writes the 8- and 16-bit registers by size, also through
+ * TI's sdhci_am654 glue), so a TI K3 host takes them too.
+ * HW-VERIFY(mmc-access): the TI K3 configuration bus takes 8- and 16-bit
+ * accesses to the host registers; TI: J784S4 TRM 12.3.6.1.1 gives the
+ * configuration bus as 32-bit aligned accesses only; check: on a board,
+ * a byte read of HOST_CONTROL1 (offset 28h) and a 16-bit read of
+ * NORMAL_INTR_STS (30h) against the 32-bit read of the same word.
+ */
 static const MemoryRegionOps sdhci_mmio_ops = {
     .read = sdhci_read,
     .write = sdhci_write,

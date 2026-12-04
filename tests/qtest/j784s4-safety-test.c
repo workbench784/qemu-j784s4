@@ -139,9 +139,10 @@ static void test_lbist(void)
     qtest_clock_step(q, 100 * 1000);                      /* run: 10 us */
     g_assert_cmphex(qtest_readl(q, MAIN_R5F2_LBIST + 0x18) & 0x80008000,
                     ==, 0x80000000);
-    qtest_writel(q, MAIN_R5F2_LBIST + 0x18, 0x100);       /* MUX select */
+    /* U-Boot lbist_get_misr(): OUT_MUX_CTL 2 (MISR), MISR_MUX_CTL 0 */
+    qtest_writel(q, MAIN_R5F2_LBIST + 0x18, 0x200);
     g_assert_cmphex(qtest_readl(q, MAIN_R5F2_LBIST + 0x1c), ==, 0x71d66f87);
-    g_assert_cmphex(qtest_readl(q, MAIN_R5F2_LBIST + 0x18), ==, 0x80000100);
+    g_assert_cmphex(qtest_readl(q, MAIN_R5F2_LBIST + 0x18), ==, 0x80000200);
 
     /* every MAIN instance (sheet 76) reads its TRM 5.5.21 expected MISR */
     static const struct { uint32_t off, misr; } inst[] = {
@@ -163,6 +164,7 @@ static void test_lbist(void)
         qtest_clock_step(q, 100 * 1000);
         g_assert_cmphex(qtest_readl(q, b + 0x18) & 0x80000000, ==,
                         0x80000000);
+        qtest_writel(q, b + 0x18, 0x200);                 /* MISR */
         g_assert_cmphex(qtest_readl(q, b + 0x1c), ==, inst[i].misr);
     }
     qtest_quit(q);

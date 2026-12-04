@@ -419,6 +419,41 @@ static void test_systest(void)
 }
 
 /*
+ * A stuck bus (TRM 12.1.3.2.2.10 note): with a device holding SDA low
+ * (input "line-held" 1) software sends nine SCL pulses through SYSTEST
+ * TMODE 3 and reads SDA back; the line reads low until the device lets
+ * go. A held SCL reads low whatever SCL_O drives. In functional mode the
+ * held line's *_I_FUNC bit reads 0.
+ */
+static void test_bus_clear(void)
+{
+    QTestState *qts = init();
+    uint64_t b = 0x02000000;
+    const char *path = "/machine/soc/main_i2c0";
+
+    qtest_set_irq_in(qts, path, "line-held", 1, 1);
+    g_assert_cmphex(qtest_readw(qts, b + SYSTEST), ==, 0x01a0);
+    qtest_writew(qts, b + SYSTEST, 0xb000 | 0x5);     /* SCL_O 1, SDA_O 1 */
+    g_assert_cmphex(qtest_readw(qts, b + SYSTEST), ==, 0xb1ad);
+    for (int i = 0; i < 9; i++) {
+        qtest_writew(qts, b + SYSTEST, 0xb000 | 0x1); /* SCL_O 0 */
+        g_assert_cmphex(qtest_readw(qts, b + SYSTEST), ==, 0xb021);
+        qtest_writew(qts, b + SYSTEST, 0xb000 | 0x5); /* SCL_O 1 */
+        g_assert_cmphex(qtest_readw(qts, b + SYSTEST), ==, 0xb1ad);
+    }
+    qtest_set_irq_in(qts, path, "line-held", 1, 0);   /* released */
+    g_assert_cmphex(qtest_readw(qts, b + SYSTEST), ==, 0xb1ef);
+
+    qtest_set_irq_in(qts, path, "line-held", 0, 1);   /* SCL held */
+    g_assert_cmphex(qtest_readw(qts, b + SYSTEST), ==, 0xb0e7);
+    qtest_writew(qts, b + SYSTEST, 0);
+    g_assert_cmphex(qtest_readw(qts, b + SYSTEST), ==, 0x00e0);
+    qtest_set_irq_in(qts, path, "line-held", 0, 0);
+    g_assert_cmphex(qtest_readw(qts, b + SYSTEST), ==, 0x01e0);
+    qtest_quit(qts);
+}
+
+/*
  * HS mode exists only on I2C0, MCU_I2C0 and WKUP_I2C0 (TRM SPRUJ52E
  * 5.5.19.2, 5.5.19.3): the property the SoC sets per instance.
  */
@@ -613,6 +648,7 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-i2c/regs/soft-reset", test_soft_reset);
     qtest_add_func("/j784s4-i2c/regs/dma", test_dma_regs);
     qtest_add_func("/j784s4-i2c/regs/systest", test_systest);
+    qtest_add_func("/j784s4-i2c/regs/bus-clear", test_bus_clear);
     qtest_add_func("/j784s4-i2c/regs/hs-capable", test_hs_capable);
     qtest_add_func("/j784s4-i2c/regs/lpsc-reset", test_lpsc_reset);
     qtest_add_func("/j784s4-i2c/regs/lpsc-gate", test_lpsc_gate);

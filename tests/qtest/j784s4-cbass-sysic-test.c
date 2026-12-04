@@ -32,7 +32,16 @@
  * - qos-subword: 8- and 16-bit accesses to the two NAVSS MODSS DMSC_QOS
  *   maps (PROXY0_DST_MAP0, SEC_PROXY0_DST_MAP0) read the addressed bytes
  *   of the 32-bit register and a sub-word write keeps the other bytes
- *   (TI silent: HW-VERIFY(bus) in hw/misc/ti-k3-cbass-qos.c).
+ *   (TI silent: HW-VERIFY(bus) in hw/misc/ti-k3-cbass-qos.c);
+ * - isc-dmsc-only: TRM 3.2.3 / 3.2.3.1, the ISCs are configured by the
+ *   DMSC only. Every endpoint above lies in firewall 639
+ *   (WKUP_SMS0_FWMGR_0) region 6, 0x45800000-0x458FFFFF, TIFS alone:
+ *   TIFS (Priv-ID 202, secure) reads the resets and its write lands; the
+ *   A72 (Priv-ID 1, non-secure and secure) and the MCU R5F (Priv-ID 96)
+ *   are refused (read 0, write dropped, logged in WKUP_SMS0_CBASS_GLB
+ *   with Table 3-2 code 3 and the address). qtest's accesses are checked
+ *   as the master check-other / other-privid / -secure name (as the
+ *   firewall qtests of the other TIFS-only blocks do).
  *
  * Copyright (c) 2026 Vectorfield
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -40,6 +49,7 @@
 
 #include "qemu/osdep.h"
 #include "libqtest.h"
+#include "qobject/qdict.h"
 
 #define MACHINE_ARGS    "-machine j784s4-evm"
 
@@ -325,6 +335,108 @@ static void test_qos_subword(void)
     qtest_quit(qts);
 }
 
+/* isc-dmsc-only: firewall 639 and its logger WKUP_SMS0_CBASS_GLB */
+#define FW639_R6        (0x45000000ULL + 639 * 0x400ULL + 6 * 0x20)
+#define GLB_SMS         0x45b00000ULL
+#define GLB_HEADER0     0x24
+#define GLB_HEADER1     0x28
+#define GLB_DATA0       0x2c
+#define GLB_DATA2       0x34
+#define GLB_DATA3       0x38
+
+static void as_master(QTestState *qts, int privid, bool secure)
+{
+    qtest_qom_set_bool(qts, "/machine/soc/fwl", "check-other", true);
+    qobject_unref(qtest_qmp(qts, "{ 'execute': 'qom-set', 'arguments': "
+                            "{ 'path': '/machine/soc/fwl', 'property': "
+                            "'other-privid', 'value': %d } }", privid));
+    qtest_qom_set_bool(qts, "/machine/soc/fwl", "other-secure", secure);
+    qtest_qom_set_bool(qts, "/machine/soc/fwl", "other-user", false);
+}
+
+static uint64_t fwl_blocked(QTestState *qts)
+{
+    QDict *r = qtest_qmp(qts, "{ 'execute': 'qom-get', 'arguments': "
+                         "{ 'path': '/machine/soc/fwl', "
+                         "'property': 'blocked' } }");
+    uint64_t v = qdict_get_uint(r, "return");
+
+    qobject_unref(r);
+    return v;
+}
+
+/* A refused access, logged: code 3, the address, Priv-ID / secure / R-W */
+static void check_refused(QTestState *qts, uint64_t a, int privid,
+                          bool secure, bool write)
+{
+    g_assert_cmphex(rd(qts, GLB_SMS + GLB_HEADER0), ==, 1u << 24 | 639u << 8);
+    g_assert_cmphex(rd(qts, GLB_SMS + GLB_HEADER1), ==, 3u << 16);
+    g_assert_cmphex(rd(qts, GLB_SMS + GLB_DATA0), ==, (uint32_t)a);
+    g_assert_cmphex(rd(qts, GLB_SMS + GLB_DATA2), ==,
+                    (uint32_t)privid | (secure ? 1u << 8 : 0) | 1u << 9 |
+                    (write ? 1u << 13 : 1u << 12));
+    rd(qts, GLB_SMS + GLB_DATA3);           /* clears the notification */
+}
+
+static void test_isc_dmsc_only(void)
+{
+    static const struct {
+        int privid;
+        bool secure;
+    } host[] = {
+        { 1, false },           /* A72, EL1/EL2 non-secure */
+        { 1, true },            /* A72, TF-A / OP-TEE */
+        { 96, true },           /* MCU R5FSS0 core 0 */
+    };
+    QTestState *qts = qtest_init(MACHINE_ARGS);
+    uint64_t n = 0;
+
+    /* region 6 of firewall 639: TIFS only over the ISC space */
+    as_master(qts, 202, true);
+    g_assert_cmphex(rd(qts, FW639_R6), ==, 0x20a);
+    g_assert_cmphex(rd(qts, FW639_R6 + 4), ==, 0xcabbbb);
+    g_assert_cmphex(rd(qts, FW639_R6 + 0x10), ==, 0x45800000);
+    g_assert_cmphex(rd(qts, FW639_R6 + 0x18), ==, 0x458fffff);
+
+    for (int e = 0; e < ARRAY_SIZE(isc); e++) {
+        uint32_t pid = isc[e].privid << 8;
+        uint64_t ctl = isc[e].base + CTL;
+        uint64_t start = isc[e].base + START_L;
+        uint64_t def = region(e, isc[e].regions);
+
+        g_test_message("ISC 0x%" PRIx64, isc[e].base);
+        as_master(qts, 202, true);
+        g_assert_cmphex(rd(qts, ctl), ==, pid);
+        g_assert_cmphex(rd(qts, def), ==, pid | DEF_FIXED);
+        qtest_writel(qts, start, 0x12345000);
+        g_assert_cmphex(rd(qts, start), ==, 0x12345000);
+        g_assert_cmpuint(fwl_blocked(qts), ==, n);
+
+        for (int h = 0; h < ARRAY_SIZE(host); h++) {
+            int id = host[h].privid;
+            bool sec = host[h].secure;
+
+            as_master(qts, id, sec);
+            g_assert_cmphex(rd(qts, ctl), ==, 0);
+            g_assert_cmpuint(fwl_blocked(qts), ==, ++n);
+            check_refused(qts, ctl, id, sec, false);
+            qtest_writel(qts, start, 0);
+            g_assert_cmpuint(fwl_blocked(qts), ==, ++n);
+            check_refused(qts, start, id, sec, true);
+            /* a write to CONTROL: no Priv-ID of the host's own lands */
+            qtest_writel(qts, ctl, (uint32_t)id << 8 | 0xa);
+            g_assert_cmpuint(fwl_blocked(qts), ==, ++n);
+            check_refused(qts, ctl, id, sec, true);
+        }
+
+        /* nothing a host wrote landed */
+        as_master(qts, 202, true);
+        g_assert_cmphex(rd(qts, start), ==, 0x12345000);
+        g_assert_cmphex(rd(qts, ctl), ==, pid);
+    }
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -332,5 +444,6 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-cbass-sysic/isc-access", test_isc_access);
     qtest_add_func("/j784s4-cbass-sysic/qos", test_qos);
     qtest_add_func("/j784s4-cbass-sysic/qos-subword", test_qos_subword);
+    qtest_add_func("/j784s4-cbass-sysic/isc-dmsc-only", test_isc_dmsc_only);
     return g_test_run();
 }

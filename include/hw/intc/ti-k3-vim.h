@@ -40,6 +40,13 @@ struct TIK3VimState {
      */
     uint32_t ecc_ctrl;
     uint32_t ecc_row;
+    /*
+     * Who reports a vector load's forced error (the core's ECC aggregator,
+     * TRM 6.3.2.6.6 "Control and reporting are done by the R5FSS ECC
+     * aggregator"): ti_k3_vim_set_ecc_report(); unset: nobody.
+     */
+    void (*ecc_report)(void *opaque, uint32_t row);
+    void *ecc_report_opaque;
     /* Active interrupts, nested: [0] is the current one (ACTIRQ/ACTFIQ). */
     uint32_t irq_act[TI_K3_VIM_NUM_PRI];
     uint32_t fiq_act[TI_K3_VIM_NUM_PRI];
@@ -54,5 +61,13 @@ struct TIK3VimState {
  * ECC_ERR_CTRL1 (@row, the vector number) for VIM @s.
  */
 void ti_k3_vim_ecc_inject(TIK3VimState *s, uint32_t ctrl, uint32_t row);
+
+/*
+ * @fn(@opaque, row) is called when a vector load meets the forced error
+ * (SEC or DED, as ECC_CTRL holds it), before ERROR_ONCE uses it up.
+ */
+void ti_k3_vim_set_ecc_report(TIK3VimState *s,
+                              void (*fn)(void *opaque, uint32_t row),
+                              void *opaque);
 
 #endif

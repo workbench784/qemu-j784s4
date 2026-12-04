@@ -340,8 +340,9 @@ static void rx_setup(QTestState *qts, uint32_t x, uint32_t y, uint32_t peer)
 /*
  * RX X-Y (TRM 10.3.1.2.3.1.1, 10.3.1.2.5.3.1): each request edge makes Y
  * reads of X bytes from the UART's RHR towards the rchan. Back-pressure:
- * with no TR descriptor in the free queue the burst is held and no new
- * one starts; the pending request is served once the descriptor comes.
+ * with no TR descriptor in the free queue the bursts stay in the source
+ * channel's 128-byte FIFO (TRM 10.3.1.1.1), a second request is read in
+ * beside the first; both go once the descriptor comes.
  */
 static void test_rx_xy(void)
 {
@@ -359,14 +360,15 @@ static void test_rx_xy(void)
     qtest_clock_step(qts, 100000);
     g_assert_cmpuint(rx_level(qts), ==, 12);
 
-    /* no descriptor: one burst taken and held, the next request waits */
+    /* no descriptor: both bursts taken into the channel's FIFO */
     pulse(qts, "dma-req");
     g_assert_cmpuint(rx_level(qts), ==, 8);
     pulse(qts, "dma-req");
-    g_assert_cmpuint(rx_level(qts), ==, 8);
+    g_assert_cmpuint(rx_level(qts), ==, 4);
     g_assert_cmpuint(qtest_readl(qts, RCHANRT + RT_BCNT), ==, 0);
+    g_assert_cmpuint(qtest_readl(qts, RCHANRT + RT_PEER4), ==, 8);
 
-    /* a TR of 8 bytes: the held burst, then the pending request */
+    /* a TR of 8 bytes: the two held bursts */
     trpd_write(qts, DESC, 1, BUF, 8, RXQ);
     qtest_writeq(qts, RING_FIFO(FDQ) + 0x200 + 0x1f8, DESC);
     qtest_clock_step(qts, 100000);
@@ -460,6 +462,77 @@ static void test_rx_edge(void)
     g_assert_cmpuint(rx_bcnt(qts), ==, 32);
     g_assert_cmpuint(EVENTCNT(qtest_readl(qts, RCHANRT + RT_PEER3)), ==, 0);
     g_assert_cmpuint(qtest_readl(qts, RCHANRT + RT_PEER4), ==, 32);
+    qtest_quit(qts);
+}
+
+/*
+ * Emulation suspend (TRM 10.3.1.2.2.3): with the PDMA's EMUSUSP input
+ * high, a channel with RT_ENABLE.FREE 0 stops at its next X-Y boundary:
+ * its request edges are counted as under PAUSE and served on the resume;
+ * with FREE 1 it runs on regardless.
+ */
+#define PEER_FREE           (1U << 0)
+
+static void spi_suspend(QTestState *qts, int level)
+{
+    qtest_set_irq_in(qts, SPI_PDMA_PATH, "emususp", 0, level);
+    qtest_clock_step(qts, 100000);
+}
+
+static void test_emususp(void)
+{
+    QTestState *qts = start();
+
+    g_assert_true(ring_cfg(qts, FDQ, DMA_MEM + 0x8000));
+    g_assert_true(ring_cfg(qts, RXQ, DMA_MEM + 0x9000));
+    g_assert_true(rx_tr_ch_cfg(qts, RCH, RXQ));
+    g_assert_true(rx_flow_cfg(qts, RCH, RXQ, FDQ));
+    g_assert_true(psil(qts, PSIL_PAIR, 0x4600, 0x9000 + RCH));
+    qtest_writel(qts, RCHANRT + RT_PEER0, STATIC_XY(3, 2));
+    qtest_writel(qts, RCHANRT + RT_CTL, RT_CTL_EN);
+    trpd_write(qts, DESC, 1, BUF, 256, RXQ);
+    qtest_writeq(qts, RING_FIFO(FDQ) + 0x200 + 0x1f8, DESC);
+    qtest_writel(qts, RCHANRT + RT_PEER_RT_EN, PEER_EN);
+
+    /* running: one burst of 8 */
+    spi_req(qts, 1);
+    spi_req(qts, 0);
+    g_assert_cmpuint(rx_bcnt(qts), ==, 8);
+
+    /* suspended, FREE 0: two edges counted, nothing moves */
+    spi_suspend(qts, 1);
+    spi_req(qts, 1);
+    spi_req(qts, 0);
+    spi_req(qts, 1);
+    spi_req(qts, 0);
+    g_assert_cmpuint(rx_bcnt(qts), ==, 8);
+    g_assert_cmpuint(EVENTCNT(qtest_readl(qts, RCHANRT + RT_PEER3)), ==, 2);
+    g_assert_cmphex(qtest_readl(qts, RCHANRT + RT_PEER_RT_EN) & PEER_PAUSE,
+                    ==, 0);
+
+    /* resumed: the two counted bursts go */
+    spi_suspend(qts, 0);
+    g_assert_cmpuint(rx_bcnt(qts), ==, 24);
+    g_assert_cmpuint(EVENTCNT(qtest_readl(qts, RCHANRT + RT_PEER3)), ==, 0);
+
+    /* FREE 1: the suspend is not honoured */
+    qtest_writel(qts, RCHANRT + RT_PEER_RT_EN, PEER_EN | PEER_FREE);
+    g_assert_cmphex(qtest_readl(qts, RCHANRT + RT_PEER_RT_EN) & PEER_FREE,
+                    ==, PEER_FREE);
+    spi_suspend(qts, 1);
+    spi_req(qts, 1);
+    spi_req(qts, 0);
+    g_assert_cmpuint(rx_bcnt(qts), ==, 32);
+
+    /* FREE cleared while suspended: the channel stops from there */
+    qtest_writel(qts, RCHANRT + RT_PEER_RT_EN, PEER_EN);
+    spi_req(qts, 1);
+    spi_req(qts, 0);
+    g_assert_cmpuint(rx_bcnt(qts), ==, 32);
+    g_assert_cmpuint(EVENTCNT(qtest_readl(qts, RCHANRT + RT_PEER3)), ==, 1);
+    spi_suspend(qts, 0);
+    g_assert_cmpuint(rx_bcnt(qts), ==, 40);
+    g_assert_cmpuint(qtest_readl(qts, RCHANRT + RT_PEER4), ==, 40);
     qtest_quit(qts);
 }
 
@@ -825,6 +898,116 @@ static void test_rx_eol(void)
     g_assert_cmpuint(qtest_readl(qts, RING_RT(RXQ) + RING_OCC), ==, 1);
     g_assert_cmphex(qtest_readq(qts, RING_FIFO(RXQ) + 0x1f8), ==, DESC);
     qtest_quit(qts);
+}
+
+/*
+ * The same STATIC_TR_Z EOL into a packet-mode rchan (TISCI RX_CH_CFG chan
+ * type 2, host descriptors): TRM Table 10-92 "EOL Asserted Prematurely"
+ * on a packet channel is an error: error flag set (RCHANRT_CTL RX_ERROR,
+ * bit 0), the channel paused when RX_PAUSE_ON_ERR is set, no data
+ * transfer, the data flushed, no event. First Z 1 without EOL: one 4-byte
+ * packet arrives (the path works); then Z 1 with EOL: the burst is read
+ * from the UART, no descriptor is used, nothing is written.
+ */
+#define RT_CTL_PAUSE        (1U << 29)
+#define RT_CTL_ERROR        (1U << 0)
+
+static bool rx_pkt_ch_cfg(QTestState *qts, uint16_t index, uint16_t cq,
+                          bool pause_on_err)
+{
+    Msg m = msg(RX_CH_CFG);
+
+    stl_le_p(&m.b[8], 0x5e1f);
+    stw_le_p(&m.b[12], DEV_UDMAP);
+    stw_le_p(&m.b[14], index);
+    stw_le_p(&m.b[16], 16);             /* rx_fetch_size */
+    stw_le_p(&m.b[18], cq);
+    m.b[28] = pause_on_err;             /* rx_pause_on_err */
+    m.b[30] = 2;                        /* rx_chan_type: packet, PBRR */
+    m.b[33] = 3;
+    return xfer(qts, &m);
+}
+
+/* a host packet descriptor (TRM Table 10-3) with one buffer, all zero */
+static void hpd_write(QTestState *qts, uint64_t d, uint64_t buf,
+                      uint32_t buflen)
+{
+    uint8_t z[64] = { 0 };
+
+    qtest_memwrite(qts, d, z, sizeof(z));
+    qtest_writel(qts, d, 1U << 30);
+    qtest_writel(qts, d + 4, 0x3fff);
+    qtest_writel(qts, d + 8, RXQ);
+    qtest_writel(qts, d + 24, (uint32_t)buf);
+    qtest_writel(qts, d + 32, buflen);
+    qtest_writel(qts, d + 36, buflen);
+    qtest_writel(qts, d + 40, (uint32_t)buf);
+}
+
+static void rx_eol_packet(bool pause_on_err)
+{
+    QTestState *qts = start();
+    uint8_t in[12], got[8], ee[8];
+    uint32_t ctl, rxq_occ;
+
+    uart_up(qts);
+    g_assert_true(ring_cfg(qts, FDQ, DMA_MEM + 0x8000));
+    g_assert_true(ring_cfg(qts, RXQ, DMA_MEM + 0x9000));
+    g_assert_true(rx_pkt_ch_cfg(qts, RCH, RXQ, pause_on_err));
+    g_assert_true(rx_flow_cfg(qts, RCH, RXQ, FDQ));
+    g_assert_true(psil(qts, PSIL_PAIR, SRC_THREAD, 0x9000 + RCH));
+    qtest_writel(qts, RCHANRT + RT_PEER0, STATIC_XY(0, 4));
+    qtest_writel(qts, RCHANRT + RT_PEER1, 1);       /* Z 1, no EOL */
+    qtest_writel(qts, RCHANRT + RT_CTL, RT_CTL_EN);
+    qtest_memset(qts, BUF, 0xee, 0x200);
+    memset(ee, 0xee, sizeof(ee));
+    hpd_write(qts, DESC, BUF, 8);
+    hpd_write(qts, DESC + 0x100, BUF + 0x100, 8);
+    qtest_writeq(qts, RING_FIFO(FDQ) + 0x200 + 0x1f8, DESC);
+    qtest_writeq(qts, RING_FIFO(FDQ) + 0x200 + 0x1f8, DESC + 0x100);
+    qtest_writel(qts, RCHANRT + RT_PEER_RT_EN, PEER_EN);
+    pattern(in, sizeof(in), 0x71);
+    uart_loop_in(qts, in, sizeof(in));
+    g_assert_cmpuint(rx_level(qts), ==, 12);
+
+    /* Z 1 without EOL: a packet of the 4 bytes, no error */
+    pulse(qts, "dma-req");
+    qtest_clock_step(qts, 100000);
+    g_assert_cmpuint(rx_level(qts), ==, 8);
+    g_assert_cmpuint(qtest_readl(qts, RING_RT(RXQ) + RING_OCC), ==, 1);
+    g_assert_cmphex(qtest_readq(qts, RING_FIFO(RXQ) + 0x1f8), ==, DESC);
+    g_assert_cmpuint(qtest_readl(qts, DESC) & 0x3fffff, ==, 4);
+    qtest_memread(qts, BUF, got, 4);
+    g_assert_cmpmem(got, 4, in, 4);
+    g_assert_cmphex(qtest_readl(qts, RCHANRT + RT_CTL) & RT_CTL_ERROR, ==, 0);
+    rxq_occ = qtest_readl(qts, RING_RT(RXQ) + RING_OCC);
+
+    /* Z 1 with EOL: an error, no data placed, no descriptor taken */
+    qtest_writel(qts, RCHANRT + RT_PEER1, STATIC_Z_EOL | 1);
+    pulse(qts, "dma-req");
+    qtest_clock_step(qts, 100000);
+    g_assert_cmpuint(rx_level(qts), ==, 4);
+    ctl = qtest_readl(qts, RCHANRT + RT_CTL);
+    g_test_message("RCHANRT_CTL after the EOL: %08x", ctl);
+    g_assert_cmphex(ctl & RT_CTL_ERROR, ==, RT_CTL_ERROR);
+    g_assert_cmphex(ctl & RT_CTL_EN, ==, RT_CTL_EN);
+    g_assert_cmphex(ctl & RT_CTL_PAUSE, ==, pause_on_err ? RT_CTL_PAUSE : 0);
+    g_assert_cmpuint(qtest_readl(qts, RING_RT(RXQ) + RING_OCC), ==, rxq_occ);
+    g_assert_cmpuint(qtest_readl(qts, RING_RT(FDQ) + RING_OCC), ==, 1);
+    qtest_memread(qts, BUF + 0x100, got, 8);
+    g_assert_cmpmem(got, 8, ee, 8);
+    g_assert_cmpuint(qtest_readl(qts, DESC + 0x100) & 0x3fffff, ==, 0);
+    qtest_quit(qts);
+}
+
+static void test_rx_eol_packet(void)
+{
+    rx_eol_packet(false);
+}
+
+static void test_rx_eol_packet_pause(void)
+{
+    rx_eol_packet(true);
 }
 
 static QTestState *start_mcan(void)
@@ -1573,6 +1756,251 @@ static void test_mcu_uart_tx_dma_mode_first(void)
 #define IER                 0x04
 #define STATIC_BURST        (1U << 31)
 
+/*
+ * The MCAN mode channels of MCU_PDMA0 (channels 4-6, MCU_MCAN0; TRM
+ * Tables 10-207/10-208) and MCU_PDMA2 (channels 1-3, MCU_MCAN1; Tables
+ * 10-211/10-212) move data (10.3.1.1.1.1, 10.3.1.1.1.3): the first Tx
+ * channel of each (threads 0xf104 / 0xf301) on MCU UDMAP tchan 2 takes a
+ * 24-byte packet (T0 ID 5, T1 DLC 8, 16 data bytes) with Y = 16 into the
+ * MCAN's Tx Buffer 0 (its message RAM + 0) as two frames, the second
+ * reusing the first's header, each sent by the PDMA's TXBAR write
+ * (TXBTO); the other MCU MCAN on the same CAN bus takes both frames into
+ * its Rx FIFO 0.
+ */
+#define MCU_MCAN_SS(n)      (0x40520000ULL + (n) * 0x40000)
+#define MCU_MCAN_CORE(n)    (MCU_MCAN_SS(n) + 0x8000)
+#define MCU_MCAN_MRAM(n)    (MCU_MCAN_SS(n) - 0x20000)
+
+static void mcu_mcan_up(QTestState *qts, int n)
+{
+    uint64_t c = MCU_MCAN_CORE(n);
+
+    qtest_writel(qts, c + M_CCCR, 1);
+    qtest_writel(qts, c + M_CCCR, 3);
+    qtest_writel(qts, c + M_RXF0C, M_RXF0 | 16 << 16);
+    qtest_writel(qts, c + M_RXESC, 0x777);
+    qtest_writel(qts, c + M_TXBC, 0 | 3 << 16);
+    qtest_writel(qts, c + M_TXESC, 7);
+    qtest_writel(qts, c + M_CCCR, 0);
+}
+
+static void mcu_mcan_tx_one(int n, uint32_t thread)
+{
+    QTestState *qts = qtest_init("-object can-bus,id=canbus "
+                                 "-machine j784s4-evm,offscope-alarm=off,"
+                                 "mcan-mcu0-bus=canbus,"
+                                 "mcan-mcu1-bus=canbus "
+                                 "-global m_can.timing=instant");
+    uint64_t tx = MCU_MCAN_CORE(n), rx = MCU_MCAN_CORE(!n);
+    uint8_t pkt[24];
+
+    while (qtest_readl(qts, SP_RT(TISCI_RX)) & 0xff) {
+        qtest_readl(qts, SP_TARGET(TISCI_RX) + 0x3c);
+    }
+    mcu_navss();
+    mcu_mcan_up(qts, 0);
+    mcu_mcan_up(qts, 1);
+    g_assert_true(ring_cfg(qts, MCU_TCH, DMA_MEM + 0x8000));
+    g_assert_true(ring_cfg(qts, MCU_TXCQ, DMA_MEM + 0x9000));
+    g_assert_true(tx_tr_ch_cfg(qts, MCU_TCH, MCU_TXCQ));
+    g_assert_true(psil(qts, PSIL_PAIR, 0x6000 + MCU_TCH, thread));
+    qtest_writel(qts, MCU_TCHANRT + RT_PEER0, STATIC_XY(0, 16));
+    qtest_writel(qts, MCU_TCHANRT + RT_CTL, RT_CTL_EN);
+    qtest_writel(qts, MCU_TCHANRT + RT_PEER_RT_EN, PEER_EN);
+
+    stl_le_p(pkt, M_STD(5));
+    stl_le_p(pkt + 4, M_DLC(8));
+    pattern(pkt + 8, 16, 0x61 + n);
+    qtest_memwrite(qts, SRC, pkt, sizeof(pkt));
+    trpd_write(qts, DESC, 1, SRC, sizeof(pkt), MCU_TXCQ);
+    qtest_writeq(qts, MCU_RING_FIFO(MCU_TCH) + 0x200 + 0x1f8, DESC);
+    qtest_clock_step(qts, 100000);
+    qtest_clock_step(qts, 100000);
+
+    /* Tx Buffer 0: the header, the last 8 bytes; sent, nothing pending */
+    g_assert_cmphex(qtest_readl(qts, tx + M_TXBTO), ==, 1);
+    g_assert_cmphex(qtest_readl(qts, tx + M_TXBRP), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, MCU_MCAN_MRAM(n)), ==, M_STD(5));
+    g_assert_cmphex(qtest_readl(qts, MCU_MCAN_MRAM(n) + 8), ==,
+                    (uint32_t)ldl_le_p(pkt + 16));
+    g_assert_cmphex(qtest_readl(qts, MCU_MCAN_MRAM(n) + 12), ==,
+                    (uint32_t)ldl_le_p(pkt + 20));
+    g_assert_cmpuint(qtest_readl(qts, MCU_TCHANRT + RT_BCNT), ==, 24);
+    g_assert_cmpuint(qtest_readl(qts, MCU_TCHANRT + RT_PEER4), ==, 24);
+    g_assert_cmpuint(qtest_readl(qts, MCU_RING_RT(MCU_TXCQ) + RING_OCC),
+                     ==, 1);
+    /* the other MCU MCAN: both frames, in order, in Rx FIFO 0 */
+    g_assert_cmpuint(qtest_readl(qts, rx + M_RXF0S) & 0x7f, ==, 2);
+    for (int f = 0; f < 2; f++) {
+        uint64_t e = MCU_MCAN_MRAM(!n) + M_RXF0 + f * M_ELEM;
+
+        g_assert_cmphex(qtest_readl(qts, e) & 0x1fffffff, ==, M_STD(5));
+        g_assert_cmphex((qtest_readl(qts, e + 4) >> 16) & 0xf, ==, 8);
+        g_assert_cmphex(qtest_readl(qts, e + 8), ==,
+                        (uint32_t)ldl_le_p(pkt + 8 + 8 * f));
+        g_assert_cmphex(qtest_readl(qts, e + 12), ==,
+                        (uint32_t)ldl_le_p(pkt + 12 + 8 * f));
+    }
+    qtest_quit(qts);
+}
+
+static void test_mcu_mcan_tx(void)
+{
+    mcu_mcan_tx_one(0, 0xf104);         /* MCU_PDMA0 channel 4 */
+    mcu_mcan_tx_one(1, 0xf301);         /* MCU_PDMA2 channel 1 */
+}
+
+/*
+ * MCAN Rx on the MCU PDMAs (TRM 10.3.1.1.1.1, 10.3.1.1.1.3,
+ * 10.3.1.2.5.3.2): MCU_MCAN0's FE1 goes to MCU_PDMA0 Rx channel 4
+ * (thread 0x7104), MCU_MCAN1's to MCU_PDMA2 Rx channel 1 (0x7301). The
+ * receiving MCAN takes ID 5 into Rx Buffer 0 with filter event code 2
+ * (channel offset 0, buffer 0, Table 10-155); a MAIN rchan in TR mode,
+ * Y 16, Z 1, paired with the thread. Paused, the event is counted and
+ * the buffer stays the MCAN's New Data; unpaused, the PDMA copies the
+ * 16-byte element (header, DLC 8, the data) into one packet and gives
+ * the buffer back (NDAT1 cleared).
+ */
+static void mcu_mcan_rx_one(int n, uint32_t thread)
+{
+    QTestState *qts = qtest_init("-object can-bus,id=canbus "
+                                 "-machine j784s4-evm,offscope-alarm=off,"
+                                 "mcan-mcu0-bus=canbus,"
+                                 "mcan-mcu1-bus=canbus "
+                                 "-global m_can.timing=instant");
+    uint64_t rx = MCU_MCAN_CORE(n), tx = MCU_MCAN_CORE(!n);
+    uint64_t te = MCU_MCAN_MRAM(!n);
+    uint8_t got[24];
+
+    while (qtest_readl(qts, SP_RT(TISCI_RX)) & 0xff) {
+        qtest_readl(qts, SP_TARGET(TISCI_RX) + 0x3c);
+    }
+    navss_dev = 280;
+    ringacc_dev = 315;
+    udmap_dev = 319;
+    mcu_mcan_up(qts, !n);
+    qtest_writel(qts, rx + M_CCCR, 1);
+    qtest_writel(qts, rx + M_CCCR, 3);
+    qtest_writel(qts, rx + M_SIDFC, M_SIDF | 1 << 16);
+    qtest_writel(qts, rx + M_RXF0C, M_RXF0 | 16 << 16);
+    qtest_writel(qts, rx + M_RXBC, M_RXB);
+    qtest_writel(qts, rx + M_RXESC, 0x777);
+    qtest_writel(qts, MCU_MCAN_MRAM(n) + M_SIDF, M_SF_RXB(5, 2, 0));
+    qtest_writel(qts, rx + M_CCCR, 0);
+
+    g_assert_true(ring_cfg(qts, FDQ, DMA_MEM + 0xa000));
+    g_assert_true(ring_cfg(qts, RXQ, DMA_MEM + 0xb000));
+    g_assert_true(rx_tr_ch_cfg(qts, RCH, RXQ));
+    g_assert_true(rx_flow_cfg(qts, RCH, RXQ, FDQ));
+    g_assert_true(psil(qts, PSIL_PAIR, thread, 0x9000 + RCH));
+    qtest_writel(qts, RCHANRT + RT_PEER0, STATIC_XY(0, 16));
+    qtest_writel(qts, RCHANRT + RT_PEER1, 1);
+    qtest_writel(qts, RCHANRT + RT_CTL, RT_CTL_EN);
+    qtest_writel(qts, RCHANRT + RT_PEER_RT_EN, PEER_EN | PEER_PAUSE);
+    qtest_memset(qts, BUF, 0, sizeof(got));
+    trpd_write(qts, DESC + 0x400, 1, BUF, 16, RXQ);
+    qtest_writeq(qts, RING_FIFO(FDQ) + 0x200 + 0x1f8, DESC + 0x400);
+
+    /* the other MCU MCAN sends ID 5 from its Tx Buffer 0 */
+    qtest_writel(qts, te, M_STD(5));
+    qtest_writel(qts, te + 4, M_DLC(8));
+    qtest_writel(qts, te + 8, 0x11223344 + n);
+    qtest_writel(qts, te + 12, 0x55667788 + n);
+    qtest_writel(qts, tx + M_TXBAR, 1);
+    qtest_clock_step(qts, 100000);
+
+    /* paused: the event counted, nothing read, the buffer still New Data */
+    g_assert_cmphex(qtest_readl(qts, rx + M_NDAT1), ==, 0x1);
+    g_assert_cmpuint(EVENTCNT(qtest_readl(qts, RCHANRT + RT_PEER3)), ==, 1);
+    g_assert_cmpuint(qtest_readl(qts, RCHANRT + RT_BCNT), ==, 0);
+
+    qtest_writel(qts, RCHANRT + RT_PEER_RT_EN, PEER_EN);
+    qtest_clock_step(qts, 100000);
+    g_assert_cmpuint(EVENTCNT(qtest_readl(qts, RCHANRT + RT_PEER3)), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, rx + M_NDAT1), ==, 0);
+    g_assert_cmpuint(qtest_readl(qts, RCHANRT + RT_BCNT), ==, 16);
+    g_assert_cmpuint(qtest_readl(qts, RCHANRT + RT_PEER4), ==, 16);
+    g_assert_cmpuint(qtest_readl(qts, RING_RT(RXQ) + RING_OCC), ==, 1);
+    qtest_memread(qts, BUF, got, sizeof(got));
+    g_assert_cmphex((uint32_t)ldl_le_p(got) & 0x1fffffff, ==, M_STD(5));
+    g_assert_cmphex(((uint32_t)ldl_le_p(got + 4) >> 16) & 0xf, ==, 8);
+    g_assert_cmphex((uint32_t)ldl_le_p(got + 8), ==, 0x11223344 + n);
+    g_assert_cmphex((uint32_t)ldl_le_p(got + 12), ==, 0x55667788 + n);
+    g_assert_cmphex(got[16], ==, 0);
+    qtest_quit(qts);
+}
+
+static void test_mcu_mcan_rx(void)
+{
+    mcu_mcan_rx_one(0, 0x7104);         /* MCU_PDMA0 channel 4 */
+    mcu_mcan_rx_one(1, 0x7301);         /* MCU_PDMA2 channel 1 */
+}
+
+/*
+ * X-Y burst reads on MCU_PDMA3 (MCU_PDMA_ADC, TRM 10.3.1.1.1.4): MCU ADC1
+ * puts eight one-shot samples (step id tagged) into FIFO0; channel 2
+ * (thread 0x7402, FIFO 0x40218100) with static TR BURST, X 32-bit, Y 8
+ * reads them as one 32-byte burst over the 64-byte window (each word of
+ * the window is the same FIFO): the eight words land in order in the TR,
+ * FIFO0 is empty. The request line is driven by the test (Level, as
+ * adc-level), and the channel goes on reading the empty FIFO into its
+ * 128-byte Rx FIFO while it is high.
+ */
+#define MCU_ADC1            0x40210000ULL
+#define ADC_PDMA_PATH       "/machine/soc/mcu-pdma-adc"
+
+static void test_mcu_adc_burst(void)
+{
+    QTestState *qts = start();
+    uint8_t got[36];
+
+    qtest_clock_step(qts, 100000);              /* the FIFO RAM init */
+    qtest_writel(qts, MCU_ADC1 + 0x40, 0x6);    /* CONTROL: STEP_ID_TAG */
+    for (int j = 0; j < 8; j++) {
+        char name[16];
+
+        snprintf(name, sizeof(name), "adc-ch%d", j);
+        qtest_qmp_assert_success(qts, "{ 'execute': 'qom-set', 'arguments':"
+                                 " { 'path': '/machine/soc/mcu-adc1',"
+                                 " 'property': %s, 'value': %d } }",
+                                 name, 0x100 + 0x11 * j);
+        /* one-shot, FIFO0, INP j, INM VREFN */
+        qtest_writel(qts, MCU_ADC1 + 0x64 + 8 * j, (j << 19) | (8U << 15));
+    }
+    qtest_writel(qts, MCU_ADC1 + 0x40, 0x7);    /* then MODULE_ENABLE */
+    qtest_writel(qts, MCU_ADC1 + 0x54, 0x1fe);  /* STEPENABLE steps 0-7 */
+    qtest_clock_step(qts, 100000);
+    g_assert_cmpuint(qtest_readl(qts, MCU_ADC1 + 0xe4), ==, 8);
+
+    g_assert_true(ring_cfg(qts, FDQ, DMA_MEM + 0x8000));
+    g_assert_true(ring_cfg(qts, RXQ, DMA_MEM + 0x9000));
+    g_assert_true(rx_tr_ch_cfg(qts, RCH, RXQ));
+    g_assert_true(rx_flow_cfg(qts, RCH, RXQ, FDQ));
+    g_assert_true(psil(qts, PSIL_PAIR, 0x7402, 0x9000 + RCH));
+    qtest_writel(qts, RCHANRT + RT_PEER0, STATIC_BURST | STATIC_XY(3, 8));
+    g_assert_cmphex(qtest_readl(qts, RCHANRT + RT_PEER0), ==,
+                    STATIC_BURST | STATIC_XY(3, 8));
+    qtest_writel(qts, RCHANRT + RT_CTL, RT_CTL_EN);
+    qtest_memset(qts, BUF, 0, sizeof(got));
+    trpd_write(qts, DESC, 1, BUF, 32, RXQ);
+    qtest_writeq(qts, RING_FIFO(FDQ) + 0x200 + 0x1f8, DESC);
+    qtest_writel(qts, RCHANRT + RT_PEER_RT_EN, PEER_EN);
+
+    qtest_set_irq_in(qts, ADC_PDMA_PATH, "dma-req", 2, 1);
+    qtest_clock_step(qts, 1000000);
+    qtest_set_irq_in(qts, ADC_PDMA_PATH, "dma-req", 2, 0);
+    g_assert_cmpuint(rx_bcnt(qts), ==, 32);
+    g_assert_cmpuint(qtest_readl(qts, RING_RT(RXQ) + RING_OCC), ==, 1);
+    g_assert_cmpuint(qtest_readl(qts, MCU_ADC1 + 0xe4), ==, 0);
+    qtest_memread(qts, BUF, got, sizeof(got));
+    for (int j = 0; j < 8; j++) {
+        g_assert_cmphex((uint32_t)ldl_le_p(got + 4 * j), ==,
+                        (uint32_t)j << 16 | (0x100 + 0x11 * j));
+    }
+    g_assert_cmphex((uint32_t)ldl_le_p(got + 32), ==, 0);
+    qtest_quit(qts);
+}
+
 static void test_rx_burst(void)
 {
     QTestState *qts = start();
@@ -1767,7 +2195,7 @@ static void mcasp_wr(QTestState *qts, uint32_t off, uint32_t v)
     qtest_writel(qts, MCASP0 + off, v);
 }
 
-static void mcasp_loop(bool fifo)
+static void mcasp_loop(bool fifo, uint32_t burst)
 {
     QTestState *qts = start();
     uint32_t y = fifo ? 4 : 1;
@@ -1778,7 +2206,7 @@ static void mcasp_loop(bool fifo)
     g_assert_true(ring_cfg(qts, TXCQ, DMA_MEM + 0x9000));
     g_assert_true(tx_tr_ch_cfg(qts, MCASP_TCH, TXCQ));
     g_assert_true(psil(qts, PSIL_PAIR, 0x1000 + MCASP_TCH, 0xc400));
-    qtest_writel(qts, MCASP_TCHANRT + RT_PEER0, STATIC_XY(3, y));
+    qtest_writel(qts, MCASP_TCHANRT + RT_PEER0, burst | STATIC_XY(3, y));
     qtest_writel(qts, MCASP_TCHANRT + RT_CTL, RT_CTL_EN);
     qtest_writel(qts, MCASP_TCHANRT + RT_PEER_RT_EN, PEER_EN);
     /* the rchan: TR mode, its flow's free queue and receive queue */
@@ -1787,7 +2215,7 @@ static void mcasp_loop(bool fifo)
     g_assert_true(rx_tr_ch_cfg(qts, MCASP_RCH, RXQ));
     g_assert_true(rx_flow_cfg(qts, MCASP_RCH, RXQ, FDQ));
     g_assert_true(psil(qts, PSIL_PAIR, 0x4400, 0x9000 + MCASP_RCH));
-    qtest_writel(qts, MCASP_RCHANRT + RT_PEER0, STATIC_XY(3, y));
+    qtest_writel(qts, MCASP_RCHANRT + RT_PEER0, burst | STATIC_XY(3, y));
     qtest_writel(qts, MCASP_RCHANRT + RT_CTL, RT_CTL_EN);
     qtest_writel(qts, MCASP_RCHANRT + RT_PEER_RT_EN, PEER_EN);
 
@@ -1852,12 +2280,25 @@ static void mcasp_loop(bool fifo)
 
 static void test_mcasp_afifo(void)
 {
-    mcasp_loop(true);
+    mcasp_loop(true, 0);
 }
 
 static void test_mcasp_direct(void)
 {
-    mcasp_loop(false);
+    mcasp_loop(false, 0);
+}
+
+/*
+ * PDMA6 (PDMA_MCASP_G0, TRM 10.3.1.1.1.6): read and write bursts of up to
+ * 64 bytes. The same McASP0 AFIFO loop with BURST set in both static TRs
+ * (10.3.1.2.4.4.1.1): each event's 4 samples go to and come from the DATA
+ * port as one burst of 32-bit data phases at incrementing addresses
+ * (02B08000h + 4 k, every offset of the 4 KiB window being the one port),
+ * and every word arrives in order both ways.
+ */
+static void test_mcasp_afifo_burst(void)
+{
+    mcasp_loop(true, STATIC_BURST);
 }
 
 /*
@@ -1966,12 +2407,15 @@ static void test_chan_reset(void)
  * reset 0h). After RM_PSIL_PAIR word 0x0 names the rchan's thread; once
  * word 0x2 is cleared, 0x0 and 0x1 read 0 and setting ENABLE again does
  * not link the thread back: a request reads nothing from the UART until
- * the thread is paired again.
+ * the thread is paired again. The reset is local: "it does not reset the
+ * paired-DMA peer", so the rchan's own PSI-L thread keeps its global
+ * enable and the rchan stays enabled (RT_CTL EN).
  */
 static void test_chan_reset_pairing(void)
 {
     QTestState *qts = start();
     uint8_t in[8], got[4];
+    uint32_t peer_en;
 
     uart_up(qts);
     rx_setup(qts, 0, 4, PEER_EN);
@@ -1981,10 +2425,15 @@ static void test_chan_reset_pairing(void)
                     0x9000 + RCH);
     pattern(in, sizeof(in), 0x35);
     uart_loop_in(qts, in, sizeof(in));
+    peer_en = psilcfg_rd(qts, 0x9000 + RCH, 0x2);
 
     psilcfg_wr(qts, SRC_THREAD, 0x2, 0);
     g_assert_cmphex(psilcfg_rd(qts, SRC_THREAD, 0x0), ==, 0);
     g_assert_cmphex(psilcfg_rd(qts, SRC_THREAD, 0x1), ==, 0);
+    /* the paired-DMA peer is not reset */
+    g_assert_cmphex(psilcfg_rd(qts, 0x9000 + RCH, 0x2), ==, peer_en);
+    g_assert_cmphex(qtest_readl(qts, RCHANRT + RT_CTL) & RT_CTL_EN, ==,
+                    RT_CTL_EN);
 
     /* enabled again, unpaired: the request is not served */
     psilcfg_wr(qts, SRC_THREAD, 0x2, 0x80000000);
@@ -2256,11 +2705,10 @@ static void test_x_codes(void)
  * Table 10-213: MCU ADC1's FIFO0 request is a Level trigger:
  * MCU_PDMA_ADC channel 2 (thread 0x7402, ADC1 FIFO0 0x40218100) runs
  * burst after burst while the line is high (here until its 16-byte TR is
- * full and one more burst waits for the rchan), and nothing more once it
- * is low. The line is driven by the test; the ADC is idle.
+ * full and then until the channel's 128-byte Rx FIFO is full, TRM
+ * 10.3.1.1.1.4: 16 + 128 bytes read), and nothing more once it is low.
+ * The line is driven by the test; the ADC is idle.
  */
-#define ADC_PDMA_PATH       "/machine/soc/mcu-pdma-adc"
-
 static void test_adc_level(void)
 {
     QTestState *qts = start();
@@ -2280,15 +2728,90 @@ static void test_adc_level(void)
     qtest_clock_step(qts, 1000000);
     g_assert_cmpuint(rx_bcnt(qts), ==, 16);
     g_assert_cmpuint(qtest_readl(qts, RING_RT(RXQ) + RING_OCC), ==, 1);
-    g_assert_cmpuint(qtest_readl(qts, RCHANRT + RT_PEER4), ==, 20);
+    g_assert_cmpuint(qtest_readl(qts, RCHANRT + RT_PEER4), ==, 16 + 128);
 
-    /* low: the burst held goes to the next TR, nothing more is read */
+    /* low: the held bytes go to the next TR, nothing more is read */
     qtest_set_irq_in(qts, ADC_PDMA_PATH, "dma-req", 2, 0);
     trpd_write(qts, DESC + 0x400, 1, BUF + 0x100, 16, RXQ);
     qtest_writeq(qts, RING_FIFO(FDQ) + 0x200 + 0x1f8, DESC + 0x400);
     qtest_clock_step(qts, 1000000);
-    g_assert_cmpuint(rx_bcnt(qts), ==, 20);
-    g_assert_cmpuint(qtest_readl(qts, RCHANRT + RT_PEER4), ==, 20);
+    g_assert_cmpuint(rx_bcnt(qts), ==, 32);
+    g_assert_cmpuint(qtest_readl(qts, RCHANRT + RT_PEER4), ==, 16 + 128);
+    qtest_quit(qts);
+}
+
+/*
+ * TRM 10.3.1.2.1.4: all source threads share the Rx PSI-L interface by
+ * round-robin arbitration. MCU_PDMA_ADC channels 2 and 3 (ADC1 FIFO0 and
+ * FIFO1, both Level triggers, Table 10-213) are raised one after the
+ * other. Channel 2's rchan has a TR that never fills (ICNT0 0xfffc,
+ * ICNT1 0xffff, DIM1 0: about 4 GiB into one 64 KiB buffer, away from
+ * the rings and descriptors), so its line asks
+ * for burst after burst; channel 3, raised second, still gets its turns:
+ * its 16-byte TR fills and completes while channel 2 keeps going. In
+ * channel order with no rotation it would wait for channel 2 forever.
+ */
+#define RCH_B               (RCH + 1)
+#define RCHANRT_B           (0x34000000ULL + RCH_B * 0x1000)
+#define FDQ_B               881
+#define RXQ_B               882
+
+static void test_rx_round_robin(void)
+{
+    QTestState *qts = start();
+    uint64_t tr = DESC + 0x800 + 64;
+    uint32_t a = 0;
+    int n;
+
+    g_assert_true(ring_cfg(qts, FDQ, DMA_MEM + 0x8000));
+    g_assert_true(ring_cfg(qts, RXQ, DMA_MEM + 0x9000));
+    g_assert_true(rx_tr_ch_cfg(qts, RCH, RXQ));
+    g_assert_true(rx_flow_cfg(qts, RCH, RXQ, FDQ));
+    g_assert_true(ring_cfg(qts, FDQ_B, DMA_MEM + 0xa000));
+    g_assert_true(ring_cfg(qts, RXQ_B, DMA_MEM + 0xb000));
+    g_assert_true(rx_tr_ch_cfg(qts, RCH_B, RXQ_B));
+    g_assert_true(rx_flow_cfg(qts, RCH_B, RXQ_B, FDQ_B));
+    g_assert_true(psil(qts, PSIL_PAIR, 0x7402, 0x9000 + RCH));
+    g_assert_true(psil(qts, PSIL_PAIR, 0x7403, 0x9000 + RCH_B));
+
+    /* channel 2: one TR that never fills */
+    trpd_write(qts, DESC + 0x800, 1, DMA_MEM + 0x100000, 4, RXQ);
+    qtest_writew(qts, tr + 4, 0xfffc);
+    qtest_writew(qts, tr + 6, 0xffff);
+    qtest_writel(qts, tr + 16, 0);
+    qtest_writel(qts, RCHANRT + RT_PEER0, STATIC_XY(3, 1));
+    qtest_writel(qts, RCHANRT + RT_CTL, RT_CTL_EN);
+    qtest_writeq(qts, RING_FIFO(FDQ) + 0x200 + 0x1f8, DESC + 0x800);
+    qtest_writel(qts, RCHANRT + RT_PEER_RT_EN, PEER_EN);
+
+    /* channel 3: a 16-byte TR */
+    trpd_write(qts, DESC, 1, BUF, 16, RXQ_B);
+    qtest_writel(qts, RCHANRT_B + RT_PEER0, STATIC_XY(3, 1));
+    qtest_writel(qts, RCHANRT_B + RT_CTL, RT_CTL_EN);
+    qtest_writeq(qts, RING_FIFO(FDQ_B) + 0x200 + 0x1f8, DESC);
+    qtest_writel(qts, RCHANRT_B + RT_PEER_RT_EN, PEER_EN);
+
+    qtest_set_irq_in(qts, ADC_PDMA_PATH, "dma-req", 2, 1);
+    qtest_clock_step(qts, 1000);
+    qtest_set_irq_in(qts, ADC_PDMA_PATH, "dma-req", 3, 1);
+    for (n = 0; n < 1000; n++) {
+        qtest_clock_step(qts, 1000);
+        if (qtest_readl(qts, RING_RT(RXQ_B) + RING_OCC) == 1) {
+            break;
+        }
+    }
+    g_assert_cmpuint(qtest_readl(qts, RCHANRT_B + RT_BCNT), ==, 16);
+    g_assert_cmpuint(qtest_readl(qts, RING_RT(RXQ_B) + RING_OCC), ==, 1);
+    /* channel 2 ran all along and runs on: its TR is still open */
+    a = rx_bcnt(qts);
+    g_assert_cmpuint(a, >, 0);
+    g_assert_cmpuint(qtest_readl(qts, RING_RT(RXQ) + RING_OCC), ==, 0);
+    qtest_clock_step(qts, 1000);
+    g_assert_cmpuint(rx_bcnt(qts), >, a);
+
+    qtest_set_irq_in(qts, ADC_PDMA_PATH, "dma-req", 2, 0);
+    qtest_set_irq_in(qts, ADC_PDMA_PATH, "dma-req", 3, 0);
+    qtest_clock_step(qts, 1000);
     qtest_quit(qts);
 }
 
@@ -2493,9 +3016,9 @@ static void test_tx_burst(void)
  * Table 10-172: a source thread's DEBUG_2 (PEER3). INEVENT (31)
  * is set while the PDMA is "in the middle of processing a FIFO event":
  * UART0 RX X 0 Y 4 with no TR descriptor, one request takes 4 bytes and
- * holds them; SPACE (28) and XSPACE (27) are then clear. With a
- * descriptor the held bytes go to the rchan: INEVENT clears, SPACE and
- * XSPACE are set again.
+ * holds them; SPACE (28) and XSPACE (27) stay set, 124 of the channel's
+ * 128 FIFO bytes free (ti-k3-pdma/rx-fifo-full shows them clear). With a
+ * descriptor the held bytes go to the rchan: INEVENT clears.
  */
 #define DBG2_INEVENT        (1U << 31)
 #define DBG2_SPACE          (1U << 28)
@@ -2519,7 +3042,7 @@ static void test_rx_inevent(void)
     g_assert_cmpuint(rx_level(qts), ==, 4);
     g_assert_cmphex(qtest_readl(qts, RCHANRT + RT_PEER3) &
                     (DBG2_INEVENT | DBG2_SPACE | DBG2_XSPACE), ==,
-                    DBG2_INEVENT);
+                    DBG2_INEVENT | DBG2_SPACE | DBG2_XSPACE);
 
     trpd_write(qts, DESC, 1, BUF, 4, RXQ);
     qtest_writeq(qts, RING_FIFO(FDQ) + 0x200 + 0x1f8, DESC);
@@ -2528,6 +3051,140 @@ static void test_rx_inevent(void)
     g_assert_cmphex(qtest_readl(qts, RCHANRT + RT_PEER3) &
                     (DBG2_INEVENT | DBG2_SPACE | DBG2_XSPACE), ==,
                     DBG2_SPACE | DBG2_XSPACE);
+    qtest_quit(qts);
+}
+
+/*
+ * The source channel's FIFO, "8 x 128-bit data FIFO per source channel"
+ * (TRM 10.3.1.1.1.7, PDMA9; 10.3.1.2.1.4 the Rx buffers' fill decides when
+ * reads backfill them; 10.3.1.2.5.3.1 reads go "as quickly as possible
+ * given availability of data in the Rx channelized FIFO"). McSPI0
+ * channel 0's source thread 0x4600 (edge requests, as rx-edge), X 3
+ * (4-byte elements), Y 8 (32 bytes an event), no TR descriptor: four
+ * events fill the 128 bytes (BYTE_COUNT, PEER4); DEBUG_2 (Table 10-172)
+ * then has INEVENT set and SPACE ("a non-zero amount of internal FIFO
+ * space") and XSPACE ("enough ... to start servicing a peripheral DMA
+ * event") clear; a fifth event stays counted (EVENTCNT 1), nothing read.
+ * A 256-byte TR takes the 128 bytes, then the fifth event's 32.
+ */
+static void rx_spi_setup(QTestState *qts, uint32_t y)
+{
+    g_assert_true(ring_cfg(qts, FDQ, DMA_MEM + 0x8000));
+    g_assert_true(ring_cfg(qts, RXQ, DMA_MEM + 0x9000));
+    g_assert_true(rx_tr_ch_cfg(qts, RCH, RXQ));
+    g_assert_true(rx_flow_cfg(qts, RCH, RXQ, FDQ));
+    g_assert_true(psil(qts, PSIL_PAIR, 0x4600, 0x9000 + RCH));
+    qtest_writel(qts, RCHANRT + RT_PEER0, STATIC_XY(3, y));
+    qtest_writel(qts, RCHANRT + RT_CTL, RT_CTL_EN);
+    qtest_writel(qts, RCHANRT + RT_PEER_RT_EN, PEER_EN);
+}
+
+static void test_rx_fifo_full(void)
+{
+    QTestState *qts = start();
+    uint32_t d2;
+
+    rx_spi_setup(qts, 8);
+    for (int i = 1; i <= 4; i++) {
+        spi_req(qts, 1);
+        spi_req(qts, 0);
+        g_assert_cmpuint(qtest_readl(qts, RCHANRT + RT_PEER4), ==, 32 * i);
+        d2 = qtest_readl(qts, RCHANRT + RT_PEER3);
+        g_assert_cmphex(d2 & (DBG2_INEVENT | DBG2_SPACE | DBG2_XSPACE), ==,
+                        i < 4 ? DBG2_INEVENT | DBG2_SPACE | DBG2_XSPACE :
+                        DBG2_INEVENT);
+    }
+    g_assert_cmpuint(rx_bcnt(qts), ==, 0);
+
+    /* full: a fifth event is counted, not served */
+    spi_req(qts, 1);
+    spi_req(qts, 0);
+    g_assert_cmpuint(qtest_readl(qts, RCHANRT + RT_PEER4), ==, 128);
+    g_assert_cmpuint(EVENTCNT(qtest_readl(qts, RCHANRT + RT_PEER3)), ==, 1);
+
+    /* a descriptor: the FIFO drains, the counted event is served */
+    trpd_write(qts, DESC, 1, BUF, 256, RXQ);
+    qtest_writeq(qts, RING_FIFO(FDQ) + 0x200 + 0x1f8, DESC);
+    qtest_clock_step(qts, 100000);
+    g_assert_cmpuint(rx_bcnt(qts), ==, 160);
+    g_assert_cmpuint(qtest_readl(qts, RCHANRT + RT_PEER4), ==, 160);
+    d2 = qtest_readl(qts, RCHANRT + RT_PEER3);
+    g_assert_cmphex(d2 & (DBG2_INEVENT | DBG2_SPACE | DBG2_XSPACE), ==,
+                    DBG2_SPACE | DBG2_XSPACE);
+    g_assert_cmpuint(EVENTCNT(d2), ==, 0);
+    qtest_quit(qts);
+}
+
+/*
+ * An event larger than the FIFO: Y 40 of 4 bytes (160 bytes), no TR
+ * descriptor. The event starts on the empty FIFO and its elements are
+ * read while there is room: 32 of them (128 bytes); DEBUG_1 (PEER2,
+ * Table 10-170) Y "the number of X sized samples yet to be read from the
+ * peripheral for the DMA event being serviced" reads 8, Z 0. With a
+ * 256-byte TR the rest is read: 160 bytes, Y 0, Z 1 (one FIFO operation
+ * complete).
+ */
+static void test_rx_fifo_event_split(void)
+{
+    QTestState *qts = start();
+
+    rx_spi_setup(qts, 40);
+    spi_req(qts, 1);
+    spi_req(qts, 0);
+    g_assert_cmpuint(qtest_readl(qts, RCHANRT + RT_PEER4), ==, 128);
+    g_assert_cmphex(qtest_readl(qts, RCHANRT + RT_PEER2), ==, 8);
+    g_assert_cmphex(qtest_readl(qts, RCHANRT + RT_PEER3) &
+                    (DBG2_INEVENT | DBG2_SPACE), ==, DBG2_INEVENT);
+
+    trpd_write(qts, DESC, 1, BUF, 256, RXQ);
+    qtest_writeq(qts, RING_FIFO(FDQ) + 0x200 + 0x1f8, DESC);
+    qtest_clock_step(qts, 100000);
+    g_assert_cmpuint(rx_bcnt(qts), ==, 160);
+    g_assert_cmpuint(qtest_readl(qts, RCHANRT + RT_PEER4), ==, 160);
+    g_assert_cmphex(qtest_readl(qts, RCHANRT + RT_PEER2), ==, 1U << 16);
+    qtest_quit(qts);
+}
+
+/*
+ * The line ends kept in the FIFO: as rx-eol (STATIC_TR_Z EOL, Z 1, Y 4
+ * one-byte elements; a TR of 8-byte lines, CSF EOL 1, ICNT1 2), but both
+ * requests come before the descriptor: the 8 bytes wait in the channel's
+ * FIFO with an EOL after each 4, and the TR then gets two short lines,
+ * exactly as when it was there first.
+ */
+static void test_rx_fifo_eol(void)
+{
+    QTestState *qts = start();
+    uint8_t in[8], got[16], ee[4];
+
+    uart_up(qts);
+    rx_setup(qts, 0, 4, PEER_EN);
+    qtest_writel(qts, RCHANRT + RT_PEER1, STATIC_Z_EOL | 1);
+    qtest_memset(qts, BUF, 0xee, 16);
+    pattern(in, sizeof(in), 0x71);
+    uart_loop_in(qts, in, sizeof(in));
+    pulse(qts, "dma-req");
+    pulse(qts, "dma-req");
+    qtest_clock_step(qts, 100000);
+    g_assert_cmpuint(rx_level(qts), ==, 0);
+    g_assert_cmpuint(qtest_readl(qts, RCHANRT + RT_BCNT), ==, 0);
+
+    trpd_write(qts, DESC, 1, BUF, 8, RXQ);
+    qtest_writel(qts, DESC + 64, 1 | (1U << 28));   /* type 1, EOL 1 */
+    qtest_writew(qts, DESC + 64 + 6, 2);            /* ICNT1 2 */
+    qtest_writel(qts, DESC + 64 + 16, 8);           /* DIM1 8 */
+    qtest_writel(qts, DESC + 128, 0xffffffff);      /* its response */
+    qtest_writeq(qts, RING_FIFO(FDQ) + 0x200 + 0x1f8, DESC);
+    qtest_clock_step(qts, 100000);
+    qtest_memread(qts, BUF, got, 16);
+    memset(ee, 0xee, sizeof(ee));
+    g_assert_cmpmem(got, 4, in, 4);
+    g_assert_cmpmem(got + 4, 4, ee, 4);
+    g_assert_cmpmem(got + 8, 4, in + 4, 4);
+    g_assert_cmpmem(got + 12, 4, ee, 4);
+    g_assert_cmpuint(qtest_readl(qts, RCHANRT + RT_BCNT), ==, 8);
+    g_assert_cmphex(qtest_readl(qts, DESC + 128) & 0xff, ==, 0x25);
+    g_assert_cmpuint(qtest_readl(qts, RING_RT(RXQ) + RING_OCC), ==, 1);
     qtest_quit(qts);
 }
 
@@ -2586,6 +3243,8 @@ int main(int argc, char **argv)
     qtest_add_func("ti-k3-pdma/rx-edge", test_rx_edge);
     qtest_add_func("ti-k3-pdma/rx-pulse", test_rx_pulse);
     qtest_add_func("ti-k3-pdma/rx-eol", test_rx_eol);
+    qtest_add_func("ti-k3-pdma/rx-eol-packet", test_rx_eol_packet);
+    qtest_add_func("ti-k3-pdma/rx-eol-packet-pause", test_rx_eol_packet_pause);
     qtest_add_func("ti-k3-pdma/tx-xy", test_tx_xy);
     qtest_add_func("ti-k3-pdma/tx-pause-teardown", test_tx_pause_teardown);
     qtest_add_func("ti-k3-pdma/aasrc-regs", test_aasrc_regs);
@@ -2603,6 +3262,10 @@ int main(int argc, char **argv)
     qtest_add_func("ti-k3-pdma/ecc-aggr", test_ecc_aggr);
     qtest_add_func("ti-k3-pdma/mcasp-afifo", test_mcasp_afifo);
     qtest_add_func("ti-k3-pdma/mcasp-direct", test_mcasp_direct);
+    qtest_add_func("ti-k3-pdma/mcasp-afifo-burst", test_mcasp_afifo_burst);
+    qtest_add_func("ti-k3-pdma/mcu-mcan-tx", test_mcu_mcan_tx);
+    qtest_add_func("ti-k3-pdma/mcu-mcan-rx", test_mcu_mcan_rx);
+    qtest_add_func("ti-k3-pdma/mcu-adc-burst", test_mcu_adc_burst);
     qtest_add_func("ti-k3-pdma/chan-reset", test_chan_reset);
     qtest_add_func("ti-k3-pdma/chan-reset-pairing",
                    test_chan_reset_pairing);
@@ -2613,6 +3276,7 @@ int main(int argc, char **argv)
     qtest_add_func("ti-k3-pdma/byte-count", test_byte_count);
     qtest_add_func("ti-k3-pdma/x-codes", test_x_codes);
     qtest_add_func("ti-k3-pdma/adc-level", test_adc_level);
+    qtest_add_func("ti-k3-pdma/rx-round-robin", test_rx_round_robin);
     qtest_add_func("ti-k3-pdma/tx-disabled-drops",
                    test_tx_disabled_drops);
     qtest_add_func("ti-k3-pdma/flush-over-pause",
@@ -2625,5 +3289,9 @@ int main(int argc, char **argv)
     qtest_add_func("ti-k3-pdma/tx-burst", test_tx_burst);
     qtest_add_func("ti-k3-pdma/rx-inevent", test_rx_inevent);
     qtest_add_func("ti-k3-pdma/mcan-rx-buffer", test_mcan_rx_buffer);
+    qtest_add_func("ti-k3-pdma/rx-fifo-full", test_rx_fifo_full);
+    qtest_add_func("ti-k3-pdma/rx-fifo-event-split", test_rx_fifo_event_split);
+    qtest_add_func("ti-k3-pdma/rx-fifo-eol", test_rx_fifo_eol);
+    qtest_add_func("ti-k3-pdma/emususp", test_emususp);
     return g_test_run();
 }

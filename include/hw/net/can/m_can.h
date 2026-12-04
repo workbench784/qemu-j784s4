@@ -101,6 +101,14 @@ struct MCanState {
     bool bitrate_timing;
     /* timing=bitrate: until when this node receives (PSR.ACT = 10) */
     int64_t rx_busy_ns;
+    /*
+     * Two senders of one arbitration field (m_can_tie_start()): the
+     * outcome for the next m_can_tx_one() (CAN_BUS_TIE_*, M_CAN_TIE_NONE
+     * none) and whether the next frame received is the other sender's.
+     * Both live only within one virtual instant, so they are not migrated.
+     */
+    int8_t tie;
+    bool tie_rx_drop;
     /* IR.TSW: QEMU_CLOCK_VIRTUAL timer at the next wrap (TSCC.TSS = 1) */
     QEMUTimer *tsw_timer;
     /*

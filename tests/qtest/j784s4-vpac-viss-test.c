@@ -55,6 +55,9 @@
 #define RAWFE_INT_STAT  0x120198
 #define RAWFE_DBG_CTL   0x120200
 #define RAWFE_DBG_STAT1 0x120208
+#define RAWFE_DBG_HWBP  0x120204
+#define RAWFE_DBG_STAT2 0x12020c
+#define LSE_SRC_FRAME   0x100418
 #define H3A_PCR         0x120404
 #define RAWFE_LUT1      0x121800
 #define HIST_CTRL       0x1405f0
@@ -70,6 +73,7 @@
 #define CFA_DEBUG_STAT  0x10a004
 #define EE_INT_STATUS   0x150100
 #define EE_LUT0         0x152000
+#define GLBCE_MODE      0x103804
 #define GLBCE_CONTROL0  0x103808
 #define GLBCE_CONTROL1  0x10380c
 #define EE_CFG_0        0x150000
@@ -690,6 +694,102 @@ static void test_glbce_ee_control(void)
     qtest_quit(q);
 }
 
+/*
+ * Sheet 248 GLBCE_MODE.OST: one-shot mode turns GLBCE off after each frame
+ * (CONTROL0.ONOFF cleared); continuous mode keeps it on.
+ */
+static void test_glbce_one_shot(void)
+{
+    QTestState *q = viss_start();
+
+    wr(q, LSE_SRC_BUF_BA0, BIT(31));
+    wr(q, LSE_DST_BA(0), BIT(31));
+    wr(q, VISS_CNTL, 1);                                /* GLBCE_EN */
+    g_assert_cmphex(rd(q, GLBCE_MODE), ==, 0);
+    wr(q, GLBCE_MODE, 0xffffffff);
+    g_assert_cmphex(rd(q, GLBCE_MODE), ==, 1);          /* OST only */
+    wr(q, GLBCE_MODE, 0);
+
+    /* continuous: ON stays on across a frame */
+    wr(q, GLBCE_CONTROL0, 0x9);                         /* MB, ONOFF */
+    frame_begin(q);
+    frame_end(q);
+    g_assert_cmphex(rd(q, GLBCE_INT_STAT), ==, 0xc);
+    g_assert_cmphex(rd(q, GLBCE_CONTROL0), ==, 0x9);
+
+    /* one shot: ON during the frame, off after it; OST and MB kept */
+    wr(q, GLBCE_INT_STAT, 0xc);
+    wr(q, GLBCE_MODE, 1);
+    frame_begin(q);
+    g_assert_cmphex(rd(q, GLBCE_CONTROL0), ==, 0x9);
+    frame_end(q);
+    g_assert_cmphex(rd(q, GLBCE_INT_STAT), ==, 0xc);
+    g_assert_cmphex(rd(q, GLBCE_CONTROL0), ==, 0x8);
+    g_assert_cmphex(rd(q, GLBCE_MODE), ==, 1);
+
+    /* software turns it on again for the next one-shot frame */
+    wr(q, GLBCE_CONTROL0, 0x9);
+    g_assert_cmphex(rd(q, GLBCE_CONTROL0), ==, 0x9);
+    qtest_quit(q);
+}
+
+/*
+ * TRM 6.7.3.2.3.2 Table 6-137, sheet 248 RAWFE DBG_CTL / DBG_HWBP /
+ * DBG_STAT1 / DBG_STAT2: the x,y position match event and halt, and the
+ * LSE "no data in the frame" event.
+ */
+static void test_rawfe_xy(void)
+{
+    QTestState *q = viss_start();
+
+    wr(q, LSE_SRC_FRAME, (32 << 16) | 64);              /* 64 x 32 */
+    wr(q, LSE_SRC_BUF_BA0, BIT(31));
+    wr(q, RAWFE_DBG_HWBP, (16 << 16) | 32);
+    g_assert_cmphex(rd(q, RAWFE_DBG_HWBP), ==, (16 << 16) | 32);
+    wr(q, RAWFE_DBG_CTL, 0x87);         /* DBG_EN, X_Y halt + event, SLV */
+
+    /* inside the frame: event and halt; the frame holds at the pixel */
+    frame_begin(q);
+    g_assert_cmphex(rd(q, RAWFE_DBG_STAT1), ==, 0x6);   /* input: no SLV */
+    g_assert_cmphex(rd(q, RAWFE_DBG_STAT2), ==, (16 << 16) | 32);
+    qtest_clock_step(q, 400000);
+    g_assert_cmphex(rd(q, PIPE_CTL(0)), ==, 1);
+    g_assert_cmphex(rd(q, INTD_ST_L0(0)) & EV_LSE_FR_DONE, ==, 0);
+    wr(q, RAWFE_DBG_STAT1, 0x2);        /* W1TC the halt status: still held */
+    qtest_clock_step(q, 400000);
+    g_assert_cmphex(rd(q, PIPE_CTL(0)), ==, 1);
+    g_assert_cmphex(rd(q, RAWFE_DBG_STAT1), ==, 0x4);
+    wr(q, RAWFE_DBG_CTL, 0x85);         /* clear X_Y_EN_HALT: resume */
+    frame_end(q);
+    g_assert_cmphex(rd(q, INTD_ST_L0(0)) & EV_LSE_FR_DONE, ==,
+                    EV_LSE_FR_DONE);
+    g_assert_cmphex(rd(q, RAWFE_DBG_STAT2), ==, (31 << 16) | 63);
+    wr(q, RAWFE_DBG_STAT1, 0x4);
+    g_assert_cmphex(rd(q, RAWFE_DBG_STAT1), ==, 0);
+
+    /* outside the frame (x == width): no event, no halt */
+    wr(q, RAWFE_DBG_HWBP, (16 << 16) | 64);
+    wr(q, RAWFE_DBG_CTL, 0x7);
+    frame_begin(q);
+    g_assert_cmphex(rd(q, RAWFE_DBG_STAT1), ==, 0);
+    frame_end(q);
+
+    /* DBG_EN clear: no event, no halt */
+    wr(q, RAWFE_DBG_HWBP, 0);
+    wr(q, RAWFE_DBG_CTL, 0x6);
+    frame_begin(q);
+    frame_end(q);
+    g_assert_cmphex(rd(q, RAWFE_DBG_STAT1), ==, 0);
+
+    /* no LSE input in the frame: LSE_SLV_STALL_EVENT */
+    wr(q, LSE_SRC_BUF_BA0, 0);
+    wr(q, RAWFE_DBG_CTL, 0x81);
+    frame_begin(q);
+    g_assert_cmphex(rd(q, RAWFE_DBG_STAT1), ==, BIT(7));
+    frame_end(q);
+    qtest_quit(q);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -707,5 +807,7 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-vpac-viss/h3a-advanced", test_h3a_advanced);
     qtest_add_func("/j784s4-vpac-viss/hist-bank", test_hist_bank);
     qtest_add_func("/j784s4-vpac-viss/glbce-ee-control", test_glbce_ee_control);
+    qtest_add_func("/j784s4-vpac-viss/rawfe-xy", test_rawfe_xy);
+    qtest_add_func("/j784s4-vpac-viss/glbce-one-shot", test_glbce_one_shot);
     return g_test_run();
 }

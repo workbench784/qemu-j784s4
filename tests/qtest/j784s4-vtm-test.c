@@ -702,12 +702,15 @@ static void test_vtm_avs_regulator(void)
     g_assert_cmphex((reg_rd(q, 0x40, 2) >> 2) & 3, ==, 2);
     reg_wr(q, 0x40, 0, (uv - 400000) / 5000);
     g_assert_cmphex(reg_rd(q, 0x40, 0), ==, 0x55);
+    /* DVS ramps at VRAMP 10b, 1.25 mV/us: 25 mV in 20 us */
+    qtest_clock_step(q, 100 * 1000);
     g_assert_cmpuint(microvolt(q, "/machine/vdd-cpu-avs"), ==, 825000);
     g_assert_cmpuint(microvolt(q, "/machine/vdd-core-0v8"), ==, 800000);
     /* a VRANGE change counts from the next VSET write (7.3.6.1) */
     reg_wr(q, 0x40, 2, 0x0d);
     g_assert_cmpuint(microvolt(q, "/machine/vdd-cpu-avs"), ==, 825000);
     reg_wr(q, 0x40, 0, 0x05);
+    qtest_clock_step(q, 100 * 1000);
     g_assert_cmpuint(microvolt(q, "/machine/vdd-cpu-avs"), ==, 850000);
     /* reserved bits and STATUS are not writable; CONTROL1 RESET */
     reg_wr(q, 0x40, 3, 0xff);
@@ -717,6 +720,7 @@ static void test_vtm_avs_regulator(void)
     reg_wr(q, 0x40, 1, 0x80);
     g_assert_cmphex(reg_rd(q, 0x40, 1), ==, 0x2a);
     g_assert_cmphex(reg_rd(q, 0x40, 0), ==, 0x50);
+    qtest_clock_step(q, 100 * 1000);
     g_assert_cmpuint(microvolt(q, "/machine/vdd-cpu-avs"), ==, 800000);
     /* SWEN off: no output */
     reg_wr(q, 0x40, 1, 0x0a);

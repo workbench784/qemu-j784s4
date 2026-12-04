@@ -20,7 +20,11 @@
  * MUXCNTL, INT_ENABLE bit 16).
  *
  * The machine gives C71SS n's event input as the CLEC's GPIO out
- * "c7x-evt" n * 64 + C7X_EVTNUM (one pulse per event); RTMAP bit 2 + n
+ * "c7x-evt" n * 64 + C7X_EVTNUM (one pulse per event), wired to the
+ * core's GPIO in "clec-evt" C7X_EVTNUM (TRM 9.1: the C71x DSPs take
+ * their events from the CLEC), which counts it: read-only properties
+ * "clec-events", "clec-last-event", "clec-event-count[k]" of
+ * /machine/soc/c7x[n] (no C7x code runs); RTMAP bit 2 + n
  * is C71SS n (TI's CSL: the CPU bits are 5:2; which bit is which core is
  * TI-silent: HW-VERIFY in hw/misc/ti-k3-clec.c). Event j's registers sit
  * at MRR_j = 0x78001000 + 0x10000 j (TI U-Boot CLEC_MRR_REG), SoC input
@@ -31,6 +35,7 @@
 
 #include "qemu/osdep.h"
 #include "libqtest.h"
+#include "qobject/qdict.h"
 
 #define MACHINE_ARGS        "-machine j784s4-evm"
 #define CLEC_PATH           "/machine/soc/clec"
@@ -70,7 +75,43 @@
 #define NAVSS_OUT           16
 #define CLEC_IN_NAVSS_OUT16 80
 
+/*
+ * VPACn_VPAC_LEVEL_OUT_k (appendix sheet 2, 002-interrupts-outputs.csv
+ * l.8114-8167 for VPAC0): GIC500SS SPI_IN 200 + k / 654 + k and the
+ * CLEC's SOC_EVENTS_IN of the same number. Each line is the INTD's OR of
+ * its enabled STATUS bits (TRM 6.7.2.4; workbook sheet 248_VPAC0: the
+ * level set's ENABLE 4100h, STATUS 4500h, STATUS_CLR 4700h, 20h per line).
+ */
+#define VPAC0               0x03800000ULL       /* Table 2-1 */
+#define VPAC1               0x03c00000ULL
+#define VPAC_NUM_OUT        6
+#define INTD_EN_L(n, g)     (0x4100 + 0x20 * (n) + 4 * (g))
+#define INTD_ST_L(n, g)     (0x4500 + 0x20 * (n) + 4 * (g))
+#define INTD_CLR_L(n, g)    (0x4700 + 0x20 * (n) + 4 * (g))
+#define INTD_GRP            3                   /* any event bit will do */
+#define INTD_BIT            (1u << 9)
+
 static unsigned raises[N_C7X * N_C7X_EVT];
+
+static int64_t c7x_prop(QTestState *qts, int n, const char *prop)
+{
+    g_autofree char *path = g_strdup_printf("/machine/soc/c7x[%d]", n);
+    QDict *r = qtest_qmp(qts, "{ 'execute': 'qom-get', 'arguments': "
+                         "{ 'path': %s, 'property': %s } }", path, prop);
+    int64_t v;
+
+    g_assert(qdict_haskey(r, "return"));
+    v = qdict_get_int(r, "return");
+    qobject_unref(r);
+    return v;
+}
+
+static int64_t c7x_count(QTestState *qts, int n, int k)
+{
+    g_autofree char *prop = g_strdup_printf("clec-event-count[%d]", k);
+
+    return c7x_prop(qts, n, prop);
+}
 
 static QTestState *start(void)
 {
@@ -270,6 +311,123 @@ static void test_mailbox_to_c7x(void)
     qtest_quit(qts);
 }
 
+/*
+ * 9.2.2.1 "Shares SPI input events with GIC": VPAC0/1 LEVEL_OUT_k is the
+ * CLEC's SOC_EVENTS_IN 200 + k / 654 + k as well as the GIC's SPI_IN of
+ * that number. Routed by MRR (a level input) to a C7x, the line going high
+ * is one event there and an EFR flag; while the line stays high an ECR
+ * flags it again (level); once the VPAC drops it, ECR leaves it clear.
+ */
+static void test_vpac_level_out(void)
+{
+    QTestState *qts = start();
+    static const struct {
+        uint64_t base;
+        unsigned clec_in;
+    } vpac[] = { { VPAC0, 200 }, { VPAC1, 654 } };
+
+    for (unsigned v = 0; v < ARRAY_SIZE(vpac); v++) {
+        for (unsigned k = 0; k < VPAC_NUM_OUT; k++) {
+            uint64_t b = vpac[v].base;
+            unsigned j = vpac[v].clec_in + k, n = (v * VPAC_NUM_OUT + k) % 4;
+            unsigned evt = 10 + k;
+
+            qtest_writel(qts, MRR(j), M_IS_LVL | M_RTMAP(RTMAP_C7X(n)) |
+                         M_C7X(evt));
+            qtest_writel(qts, b + INTD_EN_L(k, INTD_GRP), INTD_BIT);
+            expect_c7x(qts, 0, 0, 0);
+            g_assert_false(flag(qts, EFR(0), j));
+
+            /* the INTD raises LEVEL_OUT_k */
+            qtest_writel(qts, b + INTD_ST_L(k, INTD_GRP), INTD_BIT);
+            expect_c7x(qts, n, evt, 1);
+            g_assert_true(flag(qts, EFR(0), j));
+            /* the VPAC's other lines stay low */
+            for (unsigned o = 0; o < VPAC_NUM_OUT; o++) {
+                g_assert_true(flag(qts, EFR(0), vpac[v].clec_in + o) ==
+                              (o == k));
+            }
+
+            /* still high: ECR flags it again, one more event */
+            qtest_writel(qts, ECR(j), ECR_FLAG);
+            expect_c7x(qts, n, evt, 1);
+            g_assert_true(flag(qts, EFR(0), j));
+
+            /* the VPAC drops it: ECR clears it for good */
+            qtest_writel(qts, b + INTD_CLR_L(k, INTD_GRP), INTD_BIT);
+            g_assert_true(flag(qts, EFR(0), j));
+            qtest_writel(qts, ECR(j), ECR_FLAG);
+            g_assert_false(flag(qts, EFR(0), j));
+            expect_c7x(qts, 0, 0, 0);
+            qtest_writel(qts, b + INTD_EN_L(k, INTD_GRP), 0);
+        }
+    }
+    qtest_quit(qts);
+}
+
+/*
+ * 9.1: the C71x DSPs take their events from the CLEC; 9.2.2.2.1: the
+ * event goes to each C7x port set in the bitmap with its C7X_EVTNUM
+ * (appendix sheet 2: to C71SSn MSMC_C7X_EVT_IN_0..5). No intercept here:
+ * the cores themselves see the events, one per send, the other cores
+ * none; a dropped or disabled event reaches no core; a core reset
+ * clears its counts.
+ */
+static void test_core_input(void)
+{
+    QTestState *qts = qtest_init(MACHINE_ARGS);
+    unsigned j = 340;
+
+    for (int n = 0; n < N_C7X; n++) {
+        g_assert_cmpint(c7x_prop(qts, n, "clec-events"), ==, 0);
+    }
+
+    /* single-cast: event j to C71SS1 as event 42, sent twice */
+    qtest_writel(qts, MRR(j), M_ESE | M_RTMAP(RTMAP_C7X(1)) | M_C7X(42));
+    qtest_writel(qts, ESR(j), 0);
+    qtest_writel(qts, ESR(j), 0);
+    g_assert_cmpint(c7x_prop(qts, 1, "clec-events"), ==, 2);
+    g_assert_cmpint(c7x_prop(qts, 1, "clec-last-event"), ==, 42);
+    g_assert_cmpint(c7x_count(qts, 1, 42), ==, 2);
+    g_assert_cmpint(c7x_count(qts, 1, 41), ==, 0);
+    for (int n = 0; n < N_C7X; n++) {
+        if (n != 1) {
+            g_assert_cmpint(c7x_prop(qts, n, "clec-events"), ==, 0);
+        }
+    }
+    qtest_writel(qts, ECR(j), ECR_FLAG);
+
+    /* broadcast: every core takes event 9 once */
+    qtest_writel(qts, MRR(j), M_ESE | M_RTMAP(RTMAP_C7X_ALL) | M_C7X(9));
+    qtest_writel(qts, ESR(j), 0);
+    for (int n = 0; n < N_C7X; n++) {
+        g_assert_cmpint(c7x_count(qts, n, 9), ==, 1);
+        g_assert_cmpint(c7x_prop(qts, n, "clec-last-event"), ==, 9);
+    }
+    g_assert_cmpint(c7x_prop(qts, 1, "clec-events"), ==, 3);
+    g_assert_cmpint(c7x_prop(qts, 3, "clec-events"), ==, 1);
+    qtest_writel(qts, ECR(j), ECR_FLAG);
+
+    /* dropped (RTMAP 0) and disabled (RTMAP 1): no core sees it */
+    qtest_writel(qts, MRR(j), M_ESE | M_RTMAP(0) | M_C7X(9));
+    qtest_writel(qts, ESR(j), 0);
+    qtest_writel(qts, ECR(j), ECR_FLAG);
+    qtest_writel(qts, MRR(j), M_ESE | M_RTMAP(RTMAP_DISABLE) | M_C7X(9));
+    qtest_writel(qts, ESR(j), 0);
+    for (int n = 0; n < N_C7X; n++) {
+        g_assert_cmpint(c7x_count(qts, n, 9), ==, 1);
+    }
+
+    /* a system reset clears the cores' counts */
+    qtest_qmp_assert_success(qts, "{ 'execute': 'system_reset' }");
+    qtest_qmp_eventwait(qts, "RESET");
+    for (int n = 0; n < N_C7X; n++) {
+        g_assert_cmpint(c7x_prop(qts, n, "clec-events"), ==, 0);
+        g_assert_cmpint(c7x_count(qts, n, 9), ==, 0);
+    }
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -279,5 +437,8 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-clec-ipc-behav/c7x/not-sent", test_not_sent);
     qtest_add_func("/j784s4-clec-ipc-behav/c7x/mailbox",
                    test_mailbox_to_c7x);
+    qtest_add_func("/j784s4-clec-ipc-behav/c7x/vpac-level-out",
+                   test_vpac_level_out);
+    qtest_add_func("/j784s4-clec-ipc-behav/c7x/core-input", test_core_input);
     return g_test_run();
 }

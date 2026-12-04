@@ -17,6 +17,7 @@
 
 #include "hw/core/sysbus.h"
 #include "qom/object.h"
+#include "qemu/timer.h"
 
 #define TYPE_TI_K3_STOG "ti-k3-stog"
 OBJECT_DECLARE_SIMPLE_TYPE(TIK3Stog, TI_K3_STOG)
@@ -28,6 +29,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(TIK3Stog, TI_K3_STOG)
 #define TI_K3_STOG_ERR_UNEXP    (1u << 1)
 #define TI_K3_STOG_ERR_CMD      (1u << 2)
 #define TI_K3_STOG_ERR_ALL      7u
+
+/* late responses of timed-out transactions held until they arrive */
+#define TI_K3_STOG_LATE_MAX     16
 
 typedef void (*TIK3StogIdsFn)(MemTxAttrs attrs, bool write, uint16_t *routeid,
                               uint8_t *privid);
@@ -46,6 +50,7 @@ struct TIK3Stog {
     uint64_t window_size;
     uint32_t target_latency;    /* gasket clocks a target takes to answer */
     uint32_t accept_latency;    /* gasket clocks to accept a command */
+    bool late_response;         /* a timed-out target answers later */
     uint32_t clock_hz;          /* the gasket's clock, for TIMER */
     bool bus_error;             /* an ended access answers a bus error */
     uint32_t err_mask_reset;    /* ERR_MSK_SET/CLR reset (sheet) */
@@ -71,6 +76,19 @@ struct TIK3Stog {
     uint32_t flushed;           /* accesses answered in flush mode */
     uint32_t timed_out;         /* accesses ended by a timeout */
     uint32_t cmd_timed_out;     /* of them, command timeouts */
+    bool ext_flush;             /* input "ext-flush": FLUSH.EXT_FL */
+    uint32_t unexpected;        /* late responses taken as unexpected */
+    uint32_t discarded;         /* late responses discarded in flush mode */
+
+    /*
+     * Late responses on their way (property late-response): arrival time
+     * (virtual ns), ERR_VAL's DIR and RID bits, the byte count.
+     */
+    QEMUTimer *late_timer;
+    uint32_t late_n;
+    int64_t late_at[TI_K3_STOG_LATE_MAX];
+    uint32_t late_val[TI_K3_STOG_LATE_MAX];
+    uint32_t late_byt[TI_K3_STOG_LATE_MAX];
 
     TIK3StogIdsFn ids;
 };

@@ -33,6 +33,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(TIJ784S4VpacState, TI_J784S4_VPAC)
 /* HTS spare schedulers 0/1, the external host's SPARE_PEND (TRM 6.7.2.8.5) */
 #define TI_VPAC_SPARE_PEND      "hts-spare-pend"
 #define TI_VPAC_NUM_SPARE_PEND  2
+/* their external channel start (out; START_LOOP_BACK keeps it low) */
+#define TI_VPAC_SPARE_START     "hts-spare-start"
 /* words of the register table (ti-j784s4-vpac-regs.c.inc) */
 #define TI_VPAC_NWORDS          79514
 /* LDC0's own RAMs: the mesh, then luma and chroma (ti-j784s4-vpac-ldc.c) */
@@ -84,11 +86,13 @@ struct TIJ784S4VpacState {
     uint32_t viss_h3a_key;      /* VISS H3A_ADVANCED ID last written */
     uint32_t viss_hist_hw;      /* raw-histogram bank the datapath has */
     uint32_t viss_hist_bank[TI_VPAC_VISS_HIST_WORDS]; /* that bank */
+    uint32_t viss_xy_halt;      /* VISS frame halted at RAWFE DBG_HWBP */
     uint32_t dbg_in;            /* HTS debug trigger inputs seen (top) */
     uint32_t pipe_frozen;       /* stopped by a debug halt (top) */
     int64_t pipe_left_ns[TI_VPAC_NUM_PIPES];    /* their time still to run */
     qemu_irq dbg_out[TI_VPAC_NUM_DBG_OUT];
     uint32_t spare_pend;        /* SPARE_PEND_0/1 input levels */
+    qemu_irq spare_start[TI_VPAC_NUM_SPARE_PEND];
     /* NF clock stop handshake with the VPAC's LPSC (ti-j784s4-vpac-nf.c.inc) */
     qemu_irq nf_cs_ack_out;
     bool nf_cs_req;

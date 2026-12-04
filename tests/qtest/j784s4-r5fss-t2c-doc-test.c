@@ -23,9 +23,18 @@
  *   ECC_VECTOR) counts in the event bus counter of its RAM's class in
  *   CPU0's SB/MB_ERR_CNT_STATUS, a TCM error also in the load/store
  *   unit's; the core-1 registers and the prefetch-unit counters stay 0.
+ * - cache-id (6.3.2.2.1): the core finds its separate 32 KB L1
+ *   instruction and data caches through CTR, CLIDR and CCSIDR (CSSELR
+ *   0 = L1 data, 1 = L1 instruction): 4-way, 32-byte lines.
  * - ecc-decrement-race (6.3.2.12): an event that arrives between
  *   software's status read and its decrement write is not lost: the
  *   decrement leaves it counted and the interrupt asserted.
+ * - one-power-domain (6.3.2.4.1): each R5FSS's two cores sit in one
+ *   power domain (TRM 5.2.2 Tables 5-11 and 5-13): MDCFG.PWRDOM of both
+ *   core LPSCs names the same domain (MCU_R5FSS0 LPSC 19/20 PD 1,
+ *   R5FSS0 93/94 PD 24, R5FSS1 96/97 PD 25, R5FSS2 122/123 PD 39), and
+ *   one GO of that domain moves both cores' LPSCs together while a GO
+ *   of another cluster's domain leaves them as they are.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -325,6 +334,100 @@ static void test_ecc_decrement_race(void)
     qtest_quit(qts);
 }
 
+/* ------------------------------------------------------------------ */
+/* The L1 cache geometry through the cache identification registers */
+
+#define A_MRC_CTR_R3        0xee103f30      /* mrc p15, 0, r3, c0, c0, 1 */
+#define A_MRC_CLIDR_R3      0xee303f30      /* mrc p15, 1, r3, c0, c0, 1 */
+#define A_MRC_CCSIDR_R3     0xee303f10      /* mrc p15, 1, r3, c0, c0, 0 */
+#define A_MCR_CSSELR_R3     0xee403f10      /* mcr p15, 2, r3, c0, c0, 0 */
+#define A_ISB               0xf57ff06f      /* isb sy */
+
+static void test_cache_id(void)
+{
+    static const uint32_t prog[] = {
+        A_MOV32(5, RES),
+        A_MRC_CTR_R3, A_STR(3, 5, 0),
+        A_MRC_CLIDR_R3, A_STR(3, 5, 4),
+        A_MOVW(3, 0), A_MCR_CSSELR_R3, A_ISB,   /* L1 data */
+        A_MRC_CCSIDR_R3, A_STR(3, 5, 8),
+        A_MOVW(3, 1), A_MCR_CSSELR_R3, A_ISB,   /* L1 instruction */
+        A_MRC_CCSIDR_R3, A_STR(3, 5, 12),
+        FLAG(DONE),
+        A_B_SELF,
+    };
+    QTestState *qts = run_r5(prog, ARRAY_SIZE(prog), "");
+    uint32_t d, i;
+
+    wait_flag(qts, DONE);
+    /* CTR: ARMv7 format, 8-word lines both sides, PIPT I-cache */
+    g_assert_cmphex(qtest_readl(qts, RES + 0), ==, 0x8003c003);
+    /* CLIDR: level 1 only, separate instruction and data caches */
+    g_assert_cmphex(qtest_readl(qts, RES + 4), ==, 0x09000003);
+    d = qtest_readl(qts, RES + 8);
+    i = qtest_readl(qts, RES + 12);
+    g_assert_cmphex(d, ==, 0xf01fe019);
+    g_assert_cmphex(i, ==, 0xf01fe019);
+    /* size = sets * ways * line bytes = 32 KB each */
+    g_assert_cmpuint((((d >> 13) & 0x7fff) + 1) * (((d >> 3) & 0x3ff) + 1) *
+                     (16u << (d & 7)), ==, 32 * 1024);
+    g_assert_cmpuint((((i >> 13) & 0x7fff) + 1) * (((i >> 3) & 0x3ff) + 1) *
+                     (16u << (i & 7)), ==, 32 * 1024);
+    qtest_quit(qts);
+}
+
+#define T_WKUP_PSC  0x42000000
+#define T_MAIN_PSC  0x00400000
+
+static void test_one_power_domain(void)
+{
+    static const struct { uint32_t base; unsigned c0, c1, pd; } t[] = {
+        { T_WKUP_PSC, 19, 20, 1 },
+        { T_MAIN_PSC, 93, 94, 24 },
+        { T_MAIN_PSC, 96, 97, 25 },
+        { T_MAIN_PSC, 122, 123, 39 & 0x1f },   /* PWRDOM is 5 bits */
+    };
+    QTestState *qts = qtest_init("-machine j784s4-evm,ctrlmmr-lock=off");
+
+    for (unsigned i = 0; i < ARRAY_SIZE(t); i++) {
+        g_assert_cmphex(qtest_readl(qts, t[i].base + 0x600 + t[i].c0 * 4),
+                        ==, t[i].pd << 16);
+        g_assert_cmphex(qtest_readl(qts, t[i].base + 0x600 + t[i].c1 * 4),
+                        ==, t[i].pd << 16);
+    }
+    /*
+     * R5FSS0: both cores' LPSCs to SyncReset (1, no core powered on) by
+     * one GO of PD 24; a GO of PD 25 (R5FSS1) does not move them.
+     */
+    qtest_writel(qts, T_MAIN_PSC + 0x300 + 24 * 4, 1);
+    qtest_writel(qts, T_MAIN_PSC + 0xa00 + 93 * 4, 1);
+    qtest_writel(qts, T_MAIN_PSC + 0xa00 + 94 * 4, 1);
+    qtest_writel(qts, T_MAIN_PSC + 0x120, 1u << 25);
+    g_assert_cmphex(qtest_readl(qts, T_MAIN_PSC + 0x800 + 93 * 4) & 0x3f,
+                    ==, 0);
+    g_assert_cmphex(qtest_readl(qts, T_MAIN_PSC + 0x800 + 94 * 4) & 0x3f,
+                    ==, 0);
+    qtest_writel(qts, T_MAIN_PSC + 0x120, 1u << 24);
+    g_assert_cmphex(qtest_readl(qts, T_MAIN_PSC + 0x200 + 24 * 4) & 0x1f,
+                    ==, 1);
+    g_assert_cmphex(qtest_readl(qts, T_MAIN_PSC + 0x800 + 93 * 4) & 0x3f,
+                    ==, 1);
+    g_assert_cmphex(qtest_readl(qts, T_MAIN_PSC + 0x800 + 94 * 4) & 0x3f,
+                    ==, 1);
+    /* and both back to SwRstDisable with the domain off, in one GO */
+    qtest_writel(qts, T_MAIN_PSC + 0xa00 + 93 * 4, 0);
+    qtest_writel(qts, T_MAIN_PSC + 0xa00 + 94 * 4, 0);
+    qtest_writel(qts, T_MAIN_PSC + 0x300 + 24 * 4, 0);
+    qtest_writel(qts, T_MAIN_PSC + 0x120, 1u << 24);
+    g_assert_cmphex(qtest_readl(qts, T_MAIN_PSC + 0x200 + 24 * 4) & 0x1f,
+                    ==, 0);
+    g_assert_cmphex(qtest_readl(qts, T_MAIN_PSC + 0x800 + 93 * 4) & 0x3f,
+                    ==, 0);
+    g_assert_cmphex(qtest_readl(qts, T_MAIN_PSC + 0x800 + 94 * 4) & 0x3f,
+                    ==, 0);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -333,8 +436,11 @@ int main(int argc, char **argv)
         qtest_add_func("/j784s4-r5fss-t2c-doc/rat-sizes", test_rat_sizes);
         qtest_add_func("/j784s4-r5fss-t2c-doc/ecc-event-map",
                        test_ecc_event_map);
+        qtest_add_func("/j784s4-r5fss-t2c-doc/cache-id", test_cache_id);
         qtest_add_func("/j784s4-r5fss-t2c-doc/ecc-decrement-race",
                        test_ecc_decrement_race);
+        qtest_add_func("/j784s4-r5fss-t2c-doc/one-power-domain",
+                       test_one_power_domain);
     }
     return g_test_run();
 }

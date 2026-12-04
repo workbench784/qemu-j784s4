@@ -545,6 +545,14 @@ static void test_frame(void)
     g_assert_cmphex(qtest_readl(q, rr + 0x18), ==, 0);
     g_assert_cmphex(qtest_readl(q, rr + 0x1018), ==, 3);
     g_assert_cmphex(qtest_readl(q, rt + 0x400), ==, 3);     /* PCNT */
+    /*
+     * TRM 10.1.2.8: a BCDMA ring's completions come back in the slots of
+     * the forward queue, in order, and the DMA leaves each element as
+     * software wrote it: the three slots still hold d0, d1, d0.
+     */
+    g_assert_cmphex(qtest_readq(q, ring), ==, d0);
+    g_assert_cmphex(qtest_readq(q, ring + 8), ==, d1);
+    g_assert_cmphex(qtest_readq(q, ring + 16), ==, d0);
 
     /* pop all three: the event goes down; STOP ends the frames */
     qtest_writel(q, rr + 0x1010, 0xfd);             /* RDB -3 */
@@ -1574,6 +1582,192 @@ static void test_bcdma_tx_events(void)
 }
 
 /*
+ * A tchan's completions and teardowns (TRM 10.1.3.27 graceful and forced
+ * Tx teardown, 10.1.3.28 Tx completion; hw/misc/ti-j784s4-bcdma-csi.c
+ * bc_ring_events(), bc_tx_teardown(), bc_tdown_complete()): tchan 1
+ * paired with CSI_TX_IF0 thread 0xc901, its ring event (unmapped index
+ * 0xa01) mapped by RM_IRQ_SET to INTA VINT 57 bit 0.
+ *  - queued work starts the transmit: a type 1 TR of 4 rows of 64 bytes,
+ *    no trigger, runs once its pointer is rung in; the completion goes to
+ *    the reverse ring, PCNT 1, BCNT and SBCNT 256;
+ *  - the reverse ring's up event sets the INTA status bit; popping the
+ *    completion (ROCC 0) sends the down event, which clears it;
+ *  - a graceful teardown resets the channel's counters to 0 and puts the
+ *    teardown marker on the reverse ring;
+ *  - a forced teardown with a descriptor part done (one row of four, its
+ *    TR waiting for a trigger) returns that descriptor and resets the
+ *    counters too.
+ */
+static void test_bcdma_tx_tdown(void)
+{
+    QTestState *q = start();
+    uint64_t rt = 0x35c00000ULL + 0x1000, rr = BC_RINGRT + 0x2000;
+    uint64_t ring = DDR + 0x1000, d = DDR + 0x2000, src = DDR + 0x10000;
+    uint64_t st = INTA_VINT(57) + 0x10;
+    uint32_t push = 0;
+
+    while (qtest_readl(q, SP_RT(TISCI_RX)) & 0xff) {
+        qtest_readl(q, SP_TARGET(TISCI_RX) + 0x3c);
+    }
+    g_assert_true(psil(q, true, 0x2001, 0xc901));
+    g_assert_true(event_map(q, true, 0xa01, 57, 131));
+    qtest_writel(q, BC_RING + 0x100 + 0x40, (uint32_t)ring);
+    qtest_writel(q, BC_RING + 0x100 + 0x48, 8);
+    qtest_writel(q, rt + 0x220, 1U << 31);          /* PEER8 ENABLE */
+    qtest_writel(q, rt, 1U << 31);                  /* CTL EN */
+
+    qtest_writel(q, d, 3U << 30);                   /* TR desc, 1 TR */
+    qtest_writel(q, d + 4, 1U << 24);               /* 32-byte records */
+    qtest_writel(q, d + 0x20, 1);                   /* type 1, no trigger */
+    qtest_writew(q, d + 0x24, 64);                  /* icnt0 */
+    qtest_writew(q, d + 0x26, 4);                   /* icnt1 */
+    qtest_writeq(q, d + 0x28, src);
+    qtest_writel(q, d + 0x30, 64);                  /* dim1 */
+    qtest_writel(q, d + 0x40, 0xffffffff);
+    g_assert_cmphex(qtest_readl(q, st) & 1, ==, 0);
+    qtest_writeq(q, ring + 8 * (push++ % 8), d);
+    qtest_writel(q, rr + 0x10, 1);                  /* FDB */
+    bctx_wait(q, rr + 0x1018, 1);                   /* ROCC */
+    g_assert_cmphex(qtest_readl(q, d + 0x40), ==, 0);
+    g_assert_cmphex(qtest_readl(q, rt + 0x400), ==, 1);     /* PCNT */
+    g_assert_cmphex(qtest_readl(q, rt + 0x408), ==, 256);   /* BCNT */
+    g_assert_cmphex(qtest_readl(q, rt + 0x410), ==, 256);   /* SBCNT */
+    g_assert_cmphex(qtest_readl(q, st) & 1, ==, 1);         /* up event */
+    qtest_writel(q, rr + 0x1010, 0xff);             /* RDB: pop */
+    g_assert_cmphex(qtest_readl(q, rr + 0x1018), ==, 0);
+    g_assert_cmphex(qtest_readl(q, st) & 1, ==, 0);         /* down event */
+
+    /* graceful teardown, nothing held: counters reset, marker */
+    qtest_writel(q, rt, (1U << 31) | (1U << 30));
+    bctx_wait(q, rr + 0x1018, 1U << 31);
+    g_assert_cmphex(qtest_readl(q, rt) & (1U << 31), ==, 0);
+    g_assert_cmphex(qtest_readl(q, rt + 0x400), ==, 0);
+    g_assert_cmphex(qtest_readl(q, rt + 0x408), ==, 0);
+    g_assert_cmphex(qtest_readl(q, rt + 0x410), ==, 0);
+    qtest_writel(q, rr + 0x1010, 1U << 31);         /* TDOWN_ACK */
+    g_assert_cmphex(qtest_readl(q, rr + 0x1018), ==, 0);
+
+    /* forced teardown of a descriptor part done */
+    qtest_writel(q, rt, 1U << 31);
+    qtest_writel(q, d + 0x20, 1 | (1 << 8));        /* trigger 0, ICNT1 */
+    qtest_writel(q, d + 0x40, 0xffffffff);
+    qtest_writeq(q, ring + 8 * (push++ % 8), d);
+    qtest_writel(q, rr + 0x10, 1);
+    bctx_settle(q);
+    qtest_writel(q, rt + 0x8, 1);                   /* SWTRIG: one row */
+    bctx_wait(q, rt + 0x408, 64);
+    g_assert_cmphex(qtest_readl(q, rr + 0x1018), ==, 0);
+    g_assert_cmphex(qtest_readl(q, rt + 0x410), ==, 64);
+    qtest_writel(q, rt, (1U << 31) | (1U << 28));   /* EN | FTDOWN */
+    bctx_wait(q, rr + 0x1018, (1U << 31) | 1);
+    g_assert_cmphex(qtest_readl(q, rt) & (1U << 31), ==, 0);
+    g_assert_cmphex(qtest_readl(q, rt + 0x400), ==, 0);
+    g_assert_cmphex(qtest_readl(q, rt + 0x408), ==, 0);
+    g_assert_cmphex(qtest_readl(q, rt + 0x410), ==, 0);
+    g_assert_cmphex(qtest_readl(q, rr + 0x18), ==, 0);      /* FOCC */
+    g_assert_cmphex(qtest_readl(q, st) & 1, ==, 1);
+    qtest_quit(q);
+}
+
+/*
+ * A tchan's TX_PAUSE and a graceful teardown's end of fetching (TRM
+ * 10.1.3.26 Tx pause, 10.1.3.27 graceful teardown; hw/misc/
+ * ti-j784s4-bcdma-csi.c bc_tx_chan_run(), bc_tx_teardown()): tchan 1
+ * paired with CSI_TX_IF0 thread 0xc901.
+ *  - TCHANRT_CTL PAUSE (bit 29) takes the channel out of arbitration: a
+ *    descriptor rung in stays on the forward ring (FOCC 1), nothing is
+ *    sent; clearing PAUSE puts the channel back and the descriptor runs;
+ *  - paused part-way through a TR waiting for triggers, a trigger moves
+ *    no data until PAUSE clears;
+ *  - a graceful teardown (TDOWN with EN) while a descriptor is held lets
+ *    it finish, then completes, and fetches no further descriptor: the
+ *    one queued behind it stays on the forward ring, its TR unrun.
+ */
+static void test_bcdma_tx_pause(void)
+{
+    QTestState *q = start();
+    uint64_t rt = 0x35c00000ULL + 0x1000, rr = BC_RINGRT + 0x2000;
+    uint64_t ring = DDR + 0x1000, d = DDR + 0x2000, d2 = DDR + 0x3000;
+    uint64_t src = DDR + 0x10000;
+    uint32_t push = 0;
+
+    while (qtest_readl(q, SP_RT(TISCI_RX)) & 0xff) {
+        qtest_readl(q, SP_TARGET(TISCI_RX) + 0x3c);
+    }
+    g_assert_true(psil(q, true, 0x2001, 0xc901));
+    qtest_writel(q, BC_RING + 0x100 + 0x40, (uint32_t)ring);
+    qtest_writel(q, BC_RING + 0x100 + 0x48, 8);
+    qtest_writel(q, rt + 0x220, 1U << 31);          /* PEER8 ENABLE */
+    qtest_writel(q, rt, (1U << 31) | (1U << 29));   /* CTL EN | PAUSE */
+    g_assert_cmphex(qtest_readl(q, rt), ==, (1U << 31) | (1U << 29));
+
+    for (int i = 0; i < 2; i++) {
+        uint64_t x = i ? d2 : d;
+
+        qtest_writel(q, x, 3U << 30);               /* TR desc, 1 TR */
+        qtest_writel(q, x + 4, 1U << 24);           /* 32-byte records */
+        qtest_writel(q, x + 0x20, 1);               /* type 1, no trigger */
+        qtest_writew(q, x + 0x24, 64);              /* icnt0 */
+        qtest_writew(q, x + 0x26, 4);               /* icnt1 */
+        qtest_writeq(q, x + 0x28, src);
+        qtest_writel(q, x + 0x30, 64);              /* dim1 */
+        qtest_writel(q, x + 0x40, 0xffffffff);
+    }
+
+    /* paused: the descriptor waits on the forward ring */
+    qtest_writeq(q, ring + 8 * (push++ % 8), d);
+    qtest_writel(q, rr + 0x10, 1);                  /* FDB */
+    bctx_settle(q);
+    g_assert_cmphex(qtest_readl(q, rr + 0x18), ==, 1);      /* FOCC */
+    g_assert_cmphex(qtest_readl(q, rr + 0x1018), ==, 0);    /* ROCC */
+    g_assert_cmphex(qtest_readl(q, rt + 0x408), ==, 0);     /* BCNT */
+    g_assert_cmphex(qtest_readl(q, d + 0x40), ==, 0xffffffff);
+    qtest_writel(q, rt, 1U << 31);                  /* PAUSE cleared */
+    bctx_wait(q, rr + 0x1018, 1);
+    g_assert_cmphex(qtest_readl(q, rr + 0x18), ==, 0);
+    g_assert_cmphex(qtest_readl(q, rt + 0x408), ==, 256);
+    g_assert_cmphex(qtest_readl(q, d + 0x40), ==, 0);
+    qtest_writel(q, rr + 0x1010, 0xff);             /* RDB: pop */
+
+    /* paused part-way: a trigger moves nothing until PAUSE clears */
+    qtest_writel(q, d + 0x20, 1 | (1 << 8));        /* trigger 0, ICNT1 */
+    qtest_writel(q, d + 0x40, 0xffffffff);
+    qtest_writeq(q, ring + 8 * (push++ % 8), d);
+    qtest_writel(q, rr + 0x10, 1);
+    bctx_settle(q);
+    qtest_writel(q, rt + 0x8, 1);                   /* SWTRIG: one row */
+    bctx_wait(q, rt + 0x408, 256 + 64);
+    qtest_writel(q, rt, (1U << 31) | (1U << 29));   /* PAUSE */
+    qtest_writel(q, rt + 0x8, 1);
+    bctx_settle(q);
+    g_assert_cmphex(qtest_readl(q, rt + 0x408), ==, 256 + 64);
+    qtest_writel(q, rt, 1U << 31);                  /* PAUSE cleared */
+    bctx_wait(q, rt + 0x408, 256 + 128);
+
+    /* graceful teardown with it held: it finishes, the next is not fetched */
+    qtest_writeq(q, ring + 8 * (push++ % 8), d2);
+    qtest_writel(q, rr + 0x10, 1);
+    bctx_settle(q);
+    /* the held descriptor counts until it is returned: d and d2 */
+    g_assert_cmphex(qtest_readl(q, rr + 0x18), ==, 2);
+    qtest_writel(q, rt, (1U << 31) | (1U << 30));   /* EN | TDOWN */
+    bctx_settle(q);
+    g_assert_cmphex(qtest_readl(q, rr + 0x1018), ==, 0);
+    g_assert_cmphex(qtest_readl(q, rt) & (1U << 31), ==, 1U << 31);
+    qtest_writel(q, rt + 0x8, 1);
+    bctx_wait(q, rt + 0x408, 256 + 192);
+    qtest_writel(q, rt + 0x8, 1);
+    bctx_wait(q, rr + 0x1018, (1U << 31) | 1);
+    g_assert_cmphex(qtest_readl(q, d + 0x40), ==, 0);
+    g_assert_cmphex(qtest_readl(q, rt) & (1U << 31), ==, 0);
+    g_assert_cmphex(qtest_readl(q, rt + 0x400), ==, 0);     /* PCNT */
+    g_assert_cmphex(qtest_readl(q, rt + 0x408), ==, 0);
+    g_assert_cmphex(qtest_readl(q, rr + 0x18), ==, 1);      /* d2 stays */
+    g_assert_cmphex(qtest_readl(q, d2 + 0x40), ==, 0xffffffff);
+    qtest_quit(q);
+}
+
+/*
  * The link (sheet 075 STATIC_CFG, DPHY_LANE_CONTROL; cdns-csi2rx.c:374-406):
  * packets arrive only while the clock lane and the physical lanes of the
  * LANE_NB logical lanes (DLn_MAP 1-4) are enabled and out of reset.
@@ -2485,6 +2679,49 @@ static void test_rx_long_packet(void)
 }
 
 /*
+ * A forced teardown of a BCDMA CSI rchan holding a descriptor part-way
+ * (TRM 10.1.3.32 forced teardown: the channel state and counters are
+ * reset; hw/misc/ti-j784s4-bcdma-csi.c bc_rx_teardown(),
+ * bc_tdown_complete()): TR 0 of two, marked EOP, takes one frame's
+ * first 64 bytes; RCHANRT_CTL EN | FTDOWN then returns the descriptor
+ * with TR 1 unrun, puts the teardown marker on the reverse ring, clears
+ * EN, leaves RX_TEARDOWN set (FTDOWN reads 0) and resets PCNT, BCNT and
+ * SBCNT.
+ */
+static void test_rx_ftdown(void)
+{
+    QTestState *q = start();
+    uint64_t rt = BC_RCHANRT, rr = BC_RINGRT + 16 * 0x2000;
+    uint64_t ring = DDR + 0x1000, d0 = DDR + 0x2000, b = DDR + 0x10000;
+    const uint16_t c64[4] = { 64, 1, 1, 1 };
+    const int32_t nodim[3] = { 0, 0, 0 };
+
+    qtest_memset(q, b, 0, 0x2000);
+    rx_setup(q, ring);
+    rx_desc_hdr(q, d0, 2);
+    rx_rec(q, d0, 0, 1 | TRF_EOP, c64, b, nodim);
+    rx_rec(q, d0, 1, 1, c64, b + 0x1000, nodim);
+    qtest_writeq(q, ring, d0);
+    qtest_writel(q, rr + 0x10, 1);
+    qtest_writel(q, rt, 1U << 31);
+    rx_start(q);
+
+    qtest_clock_step(q, FRAME_NS);
+    g_assert_cmphex(rx_resp(q, d0, 2, 0), ==, 0x15);
+    g_assert_cmphex(qtest_readl(q, rt + 0x408), ==, 64);
+    g_assert_cmphex(qtest_readl(q, rr + 0x1018), ==, 0);   /* held */
+
+    qtest_writel(q, rt, (1U << 31) | (1U << 28));          /* FTDOWN */
+    g_assert_cmphex(qtest_readl(q, rt), ==, 1U << 30);
+    g_assert_cmphex(qtest_readl(q, rr + 0x1018), ==, (1U << 31) | 1);
+    g_assert_cmphex(rx_resp(q, d0, 2, 1), ==, 0xffffffff);
+    g_assert_cmphex(qtest_readl(q, rt + 0x400), ==, 0);
+    g_assert_cmphex(qtest_readl(q, rt + 0x408), ==, 0);
+    g_assert_cmphex(qtest_readl(q, rt + 0x410), ==, 0);
+    qtest_quit(q);
+}
+
+/*
  * TR types on a split Rx channel (Table 10-65: types 0-3; Table 10-97:
  * an unsupported type is an error, flag set, no data, just that TR):
  * TR 0, type 8, is answered 04h with RX_ERROR set (RCFG
@@ -2655,6 +2892,121 @@ static void test_rx_tr_event(void)
     qtest_quit(q);
 }
 
+/*
+ * RCFG RX_PAUSE_ON_ERR 1 (sheet 165: "Channel will pause and wait for SW
+ * to investigate and un-pause the channel"; Table 10-97: an error, pause
+ * selectable, just that TR): d0's TR 0 has ICNT0 0 (03h, RX_ERROR,
+ * PAUSE); the channel stops there: TR 1 unrun, d0 held (ROCC 0), the
+ * rest of frame 0 dropped; a paused frame is not taken (the source's
+ * frame count stays).  PAUSE cleared: TR 1 takes the next frame (frame
+ * 1)'s first bytes and d0 completes.
+ */
+static void test_rx_err_pause_tr(void)
+{
+    QTestState *q = start();
+    uint64_t rt = BC_RCHANRT, rr = BC_RINGRT + 16 * 0x2000;
+    uint64_t ring = DDR + 0x1000, d0 = DDR + 0x2000;
+    uint64_t b = DDR + 0x10000;
+    const uint16_t z[4] = { 0, 1, 1, 1 }, c[4] = { 64, 1, 1, 1 };
+    const int32_t nodim[3] = { 0, 0, 0 };
+
+    qtest_memset(q, b, 0, 0x2000);
+    rx_setup(q, ring);
+    rx_desc_hdr(q, d0, 2);
+    rx_rec(q, d0, 0, 1, z, b, nodim);
+    rx_rec(q, d0, 1, 1, c, b + 0x1000, nodim);
+    qtest_writeq(q, ring, d0);
+    qtest_writel(q, rr + 0x10, 1);
+    qtest_writel(q, BC_RCHAN, BIT(31) | 0x400);     /* RX_PAUSE_ON_ERR */
+    qtest_writel(q, rt, BIT(31));
+    rx_start(q);
+
+    qtest_clock_step(q, FRAME_NS);                  /* frame 0 */
+    g_assert_cmphex(qtest_readl(q, rt), ==, BIT(31) | BIT(29) | BIT(0));
+    g_assert_cmphex(rx_resp(q, d0, 2, 0), ==, 3);
+    g_assert_cmphex(rx_resp(q, d0, 2, 1), ==, 0xffffffff);
+    g_assert_cmphex(qtest_readb(q, b + 0x1000 + 1), ==, 0);
+    g_assert_cmphex(qtest_readl(q, rr + 0x18), ==, 1);      /* FOCC */
+    g_assert_cmphex(qtest_readl(q, rr + 0x1018), ==, 0);    /* ROCC */
+    g_assert_cmphex(qtest_readl(q, rt + 0x400), ==, 0);     /* PCNT */
+    g_assert_cmphex(qtest_readl(q, rt + 0x408), ==, 0);     /* BCNT */
+
+    qtest_clock_step(q, FRAME_NS);                  /* frame 1: paused */
+    g_assert_cmphex(rx_resp(q, d0, 2, 1), ==, 0xffffffff);
+    g_assert_cmphex(qtest_readl(q, rr + 0x1018), ==, 0);
+
+    qtest_writel(q, rt, BIT(31) | BIT(0));          /* un-pause */
+    g_assert_cmphex(qtest_readl(q, rt), ==, BIT(31) | BIT(0));
+    qtest_clock_step(q, FRAME_NS);      /* the next frame taken: 1 */
+    g_assert_cmphex(rx_resp(q, d0, 2, 1), ==, 0);
+    g_assert_cmphex(qtest_readb(q, b + 0x1000 + 1), ==, luma(1, 1));
+    g_assert_cmphex(qtest_readb(q, b + 0x1000 + 63), ==, luma(63, 1));
+    g_assert_cmphex(qtest_readb(q, b + 1), ==, 0);
+    g_assert_cmphex(qtest_readl(q, rr + 0x18), ==, 0);
+    g_assert_cmphex(qtest_readl(q, rr + 0x1018), ==, 1);
+    g_assert_cmphex(qtest_readl(q, rt + 0x400), ==, 1);
+    g_assert_cmphex(qtest_readl(q, rt + 0x408), ==, 64);
+    qtest_quit(q);
+}
+
+/*
+ * RCHANRT_SWTRIG (sheet 165 TRIGGER: global trigger 0; TRM Table 10-52
+ * TRIGGER0, 10.1.2.3.2.1 "while (!TR_TRIG0)"): an Rx TR whose TRIGGER0
+ * selects global trigger 0 (type 3: the whole TR) takes no data until
+ * software writes SWTRIG; each write lets one such TR run.  A packet
+ * reaching a waiting TR is not taken (the shim's PSI-L back-pressure).
+ */
+static void test_rx_swtrig(void)
+{
+    QTestState *q = start();
+    uint64_t rt = BC_RCHANRT, rr = BC_RINGRT + 16 * 0x2000;
+    uint64_t ring = DDR + 0x1000, d = DDR + 0x2000, b = DDR + 0x10000;
+    const uint16_t c64[4] = { 64, 1, 1, 1 };
+    const int32_t nodim[3] = { 0, 0, 0 };
+    const uint32_t trig = 1 | TRF_EOP | 0xd00;  /* TRIGGER0 global 0, type 3 */
+
+    qtest_memset(q, b, 0, 0x2000);
+    rx_setup(q, ring);
+    rx_desc_hdr(q, d, 2);
+    rx_rec(q, d, 0, trig, c64, b, nodim);
+    rx_rec(q, d, 1, trig, c64, b + 0x1000, nodim);
+    qtest_writeq(q, ring, d);
+    qtest_writel(q, rr + 0x10, 1);
+    qtest_writel(q, rt, 1U << 31);
+    rx_start(q);
+
+    /* no trigger: TR 0 waits, the frame is not taken */
+    qtest_clock_step(q, FRAME_NS);
+    g_assert_cmphex(rx_resp(q, d, 2, 0), ==, 0xffffffff);
+    g_assert_cmphex(qtest_readb(q, b + 1), ==, 0);
+    g_assert_cmphex(qtest_readl(q, rt + 0x408), ==, 0);     /* BCNT */
+    g_assert_cmphex(qtest_readl(q, rr + 0x1018), ==, 0);    /* ROCC */
+
+    /* one SWTRIG: TR 0 takes the next frame (its EOP: long packet) */
+    qtest_writel(q, rt + 0x8, 1);
+    qtest_clock_step(q, FRAME_NS);
+    g_assert_cmphex(rx_resp(q, d, 2, 0), ==, 0x15);
+    g_assert_cmphex(qtest_readb(q, b + 1), ==, luma(1, 0));
+    g_assert_cmphex(qtest_readb(q, b + 63), ==, luma(63, 0));
+    g_assert_cmphex(rx_resp(q, d, 2, 1), ==, 0xffffffff);
+    g_assert_cmphex(qtest_readl(q, rt + 0x408), ==, 64);
+    g_assert_cmphex(qtest_readl(q, rr + 0x1018), ==, 0);
+
+    /* the trigger was used up: TR 1 waits for the next */
+    qtest_clock_step(q, FRAME_NS);
+    g_assert_cmphex(rx_resp(q, d, 2, 1), ==, 0xffffffff);
+    g_assert_cmphex(qtest_readb(q, b + 0x1000 + 1), ==, 0);
+    g_assert_cmphex(qtest_readl(q, rt + 0x408), ==, 64);
+
+    qtest_writel(q, rt + 0x8, 1);
+    qtest_clock_step(q, FRAME_NS);
+    g_assert_cmphex(rx_resp(q, d, 2, 1), ==, 0x15);
+    g_assert_cmphex(qtest_readb(q, b + 0x1000 + 1), ==, luma(1, 1));
+    g_assert_cmphex(qtest_readl(q, rt + 0x408), ==, 128);
+    g_assert_cmphex(qtest_readl(q, rr + 0x1018), ==, 1);
+    qtest_quit(q);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -2673,14 +3025,18 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-csi2/rx-eol", test_rx_eol);
     qtest_add_func("/j784s4-csi2/rx-short-packet", test_rx_short_packet);
     qtest_add_func("/j784s4-csi2/rx-long-packet", test_rx_long_packet);
+    qtest_add_func("/j784s4-csi2/rx-ftdown", test_rx_ftdown);
     qtest_add_func("/j784s4-csi2/rx-tr-types", test_rx_tr_types);
     qtest_add_func("/j784s4-csi2/rx-reload", test_rx_reload);
     qtest_add_func("/j784s4-csi2/rx-tr-event", test_rx_tr_event);
+    qtest_add_func("/j784s4-csi2/rx-err-pause-tr", test_rx_err_pause_tr);
     qtest_add_func("/j784s4-csi2/ro-ids", test_ro_ids);
     qtest_add_func("/j784s4-csi2/streams-all", test_streams_all);
     qtest_add_func("/j784s4-csi2/irq-masks", test_irq_masks);
     qtest_add_func("/j784s4-csi2/asf", test_asf);
     qtest_add_func("/j784s4-csi2/bcdma-tx-events", test_bcdma_tx_events);
+    qtest_add_func("/j784s4-csi2/bcdma-tx-tdown", test_bcdma_tx_tdown);
+    qtest_add_func("/j784s4-csi2/bcdma-tx-pause", test_bcdma_tx_pause);
     qtest_add_func("/j784s4-csi2/monitor-timer", test_monitor_timer);
     qtest_add_func("/j784s4-csi2/intd-pulse", test_intd_pulse);
     qtest_add_func("/j784s4-csi2/fcc-modes", test_fcc_modes);
@@ -2704,5 +3060,6 @@ int main(int argc, char **argv)
                    test_restart_next_frame);
     qtest_add_func("/j784s4-csi2/front-restart", test_front_restart);
     qtest_add_func("/j784s4-csi2/ecc-inject", test_ecc_inject);
+    qtest_add_func("/j784s4-csi2/rx-swtrig", test_rx_swtrig);
     return g_test_run();
 }

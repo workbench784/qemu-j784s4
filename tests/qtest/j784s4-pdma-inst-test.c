@@ -26,6 +26,15 @@
  *   PDMA13  pdma-usart-g0     0x4700 / 0xc700  MAIN_UART0 (the burst
  *           write only)
  *
+ * The other channels of PDMA14 and PDMA15 (UART2-3 and UART4-9, one
+ * channel each, 10.3.1.1.1.10-11) run the X-Y cases too: channel n of an
+ * instance is its n-th request input ("dma-req" / "dma-req-tx" n), its
+ * threads the instance's first + n, its FIFO the UART at the first one's
+ * address + n * 0x10000 (10.3.2):
+ *
+ *   PDMA14  0x4703 / 0xc703  MAIN_UART3
+ *   PDMA15  0x4705-0x4709 / 0xc705-0xc709  MAIN_UART5-9
+ *
  * UART instances: the UART runs in internal loopback and not in DMA mode,
  * so the test drives the PDMA's request inputs ("dma-req" n, "dma-req-tx"
  * n) itself, as ti-k3-pdma/tx-xy and rx-xy do. McSPI instances: the xy
@@ -143,6 +152,21 @@ static const Inst inst_pdma14 = {
 };
 static const Inst inst_pdma15 = {
     "pdma15", "/machine/soc/pdma-usart-g2", 0, 0x4704, 0x02840000ULL, true,
+};
+/* PDMA14 channel 1, PDMA15 channels 1-5 */
+static const Inst inst_uart_chans[] = {
+    { "pdma14-ch1", "/machine/soc/pdma-usart-g1", 1, 0x4703, 0x02830000ULL,
+      true },
+    { "pdma15-ch1", "/machine/soc/pdma-usart-g2", 1, 0x4705, 0x02850000ULL,
+      true },
+    { "pdma15-ch2", "/machine/soc/pdma-usart-g2", 2, 0x4706, 0x02860000ULL,
+      true },
+    { "pdma15-ch3", "/machine/soc/pdma-usart-g2", 3, 0x4707, 0x02870000ULL,
+      true },
+    { "pdma15-ch4", "/machine/soc/pdma-usart-g2", 4, 0x4708, 0x02880000ULL,
+      true },
+    { "pdma15-ch5", "/machine/soc/pdma-usart-g2", 5, 0x4709, 0x02890000ULL,
+      true },
 };
 static const Inst inst_mcu_pdma2 = {
     "mcu-pdma2", "/machine/soc/mcu-pdma-misc-g2", 0, 0x7300, 0x40a00000ULL,
@@ -484,8 +508,9 @@ static void test_tx_xy(const void *opaque)
  * The read unit (TRM 10.3.1.1.1: one read unit, a 32-bit read-only
  * master; 10.3.1.2.5.3.1) on a UART instance: each request makes Y = 4
  * reads of one byte from RHR towards the rchan, byte-packed. With no TR
- * descriptor in the free queue the burst is held and no new one starts;
- * the pending request is served once the descriptor comes.
+ * descriptor in the free queue the bursts stay in the source channel's
+ * 128-byte FIFO (10.3.1.1.1): a second request is read in beside the
+ * first; both go once the descriptor comes.
  */
 static void test_uart_rx_xy(const void *opaque)
 {
@@ -504,14 +529,14 @@ static void test_uart_rx_xy(const void *opaque)
     qtest_clock_step(qts, 100000);
     g_assert_cmpuint(rx_level(qts, p), ==, 12);
 
-    /* no descriptor: one burst taken and held, the next request waits */
+    /* no descriptor: both bursts taken into the channel's FIFO */
     pulse(qts, p, "dma-req");
     g_assert_cmpuint(rx_level(qts, p), ==, 8);
     pulse(qts, p, "dma-req");
-    g_assert_cmpuint(rx_level(qts, p), ==, 8);
+    g_assert_cmpuint(rx_level(qts, p), ==, 4);
     g_assert_cmpuint(qtest_readl(qts, RCHANRT + RT_BCNT), ==, 0);
 
-    /* a TR of 8 bytes: the held burst, then the pending request */
+    /* a TR of 8 bytes: the two held bursts */
     trpd_write(qts, DESC, 1, BUF, 8, RXQ);
     qtest_writeq(qts, RING_FIFO(FDQ) + 0x200 + 0x1f8, DESC);
     qtest_clock_step(qts, 100000);
@@ -792,6 +817,10 @@ int main(int argc, char **argv)
         add(uarts[i], "tx-burst", test_uart_tx_burst);
     }
     add(&inst_pdma13, "tx-burst", test_uart_tx_burst);
+    for (int i = 0; i < ARRAY_SIZE(inst_uart_chans); i++) {
+        add(&inst_uart_chans[i], "tx-xy", test_tx_xy);
+        add(&inst_uart_chans[i], "rx-xy", test_uart_rx_xy);
+    }
     for (int i = 0; i < ARRAY_SIZE(spis); i++) {
         add(spis[i], "xy", test_spi_xy);
         add(spis[i], "tx-fifo", test_tx_xy);

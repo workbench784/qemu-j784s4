@@ -6,7 +6,8 @@
  * flash and both at once; 32-byte block copy through the data windows;
  * FSS0 over OSPI0 with the HyperBus interface's LPSC off; execute in place
  * on both paths; an FSS path whose interface's LPSC is off reaches no
- * flash.
+ * flash; the OTFA's write protection and the ECC write check on the
+ * one FSS0 path at once.
  *
  * Sources: TRM SPRUJ52E 12.3.1.1 (FSS0 reaches OSPI0 or HyperBus, FSS1
  * only OSPI1), 12.3.1.1.1 (XIP and 32-byte block copy), 12.3.1.3.1 (the two
@@ -308,6 +309,73 @@ static void test_interface_power_off(void)
     qtest_quit(q);
 }
 
+/*
+ * 12.3.1.3.1 (Figure 12-135) and 12.3.1.1: FSS0's OSPI0 path takes the ECC
+ * and the OTFA together, both in MCU_FSS0_FSAS0 on the one path. Both on
+ * at once (OTFA CCFG MASTER_EN_RD with region 0 write protected over flash
+ * [0, 1000h); FSAS SYSCONFIG ECC_EN with its ECC region [0, 2000h)), a
+ * non-aligned word write through FSS0 region 0:
+ *  - at 104h, inside both: the OTFA's write protection refuses it (ISR
+ *    WRT_ERR0, IRQADDINFO0 104h) and the ECC check sees nothing;
+ *  - at 1104h, outside the OTFA region but in the ECC region: the ECC write
+ *    check refuses it (ECC_WRITE_NONALIGN, ERR_WRT_TYPE WRT_ERR_ADR);
+ *  - at 3004h, outside both: it reaches the flash.
+ * Register workbook sheet 119 (fss_fsas_genregs at 4701_0000h,
+ * fss_fsas_otfa_regs at 4702_0000h). The ECC codes themselves and the
+ * OTFA's authentication are not modelled.
+ * HW-VERIFY(fss): the OTFA's write protection is checked before the FSAS ECC write check, so a write refused by the OTFA leaves no ECC write event; TI: Figure 12-135 puts both in the FSAS on one path and gives no order; check: on an EVM with both set as here, write a word at 4_0000_0104h and read 47010014h (bit 2 clear) and 47020008h (bit 8 set)
+ */
+#define FSAS_GEN        0x47010000ULL
+#define G_SYSCONFIG     0x04
+#define G_IRQ_RAW       0x14
+#define G_ECC_RGSTRT    0x30
+#define G_ECC_RGSIZ     0x34
+#define G_ERR_WRT_TYPE  0x78
+#define OTFA            0x47020000ULL
+#define O_ISR           0x008
+#define O_IS            0x00c
+#define O_CCFG          0x018
+#define O_RGCFG0        0x020
+#define O_RGST0         0x028
+#define O_RGSI0         0x02c
+#define O_IRQADDINFO0   0x220
+
+static void test_otfa_and_ecc(void)
+{
+    QTestState *q = qtest_init("-machine j784s4-evm");
+
+    qtest_writel(q, OTFA + O_RGST0, 0);
+    qtest_writel(q, OTFA + O_RGSI0, 1);                 /* 4 KB */
+    qtest_writel(q, OTFA + O_RGCFG0, 0x10);             /* WRT_PROTECT */
+    qtest_writel(q, OTFA + O_CCFG, 0x80000000);         /* MASTER_EN_RD */
+    qtest_writel(q, FSAS_GEN + G_ECC_RGSTRT, 0);
+    qtest_writel(q, FSAS_GEN + G_ECC_RGSIZ, 2);         /* 8 KB */
+    qtest_writel(q, FSAS_GEN + G_SYSCONFIG, 1);         /* ECC_EN */
+
+    /* inside both: the OTFA refuses it first */
+    qtest_writel(q, FSS0_R0 + 0x104, 0x11223344);
+    g_assert_cmphex(qtest_readl(q, OTFA + O_ISR) & 0xf00, ==, 0x100);
+    g_assert_cmphex(qtest_readl(q, OTFA + O_IRQADDINFO0), ==, 0x104);
+    g_assert_cmphex(qtest_readl(q, FSAS_GEN + G_IRQ_RAW) & 0x4, ==, 0);
+    g_assert_cmphex(qtest_readl(q, FSAS_GEN + G_ERR_WRT_TYPE) >> 31, ==, 0);
+    g_assert_cmphex(qtest_readl(q, OSPI0_R3 + 0x104), ==, 0xffffffff);
+    qtest_writel(q, OTFA + O_IS, 0x100);                /* clear WRT_ERR0 */
+
+    /* outside the OTFA region, in the ECC region: the ECC check refuses */
+    qtest_writel(q, FSS0_R0 + 0x1104, 0x55667788);
+    g_assert_cmphex(qtest_readl(q, FSAS_GEN + G_IRQ_RAW) & 0x4, ==, 0x4);
+    g_assert_cmphex(qtest_readl(q, FSAS_GEN + G_ERR_WRT_TYPE) &
+                    0x80003000, ==, 0x80001000);        /* VALID, ADR */
+    g_assert_cmphex(qtest_readl(q, OTFA + O_ISR) & 0xf00, ==, 0);
+    g_assert_cmphex(qtest_readl(q, OSPI0_R3 + 0x1104), ==, 0xffffffff);
+
+    /* outside both: the write reaches the flash */
+    qtest_writel(q, FSS0_R0 + 0x3004, 0x99aabbcc);
+    g_assert_cmphex(qtest_readl(q, OSPI0_R3 + 0x3004), ==, 0x99aabbcc);
+    g_assert_cmphex(qtest_readl(q, FSS0_R0 + 0x3004), ==, 0x99aabbcc);
+    qtest_quit(q);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -318,5 +386,6 @@ int main(int argc, char **argv)
                    test_interface_power);
     qtest_add_func("/j784s4-fss-doc-behav/interface-power-off",
                    test_interface_power_off);
+    qtest_add_func("/j784s4-fss-doc-behav/otfa-and-ecc", test_otfa_and_ecc);
     return g_test_run();
 }

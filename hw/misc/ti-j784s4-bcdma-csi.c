@@ -67,8 +67,8 @@
  *    the 7 base regions: the same registers.
  * Register tables generated from the register workbook.
  * Not modelled, each logged under -d unimp: data on a CSI_TX_IF link
- * (the Tx TRs' bytes are counted and dropped), RCHANRT SWTRIG, Rx TR
- * events, the other STATUS0/STATUS1 bits, the GCFG timeout, emulation,
+ * (the Tx TRs' bytes are counted and dropped), Rx TR events, the other
+ * STATUS0/STATUS1 bits, the GCFG timeout, emulation,
  * power-management and debug functions, the credentials, the
  * VIRT_ALIAS isolation.  Ring numbering: tchan j is ring
  * j, rchan j ring 16 + j (TI Linux k3-udma.c:615-618, bchan_cnt 0).
@@ -132,6 +132,8 @@ typedef struct BcReg {
 #define STATUS0_BUSY    BIT(25)     /* TCHANRT_STATUS0 BUSY */
 #define STATUS1_CHANNEL_BUSY BIT(6) /* TCHANRT_STATUS1 CHANNEL_BUSY */
 #define TCFG_PAUSE_ON_ERR BIT(31)   /* TCHAN_TCFG TX_PAUSE_ON_ERR */
+#define TCFG_TDTYPE     BIT(9)      /* TCHAN_TCFG TX_TDTYPE */
+#define TCFG_NOTDPKT    BIT(8)      /* TCHAN_TCFG TX_NOTDPKT */
 
 #define RINGRT_STEP     0x2000
 #define RINGRT_FDB      0x0010
@@ -339,7 +341,9 @@ void ti_bcdma_csi_set_event(TIJ784S4BcdmaCsiState *s, int slot,
  *    before); with a descriptor held it waits for that descriptor (no
  *    further one is fetched), FTDOWN or the peer's PEER8 teardown returns
  *    the held descriptor to the reverse ring unfinished and completes at
- *    once; EN cleared drops the held descriptor (the UDMAP's reading).
+ *    once; EN cleared drops the held descriptor (the UDMAP's reading);
+ *    under TCFG TX_TDTYPE 1 a graceful completion waits for the
+ *    CSI_TX_IF thread's answer (bc_tx_tdown_done()).
  * The CSI_TX_IF has no PSI-L data input in the model (ti-j784s4-csi2tx.c:
  * stream 0 has no source), so the peer takes every byte and nothing is
  * sent on a link.  Run in a bottom half (as the UDMAP's engine), at most
@@ -404,6 +408,47 @@ static void bc_rx_complete(TIJ784S4BcdmaCsiState *s, int ch)
 }
 
 /*
+ * The end of a graceful teardown of tchan @ch with no descriptor held.
+ * TCFG TX_TDTYPE 0: the completion now.  TX_TDTYPE 1: the teardown
+ * goes to the paired CSI_TX_IF thread and the completion waits for its
+ * answer (sheet 165 TCHAN_TCFG TX_TDTYPE: "immediately return a
+ * teardown completion response ... or wait until a teardown completion
+ * message has been received from the remote peer"); the model's thread
+ * answers at once while its PEER8 ENABLE is set, its ENABLE clearing.
+ * A thread not paired or not enabled does not answer: the teardown
+ * stays pending (TX_TEARDOWN and TX_ENABLE set) until the thread is
+ * enabled, a forced teardown, the peer's own teardown or EN cleared.
+ * HW-VERIFY(dma): a BCDMA CSI tchan with TCFG TX_TDTYPE 1 torn down (TDOWN with EN, idle) while its CSI_TX_IF thread is enabled completes at once and leaves the thread's PEER8 ENABLE clear, and with the thread not enabled stays at C0000000h with no TDOWN_COMPLETE until the thread is enabled; TI: sheet 165 TCHAN_TCFG TX_TDTYPE says the channel waits for "a teardown completion message ... from the remote peer", not when a CSI_TX_IF thread sends it nor what a disabled thread does; check: pair tchan t with a CSI_TX_IF thread, write 200h | reset to TCHAN_TCFG (0x35840000 + t*0x100), enable the tchan (0x35C00000 + t*0x1000 = 80000000h) but not the thread, write C0000000h to the CTL: CTL reading C0000000h and ROCC (0x35E01018 + t*0x2000) 0 until 80000000h is written to TCHANRT_PEER8 (0x35C00220 + t*0x1000) mean the model is right
+ */
+/*
+ * TCFG TX_NOTDPKT suppresses the teardown packet the tchan sends out
+ * its PSI-L data interface (sheet 165 TCHAN_TCFG TX_NOTDPKT; TRM
+ * 10.2.3.2.2.4 "Tx Teardown": the channel "will send a Teardown packet
+ * out the outbound Payload Data PSI-L interface").  The peer learns of
+ * the teardown through that packet (TRM 10.3.1.2.4.6: the paired DMA
+ * "communicates the teardown state through the PSI-L data channel"),
+ * so under TX_TDTYPE 1 a thread that gets no packet sends no completion
+ * message: the teardown stays pending until a forced teardown, the
+ * peer's own teardown (PEER8 ENABLE with TEARDOWN) or EN cleared.
+ * Under TX_TDTYPE 0 the packet has no state the model shows.
+ * HW-VERIFY(dma): a BCDMA CSI tchan with TCFG TX_TDTYPE 1 and TX_NOTDPKT 1 torn down gracefully (TDOWN with EN, idle) never completes on its own, even with its CSI_TX_IF thread enabled (CTL stays C0000000h, no ROCC.TDOWN_COMPLETE, the thread's PEER8 ENABLE stays set), and a forced teardown then completes it; TI: sheet 165 gives TX_NOTDPKT as suppressing "the single data phase teardown packet" and TX_TDTYPE 1 as waiting for the remote peer's completion message, not that the two together never complete, nor what a CSI_TX_IF thread does without the packet (Linux's k3-psil-priv.h reads notdpkt as suppressing the teardown completion message); check: pair tchan t with a CSI_TX_IF thread and enable the thread (0x35C00220 + t*0x1000 = 80000000h), write 300h | reset to TCHAN_TCFG (0x35840000 + t*0x100), enable the tchan, write C0000000h to its CTL (0x35C00000 + t*0x1000): CTL still C0000000h and ROCC (0x35E01018 + t*0x2000) 0 after 1 ms mean the model is right
+ */
+static bool bc_tx_tdown_done(TIJ784S4BcdmaCsiState *s, int ch)
+{
+    uint32_t t = bc_tx_thread(s, ch);
+
+    if (s->tcfg[ch][0] & TCFG_TDTYPE) {
+        if ((s->tcfg[ch][0] & TCFG_NOTDPKT) || !bc_tx_peer_ready(s, ch)) {
+            return false;
+        }
+        s->tx_peer_rt[t - TI_BCDMA_CSI_TX_PEER_FIRST][8] &=
+            ~(PEER_RT_ENABLE | PEER_RT_TDOWN);
+    }
+    bc_tdown_complete(s, false, ch);
+    return true;
+}
+
+/*
  * A teardown of tchan @ch: graceful (@forced false) with a descriptor
  * held waits for it (bc_tx_run() completes the teardown after it);
  * otherwise the held descriptor goes back unfinished and the teardown
@@ -421,8 +466,18 @@ static void bc_tx_teardown(TIJ784S4BcdmaCsiState *s, int ch, bool forced)
                       "%u unfinished\n", ch, s->tx[ch].desc,
                       s->tx[ch].tr_idx);
         bc_tx_complete(s, ch);
+        bc_tdown_complete(s, false, ch);
+        return;
     }
-    bc_tdown_complete(s, false, ch);
+    if (forced) {
+        bc_tdown_complete(s, false, ch);
+    } else if (!bc_tx_tdown_done(s, ch)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "ti-j784s4-bcdma-csi: tchan%d "
+                      "teardown (TX_TDTYPE 1) waits for thread 0x%04x: %s\n",
+                      ch, bc_tx_thread(s, ch),
+                      (s->tcfg[ch][0] & TCFG_NOTDPKT) ?
+                      "TX_NOTDPKT, no teardown packet sent" : "not enabled");
+    }
 }
 
 /* Pop tchan @ch's next descriptor: 1 taken, 0 rejected, -1 none */
@@ -645,8 +700,12 @@ static void bc_tx_chan_run(TIJ784S4BcdmaCsiState *s, int ch,
             return;
         }
         if (!tc->busy) {
-            if (*ctl & (CTL_TDOWN | CTL_FTDOWN)) {
+            if (*ctl & CTL_FTDOWN) {
                 bc_tdown_complete(s, false, ch);
+                return;
+            }
+            if (*ctl & CTL_TDOWN) {
+                bc_tx_tdown_done(s, ch);
                 return;
             }
             if (!bc_tx_peer_ready(s, ch)) {
@@ -1031,8 +1090,14 @@ static void bc_rt_write(TIJ784S4BcdmaCsiState *s, bool rx, int j,
             bc_tx_kick(s);
         }
     } else if (r == RT_SWTRIG) {
-        qemu_log_mask(LOG_UNIMP, "ti-j784s4-bcdma-csi: %s%d SWTRIG 0x%x: "
-                      "trigger not modelled\n", what, j, v);
+        /*
+         * RCHANRT_SWTRIG TRIGGER (bit 0): global trigger 0, read as the
+         * tchan's; taken by the next Rx TR waiting on it
+         * (ti_bcdma_csi_frame()).  Bits 3:1: no trigger source here.
+         */
+        if ((v & 1) && s->rx[j].trig_cnt[0] != UINT32_MAX) {
+            s->rx[j].trig_cnt[0]++;
+        }
     } else if (rx && r >= RT_PEER0 && r < RT_PEER0 + 0x40) {
         bc_rx_peer_write(s, j, r, v);
     } else if (r >= RT_PEER0 && r < RT_PEER0 + 0x40) {
@@ -1411,6 +1476,9 @@ static void bc_a64k_write(void *opaque, hwaddr off, uint64_t val,
  *    then the next TR takes it on; the next TR of the descriptor waits
  *    for the next packet (the descriptor stays held, @rx[ch]);
  *  - other TRs: response 0;
+ *  - an error TR under RCFG RX_PAUSE_ON_ERR pauses the channel after
+ *    it: the descriptor stays held, the rest of the packet is dropped,
+ *    and the next TR waits for the first packet after PAUSE is cleared;
  *  - TR events (10.1.3.24, Table 10-95: the rchan's data event, index
  *    0xe00 + r; bc_rx_tr_event()): unless CSF SUPR_EVT (flags bit 26),
  *    one at the TR's end (EVENT_SIZE 0, flags 7:6) or one per ICNT1,
@@ -1427,13 +1495,9 @@ static void bc_a64k_write(void *opaque, hwaddr off, uint64_t val,
  * its memory, TI k3-ringacc.c:863-872), FOCC - 1, ROCC + 1, PCNT + 1;
  * BCNT and SBCNT count the bytes written per packet; the ring event
  * follows ROCC
- * (bc_ring_events()).  The pattern: YUV422-8 as the sensor sends it
- * (U0 Y0 V0 Y1, MIPI CSI-2), U 0x80, V 0x90, luma a ramp of the byte
- * offset in the frame plus 4 per frame (the model's choice).  The
- * CSI_RX_IF shim's re-formatting (@order, DMACNTX_j YUV422_MODE_CFG;
- * TRM 12.7.1.3.5 Figure 12-517) puts each 32-bit group in memory as
- * bc_yuv422_order[@order] gives; 3 (MODE 11) stores the bytes as
- * received.
+ * (bc_ring_events()).  The bytes come from the sender's @fill: the
+ * CSI_RX_IF shim's test pattern as it stores it in memory
+ * (csi2rx_fill(), TRM 12.7.1.3.5).
  * HW-VERIFY(dma): a BCDMA CSI rchan whose descriptor's last TR completes before the packet's EOP, that TR not marked EOP, completes the descriptor and throws the rest of the packet away (the next descriptor starts with the next packet), and an EOL on a line boundary the TR reached by itself does not move the TR again; TI: TRM 10.1.3.34.1.1-3 give EOL, short and long packets per TR, not what a descriptor boundary inside a packet does, nor an EOL that comes just as ICNT0 runs out; check: capture one 640x480 YUV422 frame (Linux j721e-csi2rx with the OV5640 overlay) into a descriptor of one type 1 TR, ICNT0 1280, ICNT1 240, no EOP flag, with a second descriptor queued: the second descriptor's buffer holding line 0 of the next frame (luma ramp from 0) means the model is right; holding line 240 means the packet runs on into it
  * HW-VERIFY(dma): a BCDMA split Rx TR answered short or long line/packet carries the transfer exception of Table 10-90 as response (05h, 15h, 25h, 35h: STATUS_TYPE 5, STATUS_INFO 0-3), the first exception the TR met, and the TRs a short packet leaves run with no data answered 05h; TI: TRM 10.1.2.4.1.1.5 gives the codes, the note to Table 10-87 that the code may not be the first one met, which response a TR that received nothing gets is not said; check: as above with ICNT1 481 (one line more than the frame): its response word reads 00000005h
  */
@@ -1447,37 +1511,6 @@ static void bc_a64k_write(void *opaque, hwaddr off, uint64_t val,
 #define RCFG_IGNORE_LONG    BIT(14)
 #define RCFG_PAUSE_ON_ERR   BIT(31)
 #define BC_RX_EVENTS_MAX    4096    /* the model's cap of events per TR */
-
-/*
- * Memory byte k of a 32-bit group is the group's received byte
- * bc_yuv422_order[mode][k] (0 U0, 1 Y0, 2 V0, 3 Y1); TRM Figure 12-517:
- * MODE 11 Y1 V0 Y0 U0, 10 Y1 U0 Y0 V0, 01 V0 Y1 U0 Y0, 00 U0 Y1 V0 Y0
- * (bits 31-0).
- */
-static const uint8_t bc_yuv422_order[4][4] = {
-    { 1, 2, 3, 0 },     /* 00: Y0 V0 Y1 U0 */
-    { 1, 0, 3, 2 },     /* 01: Y0 U0 Y1 V0 */
-    { 2, 1, 0, 3 },     /* 10: V0 Y0 U0 Y1 */
-    { 0, 1, 2, 3 },     /* 11: as received */
-};
-
-static uint8_t bc_pattern_byte(uint64_t p, uint32_t frame)
-{
-    if (p & 1) {
-        return (uint8_t)((p >> 1) + frame * 4);
-    }
-    return (p & 2) ? 0x90 : 0x80;
-}
-
-static void bc_pattern(uint8_t *buf, size_t n, uint64_t off, uint32_t frame,
-                       unsigned order)
-{
-    const uint8_t *o = bc_yuv422_order[order & 3];
-
-    for (size_t i = 0; i < n; i++, off++) {
-        buf[i] = bc_pattern_byte((off & ~3ULL) | o[off & 3], frame);
-    }
-}
 
 /* Take rchan @ch's next descriptor from its forward ring: false if none */
 static bool bc_rx_pop(TIJ784S4BcdmaCsiState *s, int ch)
@@ -1538,15 +1571,38 @@ static void bc_rx_tr_error(TIJ784S4BcdmaCsiState *s, int ch, uint32_t i,
                   ch, i, what);
 }
 
+/*
+ * Take one pending event of each trigger @flags' TRIGGER0/1 select
+ * (global 0, global 1, local): false, none taken, if one has none.
+ */
+static bool bc_rx_take_triggers(TIBcdmaRxChan *rc, uint32_t flags)
+{
+    for (unsigned k = 0; k < 2; k++) {
+        unsigned sel = (flags >> (8 + 4 * k)) & 3;
+
+        if (sel && !rc->trig_cnt[sel - 1]) {
+            return false;
+        }
+    }
+    for (unsigned k = 0; k < 2; k++) {
+        unsigned sel = (flags >> (8 + 4 * k)) & 3;
+
+        if (sel) {
+            rc->trig_cnt[sel - 1]--;
+        }
+    }
+    return true;
+}
+
 bool ti_bcdma_csi_frame(TIJ784S4BcdmaCsiState *s, uint32_t thread,
-                        uint32_t frame, uint32_t lines, uint32_t line_bytes,
-                        unsigned order)
+                        uint32_t lines, uint32_t line_bytes,
+                        TIBcdmaCsiFill *fill, void *opaque)
 {
     AddressSpace *as = &address_space_memory;
     TIBcdmaRxChan *rc;
     uint32_t *rt;
     uint64_t pkt, pos = 0, total = 0;
-    bool pkt_end = false;
+    bool pkt_end = false, i_taken = false;
     int ch, ring;
 
     ch = bc_thread_rchan(s, thread);
@@ -1599,6 +1655,21 @@ bool ti_bcdma_csi_frame(TIJ784S4BcdmaCsiState *s, uint32_t thread,
             goto respond;
         }
         ti_k3_tr_split_parse(&t, rec);
+        if (((t.flags >> 8) & 0x33) && !pkt_end &&
+            !bc_rx_take_triggers(rc, t.flags)) {
+            /*
+             * The TR waits for its trigger (TRM Table 10-52 TRIGGER0/1,
+             * 10.1.2.3.2.1 "while (!TR_TRIG0)"): it stays the next TR.
+             * HW-VERIFY(dma): a BCDMA CSI rchan TR whose TRIGGER0/1 selects a trigger takes no data until an event of each selected trigger is pending (RCHANRT_SWTRIG TRIGGER: global trigger 0), then takes one of each and runs in full whatever its TRIGGERn_TYPE; a packet that reaches a waiting TR at its start is not taken, the rest of one already begun is dropped (the CSI_RX_IF frame source has no back-pressure here); TI: Table 10-52 gates the TR per ICNT1/2/3 decrement for types 0-2 and the whole TR for type 3, sheet 165 RCHANRT_SWTRIG TRIGGER "global trigger 0", what the PSI-L port does with data while a TR waits is not said; check: capture into one type 1 TR (ICNT0 64) with flags 0xd01 (TRIGGER0 global 0, type 3): after a frame ROCC (0x35E21018 for rchan 0) reads 0 and the buffer is untouched; write 1 to RCHANRT_SWTRIG (0x35D00008): after the next frame ROCC reads 1
+             */
+            rc->tr_idx = i;
+            if (!total && !i_taken) {
+                /* nothing of the packet taken: refused, as starvation */
+                bc_ring_events(s);
+                return false;
+            }
+            break;
+        }
         if (!t.icnt[0]) {
             /*
              * Null icnt0 (TRM 10.1.3.29.1, Table 10-97): the TR is
@@ -1641,7 +1712,7 @@ bool ti_bcdma_csi_frame(TIJ784S4BcdmaCsiState *s, uint32_t thread,
                 break;
             }
             n = MIN(MIN(run, n_total - k), MIN(eol - pos, sizeof(buf)));
-            bc_pattern(buf, n, pos, frame, order);
+            fill(opaque, buf, n, pos);
             dma_memory_write(as, da, buf, n, MEMTXATTRS_UNSPECIFIED);
             pos += n;
             k += n;
@@ -1670,12 +1741,17 @@ bool ti_bcdma_csi_frame(TIJ784S4BcdmaCsiState *s, uint32_t thread,
             pkt_end = true;
         }
 respond:
+        i_taken = true;
         resp = cpu_to_le32(resp);
         dma_memory_write(as, rc->desc + (uint64_t)rc->recsz * (rc->ntr + 1) +
                          4 * i, &resp, 4, MEMTXATTRS_UNSPECIFIED);
         /* HW-VERIFY(dma): a BCDMA CSI rchan sends its TR event (unmapped index 0xe00 + r) once at a TR's end for EVENT_SIZE 0 and once per ICNT1/2/3 iteration for EVENT_SIZE 1/2/3 (all sent as the TR ends here, the INTA status bit is the same), none with CSF SUPR_EVT and none for a TR answered 03h/04h; a TR a short packet ends or leaves sends all of its events as if full; TI: Table 10-64 and 10.1.3.24 ("if the suppress event bit is not set in the TR"), what a short packet's TRs send is not said; check: map rchan r's event 0xe00 + r with TISCI RM_IRQ_SET to an INTA VINT bit, capture into one type 1 TR with SUPR_EVT and read the VINT status (0x33D00010 + v*0x1000): clear; the same TR without SUPR_EVT: set */
         for (uint64_t e = 0; e < MIN(nev, BC_RX_EVENTS_MAX); e++) {
             bc_rx_tr_event(s, ch);
+        }
+        if (rt[RT_CTL / 4] & CTL_PAUSE) {
+            /* HW-VERIFY(dma): a BCDMA CSI rchan paused by a TR's error (RCFG RX_PAUSE_ON_ERR 1) stops after that TR: the descriptor stays held with its later TRs unrun, the rest of the packet is not written (the CSI_RX_IF frame source has no back-pressure, so the model drops it), and once software writes RCHANRT_CTL without PAUSE the next TR takes the next packet; a descriptor whose last TR failed completes as before; TI: sheet 165 RCFG RX_PAUSE_ON_ERR "1 = Channel will pause and wait for SW to investigate and un-pause the channel", Table 10-97 "Just that TR"; what becomes of the packet in flight is not said; check: capture into a descriptor of two type 1 TRs (TR 0 ICNT0 0, TR 1 ICNT0 1280 ICNT1 1) with RCFG 0x80000400: after a frame RCHANRT_CTL (0x35D00000 + r*0x1000) reads A0000001h, ROCC 0 and TR 1's buffer untouched; write 80000001h: after the next frame ROCC 1 and TR 1's buffer holds line 0 of that frame */
+            break;
         }
         if (pkt_end && (ldl_le_p(rec) & TR_FLAG_EOP)) {
             /*
@@ -1820,8 +1896,8 @@ static const VMStateDescription vmstate_bc_tx = {
 
 static const VMStateDescription vmstate_bc_rx = {
     .name = TYPE_TI_J784S4_BCDMA_CSI "/rx",
-    .version_id = 2,
-    .minimum_version_id = 2,
+    .version_id = 3,
+    .minimum_version_id = 3,
     .fields = (const VMStateField[]) {
         VMSTATE_BOOL(busy, TIBcdmaRxChan),
         VMSTATE_UINT64(desc, TIBcdmaRxChan),
@@ -1830,6 +1906,7 @@ static const VMStateDescription vmstate_bc_rx = {
         VMSTATE_UINT32(tr_idx, TIBcdmaRxChan),
         VMSTATE_UINT32(reload, TIBcdmaRxChan),
         VMSTATE_UINT32(reload_idx, TIBcdmaRxChan),
+        VMSTATE_UINT32_ARRAY(trig_cnt, TIBcdmaRxChan, 3),
         VMSTATE_END_OF_LIST()
     },
 };

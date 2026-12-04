@@ -490,6 +490,7 @@ static void test_lpsc_reset(void)
 
     lpsc3_set(qts, 3);
     for (int n = 0; n < NINST; n++) {
+        wr(qts, n, PWRIDLE, 0);             /* force-idle: see test_idle */
         wr(qts, n, GBLCTL, 0x1f1f);
         wr(qts, n, XINTCTL, XDATA);
         wr(qts, n, PDOUT, 0xf);
@@ -506,6 +507,88 @@ static void test_lpsc_reset(void)
     lpsc3_set(qts, 0);
     lpsc3_set(qts, 3);
     check_resets(qts);
+    qtest_quit(qts);
+}
+
+/* a GO of PSC0 LPSC 3 to @next; returns PTSTAT bit 0 (PD 0 still moving) */
+static uint32_t lpsc3_go(QTestState *qts, uint32_t next)
+{
+    qtest_writel(qts, 0x00400000 + 0xa00 + 4 * 3, next);
+    qtest_writel(qts, 0x00400000 + 0x120, 1);
+    return qtest_readl(qts, 0x00400000 + 0x128) & 1;
+}
+
+static uint32_t lpsc3_state(QTestState *qts)
+{
+    return qtest_readl(qts, 0x00400000 + 0x800 + 4 * 3) & 0x1f;
+}
+
+static uint32_t ptstat0(QTestState *qts)
+{
+    return qtest_readl(qts, 0x00400000 + 0x128) & 1;
+}
+
+/*
+ * TRM 12.5.2.3.9 Table 12-383, sheet PWRIDLESYSCONFIG IDLEMODE: before
+ * LPSC 3 stops the clock every McASP must acknowledge; force-idle does at
+ * once, no-idle never (the LPSC stays in Enable, PTSTAT busy), smart-idle
+ * (the reset value) once no state machine runs and no interrupt is up.
+ */
+static void test_idle(void)
+{
+    QTestState *qts = start();
+
+    lpsc3_set(qts, 3);
+    /* all smart-idle and nothing running: the clock stops at once */
+    g_assert_cmpuint(lpsc3_go(qts, 2), ==, 0);
+    g_assert_cmphex(lpsc3_state(qts), ==, 2);
+    lpsc3_set(qts, 3);
+
+    /* no-idle on MCASP2 holds the LPSC; a GO back to Enable withdraws */
+    wr(qts, 2, PWRIDLE, 1);
+    g_assert_cmphex(rd(qts, 2, PWRIDLE), ==, 1);
+    g_assert_cmpuint(lpsc3_go(qts, 2), ==, 1);
+    g_assert_cmphex(lpsc3_state(qts), ==, 3);
+    lpsc3_set(qts, 3);
+    g_assert_cmpuint(ptstat0(qts), ==, 0);
+    g_assert_cmpuint(lpsc3_go(qts, 2), ==, 1);
+    /* force-idle acknowledges the pending request */
+    wr(qts, 2, PWRIDLE, 0);
+    g_assert_cmphex(lpsc3_state(qts), ==, 2);
+    g_assert_cmpuint(ptstat0(qts), ==, 0);
+    lpsc3_set(qts, 3);
+
+    /* force-idle even with both state machines out of reset */
+    wr(qts, 2, GBLCTL, 0x0808);
+    g_assert_cmpuint(lpsc3_go(qts, 2), ==, 0);
+    g_assert_cmphex(lpsc3_state(qts), ==, 2);
+    lpsc3_set(qts, 3);
+    wr(qts, 2, GBLCTL, 0);
+    wr(qts, 2, PWRIDLE, 2);
+
+    /* smart-idle: a transmit state machine out of reset holds it */
+    wr(qts, 0, GBLCTL, 0x0800);
+    g_assert_cmpuint(lpsc3_go(qts, 2), ==, 1);
+    g_assert_cmphex(lpsc3_state(qts), ==, 3);
+    wr(qts, 0, XGBLCTL, 0);
+    g_assert_cmphex(lpsc3_state(qts), ==, 2);
+    g_assert_cmpuint(ptstat0(qts), ==, 0);
+    lpsc3_set(qts, 3);
+
+    /* smart-idle: so does a receive one, on another instance */
+    wr(qts, 4, RGBLCTL, 0x08);
+    g_assert_cmpuint(lpsc3_go(qts, 2), ==, 1);
+    wr(qts, 4, GBLCTL, 0);
+    g_assert_cmphex(lpsc3_state(qts), ==, 2);
+    lpsc3_set(qts, 3);
+
+    /* smart-idle: a raised interrupt (XDATA enabled after XSRCLR) too */
+    wr(qts, 0, GBLCTL, 0x0400);
+    wr(qts, 0, XINTCTL, XDATA);
+    g_assert_cmpuint(lpsc3_go(qts, 2), ==, 1);
+    wr(qts, 0, XINTCTL, 0);
+    g_assert_cmphex(lpsc3_state(qts), ==, 2);
+    g_assert_cmpuint(ptstat0(qts), ==, 0);
     qtest_quit(qts);
 }
 
@@ -948,6 +1031,7 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-mcasp/widths", test_widths);
     qtest_add_func("/j784s4-mcasp/system-reset", test_system_reset);
     qtest_add_func("/j784s4-mcasp/lpsc-reset", test_lpsc_reset);
+    qtest_add_func("/j784s4-mcasp/idle", test_idle);
     qtest_add_func("/j784s4-mcasp/router", test_router);
     qtest_add_func("/j784s4-mcasp/dataport", test_dataport);
     qtest_add_func("/j784s4-mcasp/format", test_format);

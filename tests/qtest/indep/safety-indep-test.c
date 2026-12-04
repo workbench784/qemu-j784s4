@@ -2399,6 +2399,46 @@ static void test_lbist_run_mainr5f0(void)
 }
 
 /*
+ * TRM 12.10.4.2.4.2 step 6 and sheet 76 LBIST_STAT/LBIST_MISR: LBIST_STAT's
+ * OUT_MUX_CTL (9:8) and MISR_MUX_CTL (7:0) select what LBIST_MISR shows:
+ * OUT_MUX_CTL 1x with MISR_MUX_CTL 0 the
+ * compacted MISR (TI's expected value for MAIN R5F0, 5.5.21.1.1.3), 00 the
+ * PID, 01 the controller ID, MISR_MUX_CTL 1-32 a 32-bit segment (these read
+ * 0 in the model: TI gives no values); LBIST_MISR is read-only and reads
+ * 0 out of reset.
+ */
+static void test_lbist_misr_select(void)
+{
+    QTestState *qts = start(NULL);
+    uint32_t b = LB_MCU0;
+
+    ctrl_mmr0_unlock_p3(qts);
+    CHECK_EQ("LBIST_MISR reset", R32(b + LB_MISR), 0);
+    W32(b + LB_STAT, 2u << 8);
+    CHECK_EQ("selects stored", R32(b + LB_STAT) & 0x3ff, 0x200);
+    CHECK_EQ("1x, compacted MISR", R32(b + LB_MISR), 0x71d66f87);
+    W32(b + LB_MISR, 0x12345678);
+    CHECK_EQ("LBIST_MISR read-only", R32(b + LB_MISR), 0x71d66f87);
+    W32(b + LB_STAT, 0);
+    (void)R32(b + LB_STAT);
+    CHECK_EQ("00: PID, not the MISR", R32(b + LB_MISR), 0);
+    W32(b + LB_STAT, 3u << 8);
+    (void)R32(b + LB_STAT);
+    CHECK_EQ("11 (1x): compacted MISR", R32(b + LB_MISR), 0x71d66f87);
+    W32(b + LB_STAT, 1u << 8);
+    (void)R32(b + LB_STAT);
+    CHECK_EQ("01: controller ID, not the MISR", R32(b + LB_MISR), 0);
+    W32(b + LB_STAT, (2u << 8) | 1);
+    (void)R32(b + LB_STAT);
+    CHECK_EQ("segment 1, not the compacted MISR", R32(b + LB_MISR), 0);
+    W32(b + LB_STAT, 2u << 8);
+    (void)R32(b + LB_STAT);
+    CHECK_EQ("back to the compacted MISR", R32(b + LB_MISR), 0x71d66f87);
+    CHECK_EQ("MISR kept over reads", R32(b + LB_MISR), 0x71d66f87);
+    qtest_quit(qts);
+}
+
+/*
  * B-LBIST-5: the test completion interrupt (Table 5-67, appendix sheet 1:
  * MCU_R5FSS0_CORE0_INTR_IN_295 = AC71_4 (C7X0) LBIST BIST_DONE, INTR_IN_276
  * = ARM0_CPU0 (A72SS0_CORE0) LBIST BIST_DONE), run with TI's values
@@ -3035,6 +3075,7 @@ int main(int argc, char **argv)
 
     qtest_add_func("/safety-indep/lbist/registers", test_lbist_registers);
     qtest_add_func("/safety-indep/lbist/run-mainr5f0", test_lbist_run_mainr5f0);
+    qtest_add_func("/safety-indep/lbist/misr-select", test_lbist_misr_select);
     qtest_add_func("/safety-indep/lbist/post-stat", test_lbist_post_stat);
     for (int i = 0; i < ARRAY_SIZE(lbist_irq_insts); i++) {
         g_autofree char *p = g_strdup_printf("/safety-indep/lbist/done-irq/%s",

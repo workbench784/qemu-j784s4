@@ -45,10 +45,14 @@
  *   will fire again in two cycles" (NAVSS0_MAILBOX_0 IRQ_STATUS_CLR_j).
  *   The status reads 1 again at once (a read comes later than two cycles).
  *   HW-VERIFY(ipc): the user's line is low for those two cycles only when no other enabled event of that user is pending, so an acknowledge gives a new rising edge only when the acknowledged events alone held the line; TI: workbook IRQ_STATUS_CLR_j "the interrupt will fire again in two cycles", TRM 7.1.3.4 (one interrupt per user, the OR of its unmasked events) silent on the line in between; check: on a board point the user's line at an edge counter (main INTA LEVI 52 + 4c + u through LEVI_MAP to a counted global event, GEVI_COUNT_j at 0x33800000 + 0x1000 j), leave two messages in queue 0 with NEWMSG0 enabled and write 1 to IRQ_STATUS_CLR_u bit 0: the count goes up by one; then enable NEWMSG1 with a message in queue 1 too and acknowledge bit 0 again: the model expects no count
- * - A write of 1 to IRQ_STATUS_RAW sets the bit until it is cleared
- *   through IRQ_STATUS_CLR (the TRM says the bit is set "for two
- *   cycles"); kept as the series had it.
- *   HW-VERIFY(ipc): a 1 written to IRQ_STATUS_RAW_j stays set (and raises the user's line if enabled) until IRQ_STATUS_CLR_j clears it; TI: workbook NAVSS0_MAILBOX_0 IRQ_STATUS_RAW says a write of 1 sets the bit "for two cycles" to test the interrupt, TRM 7.1.3.4 silent; check: on a board write 1 to 0x31F80100 (IRQ_STATUS_RAW_0 bit 0) with IRQ_ENABLE_SET_0 bit 0 clear, read 0x31F80100 at once (model: bit 0 set; two cycles: clear)
+ * - A write of 1 to IRQ_STATUS_RAW_j sets the bit for two cycles of the
+ *   module clock to test interrupt generation, still subject to the
+ *   enables; a write of 0 does nothing (workbook NAVSS0_MAILBOX_0
+ *   IRQ_STATUS_RAW_j). The forced bits drop when a virtual-clock timer
+ *   ends, raw-pulse-ns after the last such write (all users' forced bits
+ *   together); IRQ_STATUS_CLR_j clears them sooner. Within the pulse the
+ *   bit reads 1 and an enabled one raises the user's line.
+ *   HW-VERIFY(ipc): the pulse lasts 8 ns (two cycles of a 250 MHz module clock, MAIN_SYSCLK0 / 2) and a pulse that short reaches the GIC as an interrupt through the interrupt router; TI: workbook IRQ_STATUS_RAW_j "for two cycles", Table 7-3 lists no clock input for MAILBOX0, TRM 7.1.3.4 silent on the line; check: on a board write 1 to 0x31F80100 (IRQ_STATUS_RAW_0 bit 0) with IRQ_ENABLE_SET_0 bit 0 set and the user's line routed to a counted INTA event, then read 0x31F80100: bit 0 clear, the count up by one
  * - No ownership checks between users (the TRM says the hardware has
  *   none either).
  * - Byte and halfword accesses: a partial write is ignored without a bus
@@ -58,6 +62,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/log.h"
+#include "qemu/timer.h"
 #include "hw/core/sysbus.h"
 #include "qemu/module.h"
 #include "qemu/bitops.h"
@@ -519,6 +524,9 @@ static void ti_mailbox_write(void *opaque, hwaddr off, uint64_t val,
             trace_ti_mailbox_raw_set(s->mailbox_id, user, mask,
                                      s->users[user].raw_set);
             ti_mailbox_update_irqs(s);
+            /* two cycles, then the forced bits drop (header) */
+            timer_mod(s->raw_timer,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + s->raw_pulse_ns);
             return;
         }
         if (rel == 4) {
@@ -674,6 +682,16 @@ void ti_mailbox_user_irq_enable(TIMailboxState *s, int user, uint32_t mask,
     ti_mailbox_update_irqs(s);
 }
 
+static void ti_mailbox_raw_pulse_end(void *opaque)
+{
+    TIMailboxState *s = opaque;
+
+    for (int i = 0; i < s->num_users; i++) {
+        s->users[i].raw_set = 0;
+    }
+    ti_mailbox_update_irqs(s);
+}
+
 static void ti_mailbox_reset(DeviceState *dev)
 {
     TIMailboxState *s = TI_MAILBOX(dev);
@@ -690,6 +708,7 @@ static void ti_mailbox_reset(DeviceState *dev)
         u->raw_clear_mask = 0;
         u->irq_level = false;
     }
+    timer_del(s->raw_timer);
 
     ti_mailbox_update_irqs(s);
 }
@@ -720,6 +739,9 @@ static void ti_mailbox_realize(DeviceState *dev, Error **errp)
         fifo32_create(&s->mbox[i], s->fifo_depth);
     }
 
+    s->raw_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ti_mailbox_raw_pulse_end,
+                                s);
+
     memory_region_init_io(&s->iomem, OBJECT(s), &ti_mailbox_ops, s,
                           TYPE_TI_MAILBOX, TI_MAILBOX_MMIO_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
@@ -736,6 +758,9 @@ static void ti_mailbox_finalize(Object *obj)
     for (int i = 0; i < TI_MAILBOX_NUM_MBOX; i++) {
         fifo32_destroy(&s->mbox[i]);
     }
+    if (s->raw_timer) {
+        timer_free(s->raw_timer);
+    }
 }
 
 static const Property ti_mailbox_properties[] = {
@@ -748,6 +773,8 @@ static const Property ti_mailbox_properties[] = {
     DEFINE_PROP_UINT8("mailbox-id", TIMailboxState, mailbox_id, 0),
     DEFINE_PROP_UINT32("revision", TIMailboxState, revision,
                        TI_MAILBOX_REVISION_AM64X),
+    /* IRQ_STATUS_RAW_j test write: two module clock cycles (header) */
+    DEFINE_PROP_UINT32("raw-pulse-ns", TIMailboxState, raw_pulse_ns, 8),
 };
 
 static const VMStateDescription vmstate_ti_mailbox_user = {
@@ -767,7 +794,7 @@ static const VMStateDescription vmstate_ti_mailbox_user = {
 
 static const VMStateDescription vmstate_ti_mailbox = {
     .name = TYPE_TI_MAILBOX,
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         /* All 16 FIFOs exist whatever num-fifos says (realize). */
@@ -781,6 +808,7 @@ static const VMStateDescription vmstate_ti_mailbox = {
         VMSTATE_TI_MAILBOX_FIFO(14), VMSTATE_TI_MAILBOX_FIFO(15),
         VMSTATE_STRUCT_ARRAY(users, TIMailboxState, TI_MAILBOX_NUM_USERS_MAX,
                              1, vmstate_ti_mailbox_user, TIMailboxUser),
+        VMSTATE_TIMER_PTR_V(raw_timer, TIMailboxState, 2),
         VMSTATE_END_OF_LIST()
     },
 };

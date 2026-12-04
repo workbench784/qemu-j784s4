@@ -9,7 +9,8 @@
  *   PVU1, which maps an intermediate DDR page onto another: MCU R5FSS0
  *   core 0 (MCU_CBASS0 CPU0_RMST), R5FSS0 core 0 (pulsar0 CPU0_RMST),
  *   R5FSS1 core 0 and R5FSS2 core 1 (pulsar1 MAIN_1 CPU0, MAIN_2 CPU1)
- *   read the translated page; R5FSS1 core 1 (its map at reset) and
+ *   read the translated page (the MCU core through a PSECURE 1 entry, the
+ *   MAIN cores through a PSECURE 0 one); R5FSS1 core 1 (its map at reset) and
  *   R5FSS0 core 1 (ATYPE 3, physical with coherence) read the page itself;
  * - write: R5FSS2 core 0's WMST map with ATYPE 1 sends its store to the
  *   translated page, the intermediate one is left as it was;
@@ -23,7 +24,19 @@
  *   and the core's Priv ID (R5FSS1 core 0 CPU0_RMST 2692 / 214, core 1
  *   CPU1_WMST 2695 / 215, R5FSS2 core 0 PBDG_WMST0 555 / 216), and the
  *   core's store does not happen (an abort);
- * - orderid: ORDERID 10-15 goes to PVU0, 0-9 to PVU1 (Table 5-85).
+ * - orderid: ORDERID 10-15 goes to PVU0, 0-9 to PVU1 (Table 5-85);
+ * - secure: the access reaches the PVU with the secure bit the firewalls
+ *   and the CLEC take (MCU R5F cores secure, MAIN ones non-secure,
+ *   hw/arm/ti-j784s4-unmodelled.c ti_j784s4_who_issued_secure()) as the
+ *   core's ISC leaves it (TRM 3.2.3), and a TLB entry matches only an
+ *   access whose secure bit equals its PSECURE (8.3.2.13, sheet 198
+ *   VIRT_TLB_ENTRY2 bit 21): MCU R5FSS0 core 0 misses a PSECURE 0 page
+ *   (code 0, DATA2 SECURE set, Route ID 4077, Priv ID 96), core 1 reads a
+ *   PSECURE 1 one; R5FSS0 core 0 reads the PSECURE 0 page, core 1 misses
+ *   the PSECURE 1 one (SECURE clear, 2690, Priv ID 213); R5FSS1 core 0 with
+ *   its CPU0_RMST ISC DEF_CONTROL at SEC Ah and Priv-ID 42h misses an
+ *   unmapped page with SECURE set and Priv ID 42h, core 1 with SEC Ah in
+ *   its ISC reads the PSECURE 1 page.
  *
  * The vCPUs must run: TCG, with the tispl-mini firmware path so that A72
  * CPU 0 waits in WFI (as j784s4-r5cores-test).
@@ -95,6 +108,7 @@ static const uint64_t pvu_tlb[2] = { 0x36000000ULL, 0x36040000ULL };
 #define D2_WRITE            (1u << 13)
 #define D2_READ             (1u << 12)
 #define D2_PRIV             (1u << 9)
+#define D2_SECURE           (1u << 8)
 #define PVU1_HEADER0        0x06001100u
 
 #define VA                  0x90001000u     /* the intermediate page */
@@ -104,6 +118,17 @@ static const uint64_t pvu_tlb[2] = { 0x36000000ULL, 0x36040000ULL };
 #define UART0_LSR           0x02800014u
 #define PBDG_PA             0x90003000u
 #define VAL_PBDG            0x33333333u
+#define VA2                 0x90004000u     /* a PSECURE 1 page */
+#define PA2                 0x90005000u
+#define VAL_VA2             0x55555555u
+#define VAL_SEC             0x44444444u
+#define VA3                 0x90006000u     /* mapped by no entry */
+#define MCU_CPU1_RMST       0x45d11100ULL
+/* the cores' ISC DEF_CONTROL (ISC base + 0x80; ti-k3-cbass-isc.c.inc) */
+#define ISC_P0_C1R_DEF      0x458c8880ULL   /* R5FSS0 CPU1_RMST, 0xd5 */
+#define ISC_P1_M1_C0R_DEF   0x458d8080ULL   /* R5FSS1 CPU0_RMST, 0xd6 */
+#define ISC_P1_M1_C1R_DEF   0x458d8880ULL   /* R5FSS1 CPU1_RMST, 0xd7 */
+#define ISC_SEC             (0xau << 16)
 
 typedef struct R5 {
     uint8_t proc;
@@ -319,18 +344,26 @@ static void pvu_on(QTestState *qts, int p)
     qtest_writel(qts, pvu_tlb[p], CHAIN_EN);
 }
 
-/* PVU p on; TLB 0 entry 0: 4 KB at va -> pa, all permissions */
-static void pvu_map_page(QTestState *qts, int p, uint32_t va, uint32_t pa)
+/* PVU p on; TLB 0 entry k: 4 KB at va -> pa, all permissions, PSECURE */
+static void pvu_map_entry(QTestState *qts, int p, int k, uint32_t va,
+                          uint32_t pa, bool secure)
 {
-    uint64_t e = pvu_tlb[p] + 0x20;
+    uint64_t e = pvu_tlb[p] + 0x20 * (k + 1);
 
     pvu_on(qts, p);
     qtest_writel(qts, e + 0x00, va);
     qtest_writel(qts, e + 0x04, 0);
     qtest_writel(qts, e + 0x10, pa);
     qtest_writel(qts, e + 0x14, 0);
-    /* MODE 2 (valid), PSIZE 0 (4 KB), PPERM 3Fh */
-    qtest_writel(qts, e + 0x08, 0x80000000u | 0x3fu << 10);
+    /* MODE 2 (valid), PSECURE (bit 21), PSIZE 0 (4 KB), PPERM 3Fh */
+    qtest_writel(qts, e + 0x08, 0x80000000u | (secure ? 1u << 21 : 0) |
+                 0x3fu << 10);
+}
+
+/* entry 0, non-secure (PSECURE 0) */
+static void pvu_map_page(QTestState *qts, int p, uint32_t va, uint32_t pa)
+{
+    pvu_map_entry(qts, p, 0, va, pa, false);
 }
 
 static uint32_t pvu_reg(QTestState *qts, int p, uint32_t off)
@@ -375,6 +408,8 @@ static void test_translate(void)
     qtest_writel(qts, VA, VAL_VA);
     qtest_writel(qts, PA, VAL_PA);
     pvu_map_page(qts, 1, VA, PA);
+    /* the MCU core's access is secure: a PSECURE 1 entry for it */
+    pvu_map_entry(qts, 1, 1, VA, PA, true);
     for (int n = 0; n < 8; n++) {
         prepare(qts, n);
     }
@@ -523,6 +558,74 @@ static void test_orderid(void)
     qtest_quit(qts);
 }
 
+static void test_secure(void)
+{
+    QTestState *qts = start();
+
+    qtest_writel(qts, VA, VAL_VA);
+    qtest_writel(qts, PA, VAL_PA);
+    qtest_writel(qts, VA2, VAL_VA2);
+    qtest_writel(qts, PA2, VAL_SEC);
+    pvu_map_entry(qts, 1, 0, VA, PA, false);
+    pvu_map_entry(qts, 1, 1, VA2, PA2, true);
+    for (int n = 0; n < 6; n++) {
+        prepare(qts, n);
+    }
+    /* MCU R5FSS0 core 0 (secure) misses the PSECURE 0 page */
+    qtest_writel(qts, MCU_CPU0_RMST, EPRIO_RESET | ATYPE(1));
+    put_copy(qts, 0, VA, DDR_OUT);
+    run(qts, 0);
+    g_assert_true(poll_fault(qts, 1));
+    g_assert_cmphex(pvu_reg(qts, 1, HEADER0), ==, PVU1_HEADER0);
+    g_assert_cmphex(pvu_reg(qts, 1, HEADER1), ==, 0);
+    g_assert_cmphex(pvu_reg(qts, 1, DATA0), ==, VA);
+    g_assert_cmphex(pvu_reg(qts, 1, DATA2), ==,
+                    4077u << 16 | D2_READ | D2_PRIV | D2_SECURE | 96);
+    settle(qts);
+    g_assert_cmphex(qtest_readl(qts, DDR_OUT), ==, 0);
+    pvu_clear(qts, 1);
+    /* MCU core 1 reads the PSECURE 1 page; R5FSS0 core 0 the PSECURE 0 one */
+    qtest_writel(qts, MCU_CPU1_RMST, EPRIO_RESET | ATYPE(1));
+    put_copy(qts, 1, VA2, DDR_OUT + 4);
+    run(qts, 1);
+    qtest_writel(qts, P0_CPU0_RMST, EPRIO_RESET | ATYPE(1));
+    put_copy(qts, 2, VA, DDR_OUT + 8);
+    run(qts, 2);
+    g_assert_true(poll_word(qts, DDR_OUT + 4, VAL_SEC));
+    g_assert_true(poll_word(qts, DDR_OUT + 8, VAL_PA));
+    g_assert_cmphex(pvu_reg(qts, 1, HEADER0), ==, 0);
+    /* R5FSS0 core 1 (non-secure) misses the PSECURE 1 page */
+    g_assert_cmphex(qtest_readl(qts, ISC_P0_C1R_DEF), ==, 0xd54a);
+    qtest_writel(qts, P0_CPU1_RMST, EPRIO_RESET | ATYPE(1));
+    put_copy(qts, 3, VA2, DDR_OUT + 12);
+    run(qts, 3);
+    g_assert_true(poll_fault(qts, 1));
+    g_assert_cmphex(pvu_reg(qts, 1, DATA0), ==, VA2);
+    g_assert_cmphex(pvu_reg(qts, 1, DATA2), ==,
+                    2690u << 16 | D2_READ | D2_PRIV | 213);
+    settle(qts);
+    g_assert_cmphex(qtest_readl(qts, DDR_OUT + 12), ==, 0);
+    pvu_clear(qts, 1);
+    /* R5FSS1 core 0: its ISC gives SEC Ah and Priv-ID 42h */
+    qtest_writel(qts, ISC_P1_M1_C0R_DEF, ISC_SEC | 0x42u << 8 | 0x4a);
+    qtest_writel(qts, P1_M1_CPU0_RMST, EPRIO_RESET | ATYPE(1));
+    put_copy(qts, 4, VA3, DDR_OUT + 16);
+    run(qts, 4);
+    g_assert_true(poll_fault(qts, 1));
+    g_assert_cmphex(pvu_reg(qts, 1, DATA0), ==, VA3);
+    g_assert_cmphex(pvu_reg(qts, 1, DATA2), ==,
+                    2692u << 16 | D2_READ | D2_PRIV | D2_SECURE | 0x42);
+    pvu_clear(qts, 1);
+    /* R5FSS1 core 1: SEC Ah in its ISC, reads the PSECURE 1 page */
+    qtest_writel(qts, ISC_P1_M1_C1R_DEF, ISC_SEC | 0xd7u << 8 | 0x4a);
+    qtest_writel(qts, P1_M1_CPU1_RMST, EPRIO_RESET | ATYPE(1));
+    put_copy(qts, 5, VA2, DDR_OUT + 20);
+    run(qts, 5);
+    g_assert_true(poll_word(qts, DDR_OUT + 20, VAL_SEC));
+    g_assert_cmphex(pvu_reg(qts, 1, HEADER0), ==, 0);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -535,5 +638,6 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-r5-qos/pbdg", test_pbdg);
     qtest_add_func("/j784s4-r5-qos/fault", test_fault);
     qtest_add_func("/j784s4-r5-qos/orderid", test_orderid);
+    qtest_add_func("/j784s4-r5-qos/secure", test_secure);
     return g_test_run();
 }

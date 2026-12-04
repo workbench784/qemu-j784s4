@@ -25,9 +25,9 @@
  *   only while DMPAC_EN and SDE_EN are 1; otherwise it is dropped (the
  *   engine is gated). A falling level always passes.
  *   HW-VERIFY(dmpac): an HTS start, init or task start of the DOF (SDE) is lost while ENABLE.DMPAC_EN or ENABLE.DOF_EN (SDE_EN) is 0, as for a clock-gated engine; a frame already running is left as it is when an enable is cleared; TI: sheet 84 ENABLE names DMPAC_EN "DMPAC Enable", DOF_EN "Optical Flow Enable", SDE_EN "Stereo Enable", silent on what a disabled engine does with the HTS's starts and on clearing an enable mid-frame; check: on an EVM run TI's PDK vhwa DOF test once, then write 0x0F400018 = 0x5 (DOF_EN 0), submit one more frame and read 0x0F480008 (DOFCORE STAT) after 1 ms: DOFACT_STS 0 with no DOF_FRAME_DONE in DMPAC0_INTD_0 means the model is right
- *   The SoC's HTS model issues no engine starts yet, so in the SoC only
- *   qtests drive the "hts" inputs; the engines' own inputs stay reachable
- *   (their own qtests use them, ungated).
+ *   In the SoC the HTS model drives the "hts" inputs (its "engine"
+ *   outputs: DOF start, SDE init and task starts); the engines' own inputs
+ *   stay reachable (their own qtests use them, ungated).
  * Reset: the system reset and DMPAC0's LPSC module reset (LPSC 103, with
  * the rest of DMPAC0 in ti-j784s4.c) bring the resets back.
  * Accesses are 32 bits wide.

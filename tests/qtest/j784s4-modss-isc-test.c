@@ -13,6 +13,11 @@
  * RINGACC0.DST's ISC: a ring in MCU MSRAM behind firewall 1050 (Priv-ID
  * 0x55 only) takes a push only once the ISC gives the port Priv-ID 0x55
  * (DEF_CONTROL, then REGION_0 by address), and secure only with SEC Ah.
+ *
+ * ch-mode: REGION_0 in channel mode (CONTROL CH_MODE 5) matches a ring
+ * access by its ring number in START_ADDRESS_L 11:0, whatever the address
+ * (the model's reading: TI does not say which channel a ring access
+ * carries).
  */
 #include "qemu/osdep.h"
 #include "libqtest.h"
@@ -259,6 +264,95 @@ static void test_rewrite(void)
     qtest_quit(qts);
 }
 
+/*
+ * NONSEC and PRIV (TRM 3.2.3.1): a ring write arrives non-secure and
+ * supervisor; NONSEC keeps it non-secure, NOPRIV 1 makes it user and
+ * PRIV 2 with NOPRIV 1 keeps a priv bit set (supervisor).
+ */
+static void test_nonsec_priv(void)
+{
+    QTestState *qts = qtest_init("-machine j784s4-evm");
+
+    /* 1050 region 1: Priv-ID 0x55 non-secure supervisor write only */
+    qtest_writel(qts, FWREG(1050, 1, 1), 0x550100);
+    qtest_writel(qts, FWREG(1050, 1, 2), 0);
+    qtest_writel(qts, FWREG(1050, 1, 3), 0);
+    qtest_writel(qts, ISC_RA + START_L, (uint32_t)MSRAM_BUF);
+    qtest_writel(qts, ISC_RA + END_L, (uint32_t)MSRAM_BUF + 0xfff);
+
+    /* NONSEC: stays non-secure, the slot fits */
+    qtest_writel(qts, ISC_RA + CTL, 0x10550a);
+    g_assert_true(push(qts));
+    /* NONSEC, secure-only slot: still non-secure, write not allowed */
+    qtest_writel(qts, FWREG(1050, 1, 1), 0x550001);
+    g_assert_false(push(qts));
+    g_assert_cmphex(rd(qts, GLB_MCU + HEADER1), ==, 7u << 16);
+    rd(qts, GLB_MCU + DATA3);
+    qtest_writel(qts, FWREG(1050, 1, 1), 0x550100);
+
+    /* NOPRIV 1: priv bit 0 cleared, a user write: blocked, PRIV 0 */
+    qtest_writel(qts, ISC_RA + CTL, 0x0400550a);
+    g_assert_false(push(qts));
+    g_assert_cmphex(rd(qts, GLB_MCU + HEADER1), ==, 7u << 16);
+    g_assert_cmphex(rd(qts, GLB_MCU + DATA2) & D2_PRIV, ==, 0);
+    rd(qts, GLB_MCU + DATA3);
+    /* PRIV 2 sets priv bit 1: supervisor again, the write lands */
+    qtest_writel(qts, ISC_RA + CTL, 0x0600550a);
+    g_assert_true(push(qts));
+    /* the user slot (bit 12) takes the NOPRIV 1 write */
+    qtest_writel(qts, FWREG(1050, 1, 1), 0x551000);
+    qtest_writel(qts, ISC_RA + CTL, 0x0400550a);
+    g_assert_true(push(qts));
+    qtest_quit(qts);
+}
+
+/*
+ * CH_MODE (TRM 3.2.3.1, sheet 184 CONTROL bit 5): REGION_0 matches the
+ * channel ID in START_ADDRESS_L 11:0 instead of an address range; a ring
+ * memory access carries its ring number.
+ */
+static void test_ch_mode(void)
+{
+    QTestState *qts = qtest_init("-machine j784s4-evm");
+
+    /* 1050 region 1 (all of MCU MSRAM): Priv-ID 0x55 all, nobody else */
+    qtest_writel(qts, FWREG(1050, 1, 1), 0x55ffff);
+    qtest_writel(qts, FWREG(1050, 1, 2), 0);
+    qtest_writel(qts, FWREG(1050, 1, 3), 0);
+
+    /* channel RING, CH_MODE, PRIV_ID 0x55: the ring's write passes */
+    qtest_writel(qts, ISC_RA + START_L, RING);
+    qtest_writel(qts, ISC_RA + END_L, 0);
+    qtest_writel(qts, ISC_RA + CTL, 0x552a);
+    g_assert_cmphex(rd(qts, ISC_RA + CTL), ==, 0x552a);
+    g_assert_true(push(qts));
+
+    /* another channel: DEF_CONTROL (0x52) applies, blocked */
+    qtest_writel(qts, ISC_RA + START_L, RING + 1);
+    g_assert_false(push(qts));
+    g_assert_cmphex(rd(qts, GLB_MCU + DATA2) & 0xff, ==, 0x52);
+    rd(qts, GLB_MCU + DATA3);
+
+    /* the address of the page does not match in channel mode */
+    qtest_writel(qts, ISC_RA + START_L, (uint32_t)MSRAM_BUF);
+    qtest_writel(qts, ISC_RA + END_L, (uint32_t)MSRAM_BUF + 0xfff);
+    g_assert_false(push(qts));
+    rd(qts, GLB_MCU + DATA3);
+    /* ... the same range in address mode does */
+    qtest_writel(qts, ISC_RA + CTL, 0x550a);
+    g_assert_true(push(qts));
+
+    /* channel mode, ENABLE not Ah: no match */
+    qtest_writel(qts, ISC_RA + START_L, (uint32_t)MSRAM_BUF | RING);
+    qtest_writel(qts, ISC_RA + CTL, 0x5525);
+    g_assert_false(push(qts));
+    rd(qts, GLB_MCU + DATA3);
+    /* enabled: the channel in 11:0 matches, the address bits ignored */
+    qtest_writel(qts, ISC_RA + CTL, 0x552a);
+    g_assert_true(push(qts));
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -266,5 +360,7 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4/modss-isc/fields", test_fields);
     qtest_add_func("/j784s4/modss-isc/lock", test_lock);
     qtest_add_func("/j784s4/modss-isc/rewrite", test_rewrite);
+    qtest_add_func("/j784s4/modss-isc/nonsec-priv", test_nonsec_priv);
+    qtest_add_func("/j784s4/modss-isc/ch-mode", test_ch_mode);
     return g_test_run();
 }

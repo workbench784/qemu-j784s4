@@ -840,6 +840,113 @@ static void test_mmu_regs(void)
     qtest_quit(qts);
 }
 
+/*
+ * DRU0's initiator firewall 284 (TRM appendix initiator firewalls:
+ * COMPUTE_CLUSTER_J7AHP_MAIN_0_DRU0, interface DRU_0_MSMC, every address;
+ * its _FW at 0x45047000, logged in the DRU0_FW GLB at 0x45BC7000) checks
+ * every data access of DRU0's transfers. Region 0 over every address,
+ * one slot for Priv-ID 91: a copy by DRU0 (the fwl's other-privid, 90
+ * here) is blocked at its first read, code 3, nothing lands, the channel
+ * reports a read bus error (TYPE 1, INFO READ | CBA error: 0x91) with the
+ * TR's event. The slot for Priv-ID 90: the copy lands.
+ */
+#define FW284(r, w)         (0x45047000ULL + (r) * 0x20 + (w) * 4)
+#define GLB_DRU0_FW         0x45bc7000ULL
+
+static void test_initiator_fw(void)
+{
+    QTestState *qts = start();
+    TR t = tr_copy(SRC, DST, 256, 0x31);
+
+    qobject_unref(qtest_qmp(qts, "{ 'execute': 'qom-set', 'arguments': "
+                            "{ 'path': '/machine/soc/fwl', 'property': "
+                            "'other-privid', 'value': 90 } }"));
+    map_event(qts);
+    fill(qts, SRC, 5, 256);
+    qtest_writel(qts, FW284(0, 0), 0);
+    qtest_writel(qts, FW284(0, 4), 0);                  /* START_L/H */
+    qtest_writel(qts, FW284(0, 5), 0);
+    qtest_writel(qts, FW284(0, 6), 0xffffffff);         /* END_L/H */
+    qtest_writel(qts, FW284(0, 7), 0xffff);
+    qtest_writel(qts, FW284(0, 1), 0x5bffff);           /* Priv-ID 91 */
+    qtest_writel(qts, FW284(0, 2), 0);
+    qtest_writel(qts, FW284(0, 3), 0);
+    qtest_writel(qts, FW284(0, 0), 0xa);
+    chan_open(qts, 1, 0);
+    submit(qts, 1, 0, &t);
+    g_assert_cmphex(qtest_readq(qts, DST), ==, 0);
+    g_assert_cmphex(qtest_readq(qts, CHRT_DET(1)) & 0xffff, ==, 0x3191);
+    g_assert_cmphex(qtest_readq(qts, INTA_STATUS(VINT)), ==, 1);
+    qtest_writeq(qts, INTA_CLEAR(VINT), 1);
+    /* the logger: firewall 284, code 3 (Priv-ID), the source address */
+    g_assert_cmphex(qtest_readl(qts, GLB_DRU0_FW + 0x24), ==,
+                    1u << 24 | 284u << 8);
+    g_assert_cmphex(qtest_readl(qts, GLB_DRU0_FW + 0x28) >> 16, ==, 3);
+    g_assert_cmphex(qtest_readl(qts, GLB_DRU0_FW + 0x2c), ==,
+                    (uint32_t)SRC);
+    g_assert_cmphex(qtest_readl(qts, GLB_DRU0_FW + 0x34) & 0xff, ==, 90);
+    /* the slot for Priv-ID 90: the same copy lands */
+    qtest_writel(qts, FW284(0, 1), 0x5affff);
+    qtest_writel(qts, CHRT_CTL(1), CTL_EN | CTL_TDOWN);
+    chan_open(qts, 1, 0);
+    t.flags = (t.flags & 0xff00ffff) | 0x32u << 16;
+    submit(qts, 1, 0, &t);
+    g_assert_true(same(qts, SRC, DST, 256));
+    g_assert_cmphex(qtest_readq(qts, CHRT_DET(1)) & 0xffff, ==, 0x3200);
+    qtest_quit(qts);
+}
+
+/*
+ * QUEUE_STATUS_j: TOTAL counts the channels of queue j holding a TR,
+ * TOP names the lowest (the one served first); 0 with no TR, other
+ * queues untouched
+ */
+static void test_queue_status(void)
+{
+    QTestState *qts = start();
+    TR t = tr_copy(SRC, DST, 16, 0);
+    TR u = tr_copy(SRC, DST + 0x100, 16, 0);
+
+    t.flags |= 1u << 8;                 /* TRIGGER0 global 0 */
+    u.flags |= 1u << 8;
+    fill(qts, SRC, 7, 16);
+    g_assert_cmphex(qtest_readq(qts, DRU_QSTATUS(3)), ==, 0);
+    chan_open(qts, 5, 0);
+    chan_open(qts, 2, 0);
+    submit(qts, 5, 0, &u);
+    /* one channel: TOTAL 1, TOP 5 */
+    g_assert_cmphex(qtest_readq(qts, DRU_QSTATUS(3)), ==,
+                    1ULL << 27 | 5ULL << 18 | 1ULL << 9 | 5);
+    submit(qts, 2, 0, &t);
+    submit(qts, 2, 1, &t);
+    /* two channels (channel 2 with two TRs counts once): TOP 2 */
+    g_assert_cmphex(qtest_readq(qts, DRU_QSTATUS(3)), ==,
+                    2ULL << 27 | 2ULL << 18 | 2ULL << 9 | 2);
+    for (int j = 0; j < 7; j++) {
+        if (j != 3) {
+            g_assert_cmphex(qtest_readq(qts, DRU_QSTATUS(j)), ==, 0);
+        }
+    }
+    /* channel 2's two TRs run: channel 5 is left */
+    qtest_writeq(qts, CHRT_SWTRIG(2), 1);
+    g_assert_cmpuint(tr_cnt(qts, 2), ==, 1);
+    g_assert_cmphex(qtest_readq(qts, DRU_QSTATUS(3)), ==,
+                    2ULL << 27 | 2ULL << 18 | 2ULL << 9 | 2);
+    qtest_writeq(qts, CHRT_SWTRIG(2), 1);
+    g_assert_cmpuint(tr_cnt(qts, 2), ==, 0);
+    g_assert_true(same(qts, SRC, DST, 16));
+    g_assert_cmphex(qtest_readq(qts, DRU_QSTATUS(3)), ==,
+                    1ULL << 27 | 5ULL << 18 | 1ULL << 9 | 5);
+    qtest_writeq(qts, CHRT_SWTRIG(5), 1);
+    g_assert_cmpuint(tr_cnt(qts, 5), ==, 0);
+    g_assert_true(same(qts, SRC, DST + 0x100, 16));
+    g_assert_cmphex(qtest_readq(qts, DRU_QSTATUS(3)), ==, 0);
+    /* written: read-only, nothing changes */
+    qtest_writeq(qts, DRU_QSTATUS(3), ~0ULL);
+    g_assert_cmphex(qtest_readq(qts, DRU_QSTATUS(3)), ==, 0);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -856,7 +963,9 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-dru/set-regs", test_set_regs);
     qtest_add_func("/j784s4-dru/submit-word0", test_submit_word0);
     qtest_add_func("/j784s4-dru/tr-rules", test_tr_rules);
+    qtest_add_func("/j784s4-dru/initiator-fw", test_initiator_fw);
     qtest_add_func("/j784s4-dru/mmu-regs", test_mmu_regs);
+    qtest_add_func("/j784s4-dru/queue-status", test_queue_status);
     qtest_add_func("/j784s4-dru/unsupported-order", test_unsupported_order);
     return g_test_run();
 }

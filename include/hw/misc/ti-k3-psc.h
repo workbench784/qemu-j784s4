@@ -100,6 +100,14 @@ struct TIK3PscState {
     uint8_t cs_ack[TI_K3_PSC_MAX_LPSC];
     uint8_t cs_req_up[TI_K3_PSC_MAX_LPSC];
     uint8_t cs_wait[TI_K3_PSC_MAX_LPSC];
+    /*
+     * ti_k3_psc_next_reset_warm(): the next reset is a warm one that
+     * spares reset-isolated LPSCs (MDCTL.RESETISO) and their power
+     * domains; iso_kept marks the LPSCs the reset's enter phase spared,
+     * for its hold phase (not migrated: set and used within one reset)
+     */
+    bool warm_next;
+    uint8_t iso_kept[TI_K3_PSC_MAX_LPSC];
 };
 
 /*
@@ -120,6 +128,12 @@ void ti_k3_psc_set_notify(TIK3PscState *s, void (*fn)(void *opaque),
 bool ti_k3_psc_module_lrstz(const TIK3PscState *s, unsigned lpsc);
 /* MDCTL.RESETISO (bit 12) of @lpsc: the module is reset-isolated */
 bool ti_k3_psc_module_reset_iso(const TIK3PscState *s, unsigned lpsc);
+/*
+ * The next reset of @s is a warm one (RESET_REQz, SW_MAIN_WARMRST): an
+ * LPSC with MDCTL.RESETISO set and its power domain keep their state
+ * (TRM SPRUJ52E 5.3.7.5 step 3); the flag falls with that reset.
+ */
+void ti_k3_psc_next_reset_warm(TIK3PscState *s);
 void ti_k3_psc_set_refresh(TIK3PscState *s, void (*fn)(void *opaque),
                            void *opaque);
 /* Before reading the LPSC states outside a register read (psc-gate) */

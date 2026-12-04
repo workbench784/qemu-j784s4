@@ -196,6 +196,7 @@ enum {
     KEY_PLAIN,          /* 512-bit, exponent 65537, a signature of zeros */
     KEY_DEGENERATE,     /* 1024-bit, exponent 1, the right signature */
     KEY_DEGENERATE_BAD, /* as KEY_DEGENERATE, one signature byte off */
+    KEY_DEGENERATE_SHORT, /* 512-bit, exponent 1, a signature of zeros */
 };
 
 /*
@@ -243,7 +244,8 @@ static GByteArray *certificate_key(GByteArray *exts, int kind)
         0x65, 0x03, 0x04, 0x02, 0x03, 0x05, 0x00, 0x04, 0x40,
     };
     bool degen = kind != KEY_PLAIN;
-    size_t nlen = degen ? 129 : 65;     /* a leading 0: positive */
+    size_t nlen = degen && kind != KEY_DEGENERATE_SHORT ? 129 : 65;
+                                        /* a leading 0: positive */
     uint8_t n[129], sig[129] = { 0 };   /* sig[0]: BIT STRING unused bits */
 
     der(a, 0x06, sha512_rsa, sizeof(sha512_rsa));
@@ -285,7 +287,7 @@ static GByteArray *certificate_key(GByteArray *exts, int kind)
     der(tbs, 0xa3, extseq->data, extseq->len);
 
     der_seq(tbsseq, tbs);
-    if (degen) {
+    if (degen && kind != KEY_DEGENERATE_SHORT) {
         /* EM = 00 01 FF..FF 00 DigestInfo H, 128 bytes, below n */
         GChecksum *ck = g_checksum_new(G_CHECKSUM_SHA512);
         uint8_t *em = sig + 1;
@@ -603,21 +605,31 @@ static void test_gp_integrity(void)
  * (swrv, ext_boot_info, debug) signed that way boots, the SBL lands at
  * its destAddr; one signature byte off and nothing boots. A key that is
  * not degenerate with a signature of zeros boots (every other case here).
+ * TRM 4.5.6.1.1: a degenerate key whose modulus is not larger than the
+ * SHA-512 DigestInfo (512 bits here) is refused. TRM 4.5.6.2: not every
+ * extension is required: ext_boot_info alone (no swrv, no debug), signed
+ * with the degenerate key, boots.
  */
 static void test_degenerate_key(void)
 {
     const Comp c = { 1, 16, 2, MSRAM, sbl8, sizeof(sbl8) };
-    const int kinds[] = { KEY_DEGENERATE, KEY_DEGENERATE_BAD };
+    const int kinds[] = { KEY_DEGENERATE, KEY_DEGENERATE_BAD,
+                          KEY_DEGENERATE_SHORT, KEY_DEGENERATE };
 
     for (int i = 0; i < ARRAY_SIZE(kinds); i++) {
         g_autoptr(GByteArray) exts = g_byte_array_new();
         g_autoptr(GByteArray) img = NULL;
         g_autofree char *path = NULL;
+        bool only_ebi = i == ARRAY_SIZE(kinds) - 1;
 
-        other_ti_exts(exts, true);
+        if (!only_ebi) {
+            other_ti_exts(exts, true);
+        }
         ext_boot_info(exts, oid_ext_boot_info, sizeof(oid_ext_boot_info),
                       &c, 1);
-        other_ti_exts(exts, false);
+        if (!only_ebi) {
+            other_ti_exts(exts, false);
+        }
         img = certificate_key(exts, kinds[i]);
         g_byte_array_append(img, sbl8, sizeof(sbl8));
         path = write_image(img);
@@ -628,6 +640,8 @@ static void test_degenerate_key(void)
             g_assert_cmphex(qtest_readl(qts, MSRAM + 4), ==, 0x44332211);
             g_assert_cmpuint(qtest_readl(qts, ROM_EXTBOOT_DATA + 8), ==, 1);
             qtest_quit(qts);
+        } else if (kinds[i] == KEY_DEGENERATE_SHORT) {
+            check_refused(path, "not larger than the SHA-512 DigestInfo");
         } else {
             check_refused(path, "degenerate RSA key");
         }
@@ -1074,6 +1088,64 @@ static void test_both_formats(void)
 }
 
 /*
+ * TRM 4.5.5: with ext_boot_info in the certificate the
+ * ROM takes the combined-image flow and skips Boot Info and Image
+ * Integrity (1.3.6.1.4.1.294.1.2). A GP image signed with the degenerate
+ * RSA key (so the ROM checks what it uses) whose .2 holds a SHA-512 of
+ * zeros, wrong for every byte of the file: with .9 it boots from .9 (the
+ * SBL at its destAddr, the ROM's "EXTBOOT" data, Boot Info's load_addr
+ * left empty); the same .1 and .2 without .9 are checked and refused.
+ */
+static void test_both_formats_integ(void)
+{
+    static const uint8_t sha512[] = {       /* 2.16.840.1.101.3.4.2.3 */
+        0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03
+    };
+    static const uint8_t zeros[64];
+    const Comp c = { 0x01, 16, 0, MSRAM, sbl8, sizeof(sbl8) };
+
+    for (int with_ext = 1; with_ext >= 0; with_ext--) {
+        g_autoptr(GByteArray) exts = g_byte_array_new();
+        g_autoptr(GByteArray) s = g_byte_array_new();
+        g_autoptr(GByteArray) v = g_byte_array_new();
+        g_autoptr(GByteArray) img = NULL;
+        g_autofree char *path = NULL;
+
+        der(s, 0x06, sha512, sizeof(sha512));
+        der(s, 0x04, zeros, sizeof(zeros));
+        der_seq(v, s);
+        boot_info(exts, 1, 0x10, 0, MSRAM + 0x1000, sizeof(sbl8));
+        ext(exts, oid_image_integ, sizeof(oid_image_integ), v->data, v->len);
+        other_ti_exts(exts, true);
+        if (with_ext) {
+            ext_boot_info(exts, oid_ext_boot_info, sizeof(oid_ext_boot_info),
+                          &c, 1);
+        }
+        other_ti_exts(exts, false);
+        img = certificate_key(exts, KEY_DEGENERATE);
+        g_byte_array_append(img, sbl8, sizeof(sbl8));
+        path = write_image(img);
+        g_test_message("ext_boot_info %d, wrong Image Integrity SHA", with_ext);
+        if (with_ext) {
+            QTestState *qts = boot(path, "");
+            char magic[8] = { 0 };
+
+            g_assert_cmphex(qtest_readl(qts, MSRAM), ==,
+                            (uint32_t)ldl_le_p(sbl8));
+            g_assert_cmphex(qtest_readl(qts, MSRAM + 4), ==,
+                            (uint32_t)ldl_le_p(sbl8 + 4));
+            g_assert_cmphex(qtest_readl(qts, MSRAM + 0x1000), ==, 0);
+            qtest_memread(qts, ROM_EXTBOOT_DATA, magic, 7);
+            g_assert_cmpstr(magic, ==, "EXTBOOT");
+            qtest_quit(qts);
+        } else {
+            check_refused(path, "Image Integrity (1.3.6.1.4.1.294.1.2)");
+        }
+        unlink(path);
+    }
+}
+
+/*
  * TRM 4.1.3, 4.2.2, 4.2.3,
  * 4.6.3.2: the ROM copies the image to on-chip RAM (not XIP) and
  * releases MCU R5FSS0 core 0 (CPU-ID 0) at it, in Arm state (compOpts 2:
@@ -1239,6 +1311,110 @@ static void test_dev_boot_split(void)
 
         g_test_message("BOOTMODE 0x%02x", c[i].main);
         g_assert_cmphex(qtest_readl(qts, MCU_CLSTR0_CFG), ==, c[i].cfg);
+        qtest_quit(qts);
+    }
+}
+
+/*
+ * TRM 4.3.3 Table 4-12: No boot (MCU Only 0, primary B 1, A 111,
+ * BOOTMODE[4] = 1) bypasses both ROMs with minimal setup and no PLL
+ * locked: MCU PLL0 and MAIN PLL0 read their workbook reset (CTRL
+ * 80010011h, STAT.LOCK 0, MAIN PLL0 HSDIV6 0). Dev boot (BOOTMODE[4] = 0)
+ * and a boot mode with the same bit (UART, B 0) have them running.
+ */
+#define MCU_PLL0_CTRL       0x40d00020
+#define MCU_PLL0_STAT       0x40d00024
+#define MAIN_PLL0_CTRL      0x00680020
+#define MAIN_PLL0_STAT      0x00680024
+#define MAIN_PLL0_HSDIV6    0x00680098
+#define PLL_CTRL_RESET      0x80010011
+
+static void test_no_boot_pll(void)
+{
+    static const struct {
+        uint32_t main;
+        bool no_boot;
+    } c[] = {
+        { 0x11, true }, { 0x51, true }, { 0x01, false }, { 0x10, false },
+    };
+
+    for (int i = 0; i < ARRAY_SIZE(c); i++) {
+        QTestState *qts = qtest_initf("-machine j784s4-evm,"
+                                      "mcu-bootmode=0x38,main-bootmode=0x%x",
+                                      c[i].main);
+
+        g_test_message("BOOTMODE 0x%02x", c[i].main);
+        qtest_clock_step(qts, 1000000);     /* past any lock window */
+        if (c[i].no_boot) {
+            g_assert_cmphex(qtest_readl(qts, MCU_PLL0_CTRL), ==,
+                            PLL_CTRL_RESET);
+            g_assert_cmphex(qtest_readl(qts, MAIN_PLL0_CTRL), ==,
+                            PLL_CTRL_RESET);
+            g_assert_cmphex(qtest_readl(qts, MCU_PLL0_STAT) & 1, ==, 0);
+            g_assert_cmphex(qtest_readl(qts, MAIN_PLL0_STAT) & 1, ==, 0);
+            g_assert_cmphex(qtest_readl(qts, MAIN_PLL0_HSDIV6), ==, 0);
+        } else {
+            g_assert_cmphex(qtest_readl(qts, MCU_PLL0_CTRL) & 0x8000, ==,
+                            0x8000);
+            g_assert_cmphex(qtest_readl(qts, MAIN_PLL0_CTRL) & 0x8000, ==,
+                            0x8000);
+            g_assert_cmphex(qtest_readl(qts, MCU_PLL0_STAT) & 1, ==, 1);
+            g_assert_cmphex(qtest_readl(qts, MAIN_PLL0_STAT) & 1, ==, 1);
+            g_assert_cmphex(qtest_readl(qts, MAIN_PLL0_HSDIV6), ==, 0x8004);
+        }
+        qtest_quit(qts);
+    }
+}
+
+/*
+ * TRM 4.2.3 Figure 4-3: the SMS ROM configures PLLCTRL and locks the MCU
+ * PLL; TRM 4.3.3: No boot locks none. WKUP_PLLCTRL0's and PLLCTRL0's
+ * PLLSTAT.LOCK follow MCU PLL0 and MAIN PLL0: clear in No boot, set in
+ * Dev boot and a ROM boot mode; in No boot, enabling MCU PLL0 as a
+ * debugger would sets WKUP_PLLCTRL0's lock once the PLL has locked.
+ */
+#define WKUP_PLLCTRL0_PLLCTL    0x42010100
+#define WKUP_PLLCTRL0_PLLSTAT   0x4201013c
+#define PLLCTRL0_PLLSTAT        0x0041013c
+#define PLLSTAT_LOCK            0x2
+#define MCU_PLL0_KICK0          0x40d00010
+#define MCU_PLL0_KICK1          0x40d00014
+
+static void test_no_boot_pllctrl(void)
+{
+    static const struct {
+        uint32_t main;
+        bool no_boot;
+    } c[] = {
+        { 0x11, true }, { 0x01, false }, { 0x10, false },
+    };
+
+    for (int i = 0; i < ARRAY_SIZE(c); i++) {
+        QTestState *qts = qtest_initf("-machine j784s4-evm,"
+                                      "mcu-bootmode=0x38,main-bootmode=0x%x",
+                                      c[i].main);
+        uint32_t lock = c[i].no_boot ? 0 : PLLSTAT_LOCK;
+
+        g_test_message("BOOTMODE 0x%02x", c[i].main);
+        qtest_clock_step(qts, 1000000);
+        g_assert_cmphex(qtest_readl(qts, WKUP_PLLCTRL0_PLLCTL), ==, 0x20);
+        g_assert_cmphex(qtest_readl(qts, WKUP_PLLCTRL0_PLLSTAT) &
+                        PLLSTAT_LOCK, ==, lock);
+        g_assert_cmphex(qtest_readl(qts, PLLCTRL0_PLLSTAT) & PLLSTAT_LOCK,
+                        ==, lock);
+        if (c[i].no_boot) {
+            /* the user's own PLL set-up: unlock, enable, wait for lock */
+            qtest_writel(qts, MCU_PLL0_KICK0, 0x68ef3490);
+            qtest_writel(qts, MCU_PLL0_KICK1, 0xd172bc5a);
+            qtest_writel(qts, MCU_PLL0_CTRL,
+                         qtest_readl(qts, MCU_PLL0_CTRL) | 0x8000);
+            qtest_clock_step(qts, 1000000);     /* past the lock window */
+            g_assert_cmphex(qtest_readl(qts, MCU_PLL0_STAT) & 1, ==, 1);
+            g_assert_cmphex(qtest_readl(qts, WKUP_PLLCTRL0_PLLSTAT) &
+                            PLLSTAT_LOCK, ==, PLLSTAT_LOCK);
+            g_assert_cmphex(qtest_readl(qts, PLLCTRL0_PLLSTAT) &
+                            PLLSTAT_LOCK, ==, 0);
+        }
         qtest_quit(qts);
     }
 }
@@ -1556,6 +1732,66 @@ static void test_backup_boot(void)
     unlink(bad);
 }
 
+/*
+ * TRM SPRUJ52E 4.3.2.2 Table 4-9 (backup boot mode, BOOTMODE 3:1: 000
+ * none, 001 USB, 010 reserved, 011 UART, 100 Ethernet, 101 MMC/SD, 110
+ * SPI, 111 I2C), 4.3.2.1 Table 4-6 (MCU Only = 1: the backup mode comes
+ * with the primary mode, BOOTMODE 3:1 not used), 4.4.1 Table 4-59 (the
+ * peripheral ids) and 4.7.2 Table 4-82 (table 1, the backup mode's): an
+ * OSPI image boots from the primary mode and the ROM's table 1 names the
+ * backup mode the pins chose; none and reserved leave no table. BOOTMODE
+ * 7 is the backup mode's one option (UART: the port, Table 4-50).
+ */
+static void test_backup_decode(void)
+{
+    static const struct {
+        uint32_t mcu, main;
+        uint16_t primary, backup;   /* Table 4-59 ids, 0: no table */
+        int port;                   /* UART table Port, -1: not checked */
+    } c[] = {
+        { 0x08, 0x00, 85, 0, -1 },          /* 000 none */
+        { 0x08, 0x02, 85, 70, -1 },         /* 001 USB (DFU) */
+        { 0x08, 0x04, 85, 0, -1 },          /* 010 reserved */
+        { 0x08, 0x06, 85, 60, 0 },          /* 011 UART, BOOTMODE 7 0 */
+        { 0x08, 0x86, 85, 60, 1 },          /* 011 UART, BOOTMODE 7 1 */
+        { 0x08, 0x08, 85, 20, -1 },         /* 100 Ethernet */
+        { 0x08, 0x0a, 85, 100, -1 },        /* 101 MMC/SD */
+        { 0x08, 0x0c, 85, 50, -1 },         /* 110 SPI */
+        { 0x08, 0x0e, 85, 40, -1 },         /* 111 I2C */
+        { 0x48, 0x0c, 85, 60, -1 },         /* MCU Only: OSPI, UART */
+        { 0x70, 0x0f, 50, 60, -1 },         /* MCU Only: SPI (B 1), UART */
+    };
+    g_autofree char *good = tiboot3_sbl(MSRAM, 0, sbl8, sizeof(sbl8));
+
+    for (int i = 0; i < ARRAY_SIZE(c); i++) {
+        char *f = medium_file(NULL, 0, MEDIUM_MT35X_SIZE);
+        QTestState *qts;
+
+        put_file_at(f, good, 0);
+        g_test_message("MCU_BOOTMODE 0x%03x BOOTMODE 0x%02x", c[i].mcu,
+                       c[i].main);
+        qts = qtest_initf("-machine j784s4-evm,tiboot3=medium,"
+                          "mcu-bootmode=0x%x,main-bootmode=0x%x,"
+                          "ospi0-flash=mt35xu01g "
+                          "-drive if=mtd,index=0,format=raw,file=%s",
+                          c[i].mcu, c[i].main, f);
+        g_assert_cmphex(qtest_readl(qts, MSRAM), ==, 0xeafffffe);
+        g_assert_cmpuint(qtest_readl(qts, ROM_BOOT_INDEX), ==, 0);
+        g_assert_cmpuint(qtest_readw(qts, ROM_PARAM_TABLE0 + 4), ==,
+                         c[i].primary);
+        g_assert_cmpuint(qtest_readw(qts, ROM_PARAM_TABLE1 + 4), ==,
+                         c[i].backup);
+        if (c[i].port >= 0) {
+            g_assert_cmpuint(qtest_readl(qts, ROM_PARAM_TABLE1 + 264), ==,
+                             c[i].port);
+        }
+        qtest_quit(qts);
+        unlink(f);
+        g_free(f);
+    }
+    unlink(good);
+}
+
 /* The first min(@len, @max) bytes of the file @img in a new file. */
 static char *head_file(const char *img, gsize max)
 {
@@ -1684,6 +1920,180 @@ static void test_medium_ports(void)
         qtest_quit(qts);
         unlink(f0);
         unlink(f1);
+    }
+    unlink(img);
+}
+
+/* Entry @c of a FAT12 or FAT16 table @fat */
+static void fat_put(uint8_t *fat, int bits, uint32_t c, uint32_t v)
+{
+    if (bits == 16) {
+        stw_le_p(fat + 2 * c, v);
+    } else {
+        uint8_t *p = fat + c + c / 2;
+        uint16_t w = lduw_le_p(p);
+
+        w = c & 1 ? (w & 0x000f) | (v << 4) : (w & 0xf000) | (v & 0xfff);
+        stw_le_p(p, w);
+    }
+}
+
+/*
+ * A FAT12 or FAT16 volume of @tot 512-byte sectors (one per cluster)
+ * at @at of the file @path: two FATs, a 512-entry root directory with a
+ * volume label, a deleted entry of the same name, then @name (8.3, 11
+ * characters) holding the file @img in clusters 40, 37, 34, ... (a
+ * chain that runs backwards, not one run).
+ */
+static void fat_volume(const char *path, off_t at, uint32_t tot, int bits,
+                       const char *name, const char *img)
+{
+    g_autofree gchar *data = NULL;
+    gsize len;
+    uint32_t fatsz = bits == 12 ? DIV_ROUND_UP((tot + 2) * 3 / 2 + 1, 512)
+                                : DIV_ROUND_UP((tot + 2) * 2, 512);
+    uint32_t n, root = 1 + 2 * fatsz, first_data = root + 32;
+    uint8_t bs[512] = { 0xeb, 0x3c, 0x90 };
+    g_autofree uint8_t *fat = g_malloc0(fatsz * 512);
+    uint8_t dir[3 * 32];
+
+    g_assert_true(g_file_get_contents(img, &data, &len, NULL));
+    n = DIV_ROUND_UP(len, 512);
+    g_assert_cmpuint(n, <=, 13);
+    memcpy(bs + 3, "MSWIN4.1", 8);
+    stw_le_p(bs + 11, 512);
+    bs[13] = 1;                         /* sectors per cluster */
+    stw_le_p(bs + 14, 1);               /* reserved */
+    bs[16] = 2;                         /* FATs */
+    stw_le_p(bs + 17, 512);             /* root entries */
+    stw_le_p(bs + 19, tot);
+    bs[21] = 0xf8;
+    stw_le_p(bs + 22, fatsz);
+    bs[38] = 0x29;
+    memcpy(bs + 54, bits == 12 ? "FAT12   " : "FAT16   ", 8);
+    bs[510] = 0x55;
+    bs[511] = 0xaa;
+    put_at(path, bs, sizeof(bs), at);
+
+    fat_put(fat, bits, 0, bits == 12 ? 0xff8 : 0xfff8);
+    fat_put(fat, bits, 1, bits == 12 ? 0xfff : 0xffff);
+    for (uint32_t k = 0; k < n; k++) {
+        uint32_t c = 40 - 3 * k;
+
+        fat_put(fat, bits, c, k + 1 < n ? c - 3 : (bits == 12 ? 0xfff
+                                                               : 0xffff));
+        put_at(path, data + 512 * k, MIN(512, len - 512 * k),
+               at + 512 * (off_t)(first_data + c - 2));
+    }
+    put_at(path, fat, fatsz * 512, at + 512);
+    put_at(path, fat, fatsz * 512, at + 512 * (off_t)(1 + fatsz));
+
+    memset(dir, 0, sizeof(dir));
+    memcpy(dir, "BOOT       ", 11);
+    dir[11] = 0x08;                     /* volume label */
+    memcpy(dir + 32, name, 11);
+    dir[32] = 0xe5;                     /* deleted */
+    stw_le_p(dir + 32 + 26, 2);
+    stl_le_p(dir + 32 + 28, len);
+    memcpy(dir + 64, name, 11);
+    dir[64 + 11] = 0x20;
+    stw_le_p(dir + 64 + 26, 40);
+    stl_le_p(dir + 64 + 28, len);
+    put_at(path, dir, sizeof(dir), at + 512 * (off_t)root);
+}
+
+/* An MBR at 0 of @path, partition 1 of @type from sector @lba (@tot) */
+static void mbr(const char *path, uint8_t type, uint32_t lba, uint32_t tot,
+                bool active)
+{
+    uint8_t b[512] = { 0 };
+
+    b[446] = active ? 0x80 : 0;
+    b[446 + 4] = type;
+    stl_le_p(b + 446 + 8, lba);
+    stl_le_p(b + 446 + 12, tot);
+    b[510] = 0x55;
+    b[511] = 0xaa;
+    put_at(path, b, sizeof(b), 0);
+}
+
+/*
+ * TRM 4.1.2 Table 4-1 (MMCSD: user data area or file system; eMMC: the
+ * boot partition, falling back to the file system), 4.4.9 Table 4-71
+ * (Mode 0x1144D091 file system, "\tiboot3.bin"), 4.3.11 Table 4-37
+ * (BOOTMODE4 0: file system): with SD boot's pins (MCU_BOOTMODE 000h,
+ * BOOTMODE 41h, MMCSD1) the ROM loads tiboot3.bin from the card's FAT
+ * volume, following its cluster chain, with or without a partition
+ * table; another name, or a raw image at 0, boots nothing. eMMC boot
+ * (008h, 01h) with an empty boot0 takes the user area's FAT volume.
+ */
+static void test_mmcsd_fs(void)
+{
+    static const struct {
+        const char *name;
+        uint32_t main;
+        int vol;            /* 0 none, 1 FAT16 in an MBR partition,
+                               2 FAT12 on the whole card, 3 raw image at 0,
+                               4 FAT16 in the second of two partitions */
+        const char *file;
+        bool emmc;          /* the volume on the eMMC's user area */
+        bool boots;
+    } c[] = {
+        { "sd fat16 partition", 0x41, 1, "TIBOOT3 BIN", false, true },
+        { "sd fat12 no mbr", 0x41, 2, "TIBOOT3 BIN", false, true },
+        { "sd fat16, other file", 0x41, 1, "TIBOOT4 BIN", false, false },
+        { "sd raw image, fs mode", 0x41, 3, NULL, false, false },
+        { "sd empty", 0x41, 0, NULL, false, false },
+        { "sd fat16 in partition 2", 0x41, 4, "TIBOOT3 BIN", false, true },
+        { "emmc empty boot0, fat12 user area", 0x01, 2, "TIBOOT3 BIN",
+          true, true },
+        { "emmc empty boot0, no fs", 0x01, 0, NULL, true, false },
+    };
+    g_autofree char *img = tiboot3_sbl(MSRAM, 0, sbl8, sizeof(sbl8));
+
+    for (int i = 0; i < ARRAY_SIZE(c); i++) {
+        g_autofree char *fe = medium_file(NULL, 0, MEDIUM_EMMC_SIZE);
+        g_autofree char *fs = medium_file(NULL, 0, MEDIUM_SD_SIZE);
+        const char *f = c[i].emmc ? fe : fs;
+        off_t base = c[i].emmc ? 2 * MEDIUM_EMMC_BOOT : 0;
+        QTestState *qts;
+        char magic[8] = { 0 };
+
+        switch (c[i].vol) {
+        case 1:
+            mbr(f, 0x0e, 2048, 16384, true);
+            fat_volume(f, base + 2048 * 512, 16384, 16, c[i].file, img);
+            break;
+        case 2:
+            fat_volume(f, base, 2048, 12, c[i].file, img);
+            break;
+        case 3:
+            put_file_at(f, img, base);
+            break;
+        case 4: {
+            uint8_t p2[16] = { 0, 0, 0, 0, 0x06 };
+
+            mbr(f, 0x83, 2048, 2048, false);
+            stl_le_p(p2 + 8, 8192);
+            stl_le_p(p2 + 12, 16384);
+            put_at(f, p2, sizeof(p2), 446 + 16);
+            fat_volume(f, base + 8192 * 512, 16384, 16, c[i].file, img);
+            break;
+        }
+        }
+        g_test_message("%s", c[i].name);
+        qts = qtest_initf("-machine j784s4-evm,tiboot3=medium,"
+                          "mcu-bootmode=0x%x,main-bootmode=0x%x "
+                          "-drive if=sd,index=0,format=raw,file=%s "
+                          "-drive if=sd,index=1,format=raw,file=%s",
+                          c[i].emmc ? 0x08 : 0x00, c[i].main, fe, fs);
+        g_assert_cmphex(qtest_readl(qts, MSRAM), ==,
+                        c[i].boots ? 0xeafffffe : 0);
+        qtest_memread(qts, ROM_EXTBOOT_DATA, magic, 7);
+        g_assert_cmpstr(magic, ==, c[i].boots ? "EXTBOOT" : "");
+        qtest_quit(qts);
+        unlink(fe);
+        unlink(fs);
     }
     unlink(img);
 }
@@ -2168,6 +2578,507 @@ static void test_uart_r5(void)
     xm_close(&h);
 }
 
+/*
+ * TRM 4.3.6-4.3.8 (Tables 4-17, 4-22, 4-27): QSPI, SPI and xSPI boot
+ * read the flash through their MCU_OSPI port's controller, each in its
+ * protocol, and
+ * leave the controller so (set again after a system reset):
+ *   QSPI 1S-1S-4S, 0x6B, 3 address bytes, 8 dummy cycles, 33 MHz
+ *     (DEV_INSTR_RD_CONFIG 0x0802006B, MSTR_BAUD_DIV 1);
+ *   SPI 1S-1S-1S, 0x03, no dummy, 4.156 MHz (0x00000003, MSTR_BAUD_DIV
+ *     15: 133.33 MHz / 32), BOOTMODE5 SPI mode 0 or 3 (CONFIG
+ *     SEL_CLK_POL and SEL_CLK_PHASE);
+ *   xSPI (SFDP off) BOOTMODE5 0x0B or 0xEE, BOOTMODE4 1S-1S-1S (8 dummy,
+ *     MSTR_BAUD_DIV 1) or 8D-8D-8D (4 address bytes, 16 or 20 dummy
+ *     cycles, DTR with dual-byte opcode, MSTR_BAUD_DIV 2): the EVM's
+ *     S28HS512T, in 1S-1S-1S out of power-on, boots by 0x0B in 1S and
+ *     gives no image by 0xEE or in 8D (the flash must come up in 8D);
+ *   xSPI with SFDP is not read through the controller (left at reset).
+ * The other port is left at its reset values. A backup SPI boot after an
+ * empty OSPI primary leaves MCU_OSPI0 in OSPI's set-up and MCU_OSPI1 in
+ * SPI's, both set again after a system reset.
+ */
+#define OSPI_CFG(p)         ((p) ? 0x47050000 : 0x47040000)
+
+typedef struct RomSpi {
+    int port;               /* -1: neither controller set */
+    unsigned cs_lines;
+    unsigned baud;
+    bool pol_pha, dtr;
+    uint32_t rd_instr;
+    unsigned addr;
+} RomSpi;
+
+static void spi_rom_state(QTestState *qts, const RomSpi *e,
+                          const uint32_t *reset)
+{
+    for (int p = 0; p < 2; p++) {
+        uint32_t cfg = qtest_readl(qts, OSPI_CFG(p) + OSPI_CONFIG);
+        uint32_t rd = qtest_readl(qts, OSPI_CFG(p) + OSPI_RD_INSTR);
+        uint32_t sz = qtest_readl(qts, OSPI_CFG(p) + OSPI_DEV_SIZE);
+
+        g_test_message("MCU_OSPI%d CONFIG 0x%08x RD 0x%08x SIZE 0x%08x",
+                       p, cfg, rd, sz);
+        if (p != e->port) {
+            if (!reset) {
+                continue;       /* the other port: not checked */
+            }
+            g_assert_cmphex(cfg, ==, reset[3 * p]);
+            g_assert_cmphex(rd, ==, reset[3 * p + 1]);
+            g_assert_cmphex(sz, ==, reset[3 * p + 2]);
+            continue;
+        }
+        g_assert_cmphex(cfg & 1, ==, 1);                    /* ENB_SPI */
+        g_assert_cmphex(extract32(cfg, 7, 1), ==, 1);       /* direct */
+        g_assert_cmphex(extract32(cfg, 9, 1), ==, 0);       /* SEL_DEC */
+        g_assert_cmphex(extract32(cfg, 10, 4), ==, e->cs_lines);
+        g_assert_cmphex(extract32(cfg, 19, 4), ==, e->baud);
+        g_assert_cmphex(extract32(cfg, 1, 2), ==, e->pol_pha ? 3 : 0);
+        g_assert_cmphex(extract32(cfg, 24, 1), ==, e->dtr);
+        g_assert_cmphex(extract32(cfg, 30, 1), ==, e->dtr);
+        g_assert_cmphex(rd, ==, e->rd_instr);
+        g_assert_cmphex(sz & 0xf, ==, e->addr);
+    }
+}
+
+static void test_spi_protocols(void)
+{
+    static const struct {
+        const char *name;
+        uint32_t mcu, main;
+        int where;          /* image on: 0 ospi0, 1 ospi1 */
+        bool boots;
+        RomSpi e;
+    } c[] = {
+        { "qspi port 1", 0x10, 0x00, 1, true,
+          { 1, 0xe, 1, false, false, 0x0802006B, 2 } },
+        { "qspi port 1 cs1", 0x10, 0x10, 1, false,
+          { 1, 0xd, 1, false, false, 0x0802006B, 2 } },
+        { "spi port 0 mode 0", 0x30, 0x01, 0, true,
+          { 0, 0xe, 15, false, false, 0x00000003, 2 } },
+        { "spi port 1 mode 3", 0x30, 0x61, 1, true,
+          { 1, 0xe, 15, true, false, 0x00000003, 2 } },
+        { "spi port 0 mode 3 cs1", 0x30, 0x31, 0, false,
+          { 0, 0xd, 15, true, false, 0x00000003, 2 } },
+        { "xspi 1S 0x0B", 0x18, 0x00, 0, true,
+          { 0, 0xe, 1, false, false, 0x0800000B, 2 } },
+        { "xspi 1S 0xEE", 0x18, 0x20, 0, false,
+          { 0, 0xe, 1, false, false, 0x080000EE, 2 } },
+        { "xspi 8D 0x0B", 0x18, 0x10, 0, false,
+          { 0, 0xe, 2, false, true, 0x1003370B, 3 } },
+        { "xspi 8D 0xEE", 0x18, 0x30, 0, false,
+          { 0, 0xe, 2, false, true, 0x140337EE, 3 } },
+        { "xspi sfdp (drive read)", 0x18, 0x40, 0, true,
+          { -1 } },
+    };
+    g_autofree char *img = tiboot3_sbl(MSRAM, 0, sbl8, sizeof(sbl8));
+    uint32_t reset[6];
+    QTestState *qts = qtest_init("-machine j784s4-evm");
+
+    for (int p = 0; p < 2; p++) {
+        reset[3 * p] = qtest_readl(qts, OSPI_CFG(p) + OSPI_CONFIG);
+        reset[3 * p + 1] = qtest_readl(qts, OSPI_CFG(p) + OSPI_RD_INSTR);
+        reset[3 * p + 2] = qtest_readl(qts, OSPI_CFG(p) + OSPI_DEV_SIZE);
+    }
+    qtest_quit(qts);
+
+    for (int i = 0; i < ARRAY_SIZE(c); i++) {
+        g_autofree char *f0 = medium_file(c[i].where == 0 ? img : NULL, 0,
+                                          MEDIUM_FLASH_SIZE);
+        g_autofree char *f1 = medium_file(c[i].where == 1 ? img : NULL, 0,
+                                          MEDIUM_FLASH_SIZE);
+        char magic[8] = { 0 };
+
+        g_test_message("%s: MCU_BOOTMODE 0x%03x BOOTMODE 0x%02x", c[i].name,
+                       c[i].mcu, c[i].main);
+        qts = qtest_initf("-machine j784s4-evm,tiboot3=medium,"
+                          "mcu-bootmode=0x%x,main-bootmode=0x%x "
+                          "-drive if=mtd,index=0,format=raw,file=%s "
+                          "-drive if=mtd,index=1,format=raw,file=%s",
+                          c[i].mcu, c[i].main, f0, f1);
+        g_assert_cmphex(qtest_readl(qts, MSRAM), ==,
+                        c[i].boots ? 0xeafffffe : 0);
+        qtest_memread(qts, ROM_EXTBOOT_DATA, magic, 7);
+        g_assert_cmpstr(magic, ==, c[i].boots ? "EXTBOOT" : "");
+        spi_rom_state(qts, &c[i].e, reset);
+        if (i == 3) {
+            /* software changes it; the ROM sets it again at reset */
+            qtest_writel(qts, OSPI_CFG(1) + OSPI_RD_INSTR, 0x0B);
+            qtest_writel(qts, OSPI_CFG(1) + OSPI_CONFIG,
+                         qtest_readl(qts, OSPI_CFG(1) + OSPI_CONFIG) &
+                         ~0x6u);
+            qtest_system_reset(qts);
+            spi_rom_state(qts, &c[i].e, reset);
+        }
+        qtest_quit(qts);
+        unlink(f0);
+        unlink(f1);
+    }
+
+    /* backup SPI port 1 (BOOTMODE 3:1 110, BOOTMODE7 1) after OSPI */
+    {
+        static const RomSpi ospi = { 0, 0xe, 1, false, false,
+                                     0x0803008B, 2 };
+        static const RomSpi spi1 = { 1, 0xe, 15, false, false,
+                                     0x00000003, 2 };
+        g_autofree char *f0 = medium_file(NULL, 0, MEDIUM_MT35X_SIZE);
+        g_autofree char *f1 = medium_file(img, 0, MEDIUM_FLASH_SIZE);
+
+        qts = qtest_initf("-machine j784s4-evm,tiboot3=medium,"
+                          "mcu-bootmode=0x208,main-bootmode=0x8c,"
+                          "ospi0-flash=mt35xu01g "
+                          "-drive if=mtd,index=0,format=raw,file=%s "
+                          "-drive if=mtd,index=1,format=raw,file=%s",
+                          f0, f1);
+        g_assert_cmphex(qtest_readl(qts, MSRAM), ==, 0xeafffffe);
+        g_assert_cmpuint(qtest_readl(qts, ROM_BOOT_INDEX), ==, 1);
+        for (int k = 0; k < 2; k++) {
+            spi_rom_state(qts, &ospi, NULL);
+            spi_rom_state(qts, &spi1, NULL);
+            qtest_system_reset(qts);
+        }
+        qtest_quit(qts);
+        unlink(f0);
+        unlink(f1);
+    }
+    unlink(img);
+}
+
+/*
+ * TRM 4.3.4-4.3.17 (the "Pin Usage" Tables 4-14 to
+ * 4-52): for its primary boot mode the ROM sets the pads of the
+ * interface: each table pin's PADCONFIG gets the table's pinmux, pull
+ * enable Disable (PULLUDEN 1), pull Up (PULLTYPESEL 1; Fast-xSPI n/a:
+ * left), driver index 0 (DRV_STR 0), Rx (RXACTIVE) and TX_DIS 0; the
+ * other bits and every other pad keep their reset values. The config pin
+ * picks the port (QSPI BOOTMODE6 1 port 0, SPI 1 port 1, UART BOOTMODE4
+ * 1 WKUP_UART0, MMC/SD BOOTMODE6 1 port 1, BOOTMODE5 1-bit: DAT0 only);
+ * MCU Only = 1 reads the config pins 0 (QSPI on port 1). eMMC/MMC port
+ * 0 (no pin mux) and No-boot (the ROM bypassed) set none. Ethernet
+ * (Tables 4-44, 4-45): RGMII at mux 0, RMII at mux 1, pull Down;
+ * MCU_MDIO0 (pull Up) with RMII and with RGMII's PHY scan (BOOTMODE4 0)
+ * only. After a system reset the ROM sets them again.
+ */
+#define PADCONFIG(w, n)     (((w) ? 0x4301c000 : 0x0011c000) + 4 * (n))
+#define PAD_FIELDS          0x003f000f      /* TX_DIS DRV_STR RX PULL MUX */
+#define PAD_PULLTYPESEL     (1u << 17)
+
+typedef struct RomPad {
+    bool wkup;
+    uint8_t pad, mux;
+    bool rx;
+    bool down;          /* pull Down (Ethernet's tables), else Up */
+} RomPad;
+
+/*
+ * the pads any mode sets: WKUP 0-24, 26-39, 44, 45, 60, 61, 66, 67;
+ * MAIN 59-66
+ */
+static const RomPad all_pads[] = {
+    { 1, 0 }, { 1, 1 }, { 1, 2 }, { 1, 3 }, { 1, 4 }, { 1, 5 }, { 1, 6 },
+    { 1, 7 }, { 1, 8 }, { 1, 9 }, { 1, 10 }, { 1, 11 }, { 1, 12 },
+    { 1, 13 }, { 1, 14 }, { 1, 15 }, { 1, 16 }, { 1, 17 }, { 1, 18 },
+    { 1, 19 }, { 1, 20 }, { 1, 21 }, { 1, 22 }, { 1, 23 }, { 1, 24 },
+    { 1, 26 }, { 1, 27 }, { 1, 28 }, { 1, 29 }, { 1, 30 }, { 1, 31 },
+    { 1, 32 }, { 1, 33 }, { 1, 34 }, { 1, 35 }, { 1, 36 }, { 1, 37 },
+    { 1, 38 }, { 1, 39 },
+    { 1, 44 }, { 1, 45 }, { 1, 60 }, { 1, 61 }, { 1, 66 }, { 1, 67 },
+    { 0, 59 }, { 0, 60 }, { 0, 61 }, { 0, 62 }, { 0, 63 }, { 0, 64 },
+    { 0, 65 }, { 0, 66 },
+};
+
+static const RomPad pads_ospi0[] = {        /* Tables 4-16, 4-28, 4-52 */
+    { 1, 0, 0, 0 }, { 1, 1, 0, 0 }, { 1, 2, 0, 1 }, { 1, 3, 0, 1 },
+    { 1, 4, 0, 1 }, { 1, 5, 0, 1 }, { 1, 6, 0, 1 }, { 1, 7, 0, 1 },
+    { 1, 8, 0, 1 }, { 1, 9, 0, 1 }, { 1, 10, 0, 1 }, { 1, 11, 0, 0 },
+    { 1, 12, 0, 0 },
+};
+static const RomPad pads_hyper[] = {        /* Table 4-14 */
+    { 1, 0, 1, 0 }, { 1, 1, 1, 0 }, { 1, 2, 1, 1 }, { 1, 3, 1, 1 },
+    { 1, 4, 1, 1 }, { 1, 5, 1, 1 }, { 1, 6, 1, 1 }, { 1, 7, 1, 1 },
+    { 1, 8, 1, 1 }, { 1, 9, 1, 1 }, { 1, 10, 1, 1 }, { 1, 11, 1, 0 },
+    { 1, 12, 1, 0 }, { 1, 14, 2, 1 }, { 1, 15, 2, 1 },
+};
+static const RomPad pads_qspi0[] = {        /* Table 4-18 */
+    { 1, 0, 0, 0 }, { 1, 3, 0, 1 }, { 1, 4, 0, 1 }, { 1, 5, 0, 1 },
+    { 1, 6, 0, 1 }, { 1, 11, 0, 0 }, { 1, 12, 0, 0 },
+};
+static const RomPad pads_qspi1[] = {        /* Table 4-19 */
+    { 1, 16, 0, 0 }, { 1, 19, 0, 1 }, { 1, 20, 0, 1 }, { 1, 21, 0, 1 },
+    { 1, 22, 0, 1 }, { 1, 23, 0, 0 }, { 1, 24, 0, 0 },
+};
+static const RomPad pads_spi0[] = {         /* Table 4-23 */
+    { 1, 0, 0, 0 }, { 1, 3, 0, 1 }, { 1, 4, 0, 1 }, { 1, 11, 0, 0 },
+    { 1, 12, 0, 0 },
+};
+static const RomPad pads_spi1[] = {         /* Table 4-24 */
+    { 1, 16, 0, 0 }, { 1, 19, 0, 1 }, { 1, 20, 0, 1 }, { 1, 23, 0, 0 },
+    { 1, 24, 0, 0 },
+};
+static const RomPad pads_i2c[] = {          /* Table 4-36 */
+    { 1, 66, 0, 1 }, { 1, 67, 0, 1 },
+};
+static const RomPad pads_uart0[] = {        /* Table 4-49 */
+    { 1, 60, 0, 0 }, { 1, 61, 0, 1 },
+};
+static const RomPad pads_uart1[] = {        /* Table 4-50 */
+    { 1, 45, 0, 0 }, { 1, 44, 0, 1 },
+};
+static const RomPad pads_mmc1[] = {         /* Table 4-38 */
+    { 0, 60, 0, 1 }, { 0, 61, 0, 1 }, { 0, 62, 0, 1 }, { 0, 63, 0, 1 },
+    { 0, 64, 0, 1 }, { 0, 65, 0, 1 }, { 0, 66, 0, 1 },
+};
+static const RomPad pads_mmc1_1bit[] = {
+    { 0, 63, 0, 1 }, { 0, 64, 0, 1 }, { 0, 65, 0, 1 }, { 0, 66, 0, 1 },
+};
+/*
+ * Table 4-44: MCU_RGMII1 TX_CTL W26, RX_CTL W27, TD3-TD0 W28-W31, TXC
+ * W32, RXC W33, RD3-RD0 W34-W37 (data sheet Table 5-1), pull Down
+ */
+static const RomPad pads_rgmii_mdio[] = {
+    { 1, 26, 0, 0, 1 }, { 1, 27, 0, 1, 1 }, { 1, 28, 0, 0, 1 },
+    { 1, 29, 0, 0, 1 }, { 1, 30, 0, 0, 1 }, { 1, 31, 0, 0, 1 },
+    { 1, 32, 0, 0, 1 }, { 1, 33, 0, 1, 1 }, { 1, 34, 0, 1, 1 },
+    { 1, 35, 0, 1, 1 }, { 1, 36, 0, 1, 1 }, { 1, 37, 0, 1, 1 },
+    /* MCU_MDIO0 MDIO W38 (Rx), MDC W39, pull Up: the last two */
+    { 1, 38, 0, 1 }, { 1, 39, 0, 0 },
+};
+/* RGMII with the status register (BOOTMODE4 1): no MDIO pins */
+#define PADS_RGMII_N        (ARRAY_SIZE(pads_rgmii_mdio) - 2)
+/* Table 4-45: RMII1 on the RGMII1 pads at mux 1, pull Down; MDIO */
+static const RomPad pads_rmii[] = {
+    { 1, 26, 1, 1, 1 }, { 1, 27, 1, 1, 1 }, { 1, 30, 1, 0, 1 },
+    { 1, 31, 1, 0, 1 }, { 1, 32, 1, 0, 1 }, { 1, 33, 1, 1, 1 },
+    { 1, 36, 1, 1, 1 }, { 1, 37, 1, 1, 1 },
+    { 1, 38, 0, 1 }, { 1, 39, 0, 0 },
+};
+/* OSPI boot's pads, then backup SPI port 1's (Tables 4-16, 4-24) */
+static const RomPad pads_ospi0_spi1[] = {
+    { 1, 0, 0, 0 }, { 1, 1, 0, 0 }, { 1, 2, 0, 1 }, { 1, 3, 0, 1 },
+    { 1, 4, 0, 1 }, { 1, 5, 0, 1 }, { 1, 6, 0, 1 }, { 1, 7, 0, 1 },
+    { 1, 8, 0, 1 }, { 1, 9, 0, 1 }, { 1, 10, 0, 1 }, { 1, 11, 0, 0 },
+    { 1, 12, 0, 0 },
+    { 1, 16, 0, 0 }, { 1, 19, 0, 1 }, { 1, 20, 0, 1 }, { 1, 23, 0, 0 },
+    { 1, 24, 0, 0 },
+};
+
+static const RomPad *rom_pad_find(const RomPad *set, size_t n,
+                                  const RomPad *p)
+{
+    for (size_t i = 0; i < n; i++) {
+        if (set[i].wkup == p->wkup && set[i].pad == p->pad) {
+            return &set[i];
+        }
+    }
+    return NULL;
+}
+
+static void check_rom_pads(QTestState *qts, const uint32_t *reset,
+                           const RomPad *set, size_t n, bool pull)
+{
+    for (size_t i = 0; i < ARRAY_SIZE(all_pads); i++) {
+        const RomPad *e = rom_pad_find(set, n, &all_pads[i]);
+        uint32_t v = qtest_readl(qts, PADCONFIG(all_pads[i].wkup,
+                                                all_pads[i].pad));
+        uint32_t keep = ~PAD_FIELDS | (pull ? 0 : PAD_PULLTYPESEL);
+
+        g_test_message("%s PADCONFIG%u 0x%08x (reset 0x%08x)",
+                       all_pads[i].wkup ? "WKUP" : "MAIN", all_pads[i].pad,
+                       v, reset[i]);
+        if (!e) {
+            g_assert_cmphex(v, ==, reset[i]);
+            continue;
+        }
+        g_assert_cmphex(v & keep, ==, reset[i] & keep);
+        g_assert_cmphex(v & PAD_FIELDS & ~keep, ==,
+                        (e->mux | BIT(16) | (e->rx ? BIT(18) : 0) |
+                         (pull && !e->down ? PAD_PULLTYPESEL : 0)) & ~keep);
+    }
+}
+
+static void test_rom_pads(void)
+{
+#define PADS(a) a, ARRAY_SIZE(a)
+    static const struct {
+        const char *name;
+        uint32_t mcu, main;
+        const RomPad *pads;
+        size_t n;
+        bool pull;
+    } c[] = {
+        { "ospi", 0x08, 0x00, PADS(pads_ospi0), true },
+        { "ospi cs1", 0x08, 0x10, PADS(pads_ospi0), true },
+        { "xspi", 0x18, 0x00, PADS(pads_ospi0), true },
+        { "serial nand", 0x28, 0x00, PADS(pads_ospi0), true },
+        { "fast-xspi", 0x18, 0x01, PADS(pads_ospi0), false },
+        { "hyperflash", 0x00, 0x00, PADS(pads_hyper), true },
+        { "qspi port 0", 0x10, 0x40, PADS(pads_qspi0), true },
+        { "qspi port 1", 0x10, 0x00, PADS(pads_qspi1), true },
+        { "qspi, MCU only (port 1)", 0x50, 0x40, PADS(pads_qspi1), true },
+        { "spi port 0", 0x30, 0x01, PADS(pads_spi0), true },
+        { "spi port 1", 0x30, 0x41, PADS(pads_spi1), true },
+        { "i2c", 0x30, 0x00, PADS(pads_i2c), true },
+        { "uart mcu_uart0", 0x38, 0x00, PADS(pads_uart0), true },
+        { "uart wkup_uart0", 0x38, 0x10, PADS(pads_uart1), true },
+        { "mmc/sd port 1", 0x00, 0x41, PADS(pads_mmc1), true },
+        { "mmc/sd port 1, 1-bit", 0x00, 0x61, PADS(pads_mmc1_1bit), true },
+        { "mmc/sd port 0", 0x00, 0x01, NULL, 0, true },
+        { "emmc port 0", 0x08, 0x01, NULL, 0, true },
+        { "no-boot", 0x38, 0x01, NULL, 0, true },
+        { "ethernet rgmii, PHY scan", 0x20, 0x00, PADS(pads_rgmii_mdio),
+          true },
+        { "ethernet rgmii, status register", 0x20, 0x10, pads_rgmii_mdio,
+          PADS_RGMII_N, true },
+        { "ethernet rmii", 0x20, 0x01, PADS(pads_rmii), true },
+        { "ethernet rmii, MCU only", 0x60, 0x01, PADS(pads_rmii), true },
+    };
+#undef PADS
+    g_autofree char *path = tiboot3_sbl(MSRAM, 0, sbl8, sizeof(sbl8));
+    uint32_t reset[ARRAY_SIZE(all_pads)];
+    QTestState *qts = qtest_init("-machine j784s4-evm");
+
+    for (size_t i = 0; i < ARRAY_SIZE(all_pads); i++) {
+        reset[i] = qtest_readl(qts, PADCONFIG(all_pads[i].wkup,
+                                              all_pads[i].pad));
+    }
+    qtest_quit(qts);
+
+    for (size_t i = 0; i < ARRAY_SIZE(c); i++) {
+        g_autofree char *pins = g_strdup_printf(",mcu-bootmode=0x%x,"
+                                                "main-bootmode=0x%x",
+                                                c[i].mcu, c[i].main);
+
+        g_test_message("%s: MCU_BOOTMODE 0x%03x BOOTMODE 0x%02x", c[i].name,
+                       c[i].mcu, c[i].main);
+        qts = boot(path, pins);
+        check_rom_pads(qts, reset, c[i].pads, c[i].n, c[i].pull);
+        if (i == 0) {
+            /* the ROM runs again after a system reset */
+            qtest_system_reset(qts);
+            check_rom_pads(qts, reset, c[i].pads, c[i].n, c[i].pull);
+        }
+        qtest_quit(qts);
+    }
+    unlink(path);
+}
+
+/*
+ * Backup mode (TRM 4.1.2 Table 4-1 notes 2-3, 4.2.3 Figure 4-3,
+ * 4.3.2.2 Table 4-9, 4.3.2.4 Table 4-11, 4.3.1 Table 4-6): when the
+ * primary boot fails (no image on its medium, or an image the ROM
+ * refuses) the ROM boots the backup mode BOOTMODE 3:1 names, and its boot
+ * data say boot index 1. An OSPI primary with an empty
+ * MCU_OSPI0: backup SPI (110) reads port 1 with BOOTMODE7 1 (Table 4-22
+ * "6 (7)"), port 0 with 0; backup I2C (111) the EEPROM at 0x50 whatever
+ * BOOTMODE4 (no config pin, Table 4-11); backup UART (011) waits for
+ * its image over XMODEM, and backup none (000) tries nothing: the R5
+ * stays in reset. A good primary boots with index 0 even when the backup
+ * holds an image. MCU Only = 1, UART primary: Table 4-6's fixed backup
+ * I2C, once the XMODEM receiver has aborted. The backup boot sets the
+ * backup interface's pads after the
+ * primary's (SPI port 1, Table 4-24).
+ */
+#define SBL_BACKUP_WORD     0x55667788
+static void test_backup_mode(void)
+{
+    static const struct {
+        const char *name;
+        uint32_t mcu, main;
+        bool p_img, p_bad;  /* primary (MCU_OSPI0): an image, refused */
+        int b_where;        /* backup image: 0 none, 1 ospi1, 2 EEPROM */
+        uint32_t ee_addr;
+        int index;          /* boot index, -1 nothing boots */
+    } c[] = {
+        { "ospi empty, backup spi port 1", 0x208, 0x8c, 0, 0, 1, 0x50, 1 },
+        { "ospi empty, backup spi port 0", 0x208, 0x0c, 0, 0, 1, 0x50, -1 },
+        { "ospi empty, backup none", 0x208, 0x00, 0, 0, 1, 0x50, -1 },
+        { "ospi good, backup spi port 1", 0x208, 0x8c, 1, 0, 1, 0x50, 0 },
+        { "ospi refused, backup spi port 1", 0x208, 0x8c, 1, 1, 1, 0x50, 1 },
+        { "ospi refused, backup none", 0x208, 0x00, 1, 1, 1, 0x50, -1 },
+        { "ospi empty, backup i2c", 0x208, 0x0e, 0, 0, 2, 0x50, 1 },
+        { "ospi cs1, backup i2c at 0x50", 0x208, 0x1e, 0, 0, 2, 0x50, 1 },
+        { "ospi cs1, backup i2c, EEPROM at 0x51", 0x208, 0x1e, 0, 0, 2,
+          0x51, -1 },
+        { "ospi empty, backup uart", 0x208, 0x06, 0, 0, 1, 0x50, -1 },
+        { "MCU only uart, backup i2c", 0x278, 0x00, 0, 0, 2, 0x50, 1 },
+    };
+    static const uint8_t sbl_b[8] = { 0xfe, 0xff, 0xff, 0xea,
+                                      0x88, 0x77, 0x66, 0x55 };
+    g_autofree char *good = tiboot3_sbl(MSRAM, 0, sbl8, sizeof(sbl8));
+    g_autofree char *bimg = tiboot3_sbl(MSRAM, 0, sbl_b, sizeof(sbl_b));
+    g_autofree char *bad = NULL;
+    g_autofree gchar *data = NULL;
+    gsize len = 0;
+    uint32_t reset[ARRAY_SIZE(all_pads)];
+    QTestState *qts = qtest_init("-machine j784s4-evm");
+
+    for (size_t i = 0; i < ARRAY_SIZE(all_pads); i++) {
+        reset[i] = qtest_readl(qts, PADCONFIG(all_pads[i].wkup,
+                                              all_pads[i].pad));
+    }
+    qtest_quit(qts);
+
+    /* a degenerate-key image with its SBL's last byte off: refused */
+    cert_kind = KEY_DEGENERATE;
+    bad = tiboot3_sbl(MSRAM, 0, sbl8, sizeof(sbl8));
+    cert_kind = KEY_PLAIN;
+    g_assert_true(g_file_get_contents(bad, &data, &len, NULL));
+    data[len - 1] ^= 0xff;
+    g_assert_true(g_file_set_contents(bad, data, len, NULL));
+
+    for (int i = 0; i < ARRAY_SIZE(c); i++) {
+        g_autofree char *f0 = medium_file(!c[i].p_img ? NULL :
+                                          c[i].p_bad ? bad : good, 0,
+                                          MEDIUM_MT35X_SIZE);
+        g_autofree char *f1 = medium_file(c[i].b_where == 1 ? bimg : NULL,
+                                          0, MEDIUM_FLASH_SIZE);
+        g_autofree char *ee = c[i].b_where == 2 ? g_strdup_printf(
+                                  ",i2c-boot-eeprom=%s,i2c-boot-eeprom-addr=%u",
+                                  bimg, c[i].ee_addr) : g_strdup("");
+        uint32_t word = c[i].index < 0 ? 0 :
+                        c[i].index == 0 ? 0x44332211 : SBL_BACKUP_WORD;
+        char magic[8] = { 0 };
+
+        g_test_message("%s: MCU_BOOTMODE 0x%03x BOOTMODE 0x%02x", c[i].name,
+                       c[i].mcu, c[i].main);
+        qts = qtest_initf("-machine j784s4-evm,tiboot3=medium,"
+                          "mcu-bootmode=0x%x,main-bootmode=0x%x,"
+                          "ospi0-flash=mt35xu01g%s "
+                          "-drive if=mtd,index=0,format=raw,file=%s "
+                          "-drive if=mtd,index=1,format=raw,file=%s",
+                          c[i].mcu, c[i].main, ee, f0, f1);
+        if (c[i].mcu & 0x40) {
+            /*
+             * UART primary: the receiver pings for 10 ack timeouts of
+             * 3 s (Table 4-72), then the ROM aborts it for the backup
+             */
+            g_assert_cmphex(qtest_readl(qts, MSRAM), ==, 0);
+            qtest_clock_step(qts, 31000000000LL);
+        }
+        g_assert_cmphex(qtest_readl(qts, MSRAM), ==,
+                        c[i].index >= 0 ? 0xeafffffe : 0);
+        g_assert_cmphex(qtest_readl(qts, MSRAM + 4), ==, word);
+        qtest_memread(qts, ROM_EXTBOOT_DATA, magic, 7);
+        g_assert_cmpstr(magic, ==, c[i].index >= 0 ? "EXTBOOT" : "");
+        g_assert_cmpuint(qtest_readl(qts, ROM_BOOT_INDEX), ==,
+                         c[i].index > 0 ? c[i].index : 0);
+        if (i == 0) {
+            check_rom_pads(qts, reset, pads_ospi0_spi1,
+                           ARRAY_SIZE(pads_ospi0_spi1), true);
+            /* the ROM runs again after a system reset */
+            qtest_system_reset(qts);
+            check_rom_pads(qts, reset, pads_ospi0_spi1,
+                           ARRAY_SIZE(pads_ospi0_spi1), true);
+        }
+        qtest_quit(qts);
+        unlink(f0);
+        unlink(f1);
+    }
+    unlink(bad);
+    unlink(bimg);
+    unlink(good);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -2176,11 +3087,15 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-bootrom/config-pins", test_config_pins);
     qtest_add_func("/j784s4-bootrom/medium", test_medium);
     qtest_add_func("/j784s4-bootrom/medium-ports", test_medium_ports);
+    qtest_add_func("/j784s4-bootrom/mmcsd-fs", test_mmcsd_fs);
     qtest_add_func("/j784s4-bootrom/i2c-boot", test_i2c_boot);
     qtest_add_func("/j784s4-bootrom/ospi-protocol", test_ospi_protocol);
     qtest_add_func("/j784s4-bootrom/uart-boot", test_uart_boot);
     qtest_add_func("/j784s4-bootrom/uart-ping", test_uart_ping);
     qtest_add_func("/j784s4-bootrom/uart-errors", test_uart_errors);
+    qtest_add_func("/j784s4-bootrom/spi-protocols", test_spi_protocols);
+    qtest_add_func("/j784s4-bootrom/rom-pads", test_rom_pads);
+    qtest_add_func("/j784s4-bootrom/backup-mode", test_backup_mode);
     qtest_add_func("/j784s4-bootrom/image", test_image);
     qtest_add_func("/j784s4-bootrom/gp-integrity", test_gp_integrity);
     qtest_add_func("/j784s4-bootrom/degenerate-key", test_degenerate_key);
@@ -2191,16 +3106,22 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-bootrom/core-opts-split", test_core_opts_split);
     qtest_add_func("/j784s4-bootrom/dev-boot-split", test_dev_boot_split);
     qtest_add_func("/j784s4-bootrom/dev-boot-thumb", test_dev_boot_thumb);
+    qtest_add_func("/j784s4-bootrom/no-boot-pll", test_no_boot_pll);
+    qtest_add_func("/j784s4-bootrom/no-boot-pllctrl",
+                   test_no_boot_pllctrl);
     qtest_add_func("/j784s4-bootrom/comp-rules", test_comp_rules);
     qtest_add_func("/j784s4-bootrom/comp-order", test_comp_order);
     qtest_add_func("/j784s4-bootrom/load-overlap", test_load_overlap);
     qtest_add_func("/j784s4-bootrom/both-formats", test_both_formats);
+    qtest_add_func("/j784s4-bootrom/both-formats-integ",
+                   test_both_formats_integ);
     if (qtest_has_accel("tcg")) {
         qtest_add_func("/j784s4-bootrom/r5-start", test_r5_start);
         qtest_add_func("/j784s4-bootrom/r5-thumb", test_r5_thumb);
         qtest_add_func("/j784s4-bootrom/warm-reset", test_warm_reset);
         qtest_add_func("/j784s4-bootrom/medium-run", test_medium_run);
         qtest_add_func("/j784s4-bootrom/backup-boot", test_backup_boot);
+        qtest_add_func("/j784s4-bootrom/backup-decode", test_backup_decode);
         qtest_add_func("/j784s4-bootrom/uart-r5", test_uart_r5);
     }
     return g_test_run();

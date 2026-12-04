@@ -258,6 +258,11 @@ typedef struct TIK3UdmapChan {
     uint8_t tr_err;
     bool rx_discard;
     /*
+     * TR-mode RX: the PSI-L drop signal came with a data phase of the
+     * packet (TRM 10.2.3.2.5.4.2): its data is thrown away up to its EOP.
+     */
+    bool rx_drop;
+    /*
      * TR-mode RX: a packet has begun (data taken) and its EOP has not
      * come yet; an Rx clock stop request waits for its end.
      */
@@ -352,7 +357,7 @@ typedef struct TIK3UdmapChCfg {
 typedef struct TIK3UdmapUtc {
     uint32_t first;
     uint32_t count;
-    bool (*tr)(void *opaque, uint32_t thread, const uint8_t *tr);
+    int (*tr)(void *opaque, uint32_t thread, const uint8_t *tr);
     void *opaque;
 } TIK3UdmapUtc;
 
@@ -365,12 +370,13 @@ typedef struct TIK3UdmapEngine {
      * num_tchans .. num_tchans + num_echans - 1 (their TCHAN / TCHANRT
      * registers and Tx rings follow the tchans', as Linux k3-udma.c
      * counts rings: tchan_cnt + echan_cnt + rchan). Their TRs go whole to
-     * a UTC over PSI-L (@utc_send: echan index, TR record; false: no UTC
-     * took it) and complete on ti_k3_udmap_engine_utc_response().
+     * a UTC over PSI-L (@utc_send: echan index, TR record; returns as a
+     * UTC's tr callback, TI_K3_UTC_TR_HELD also when no UTC is there) and
+     * complete on ti_k3_udmap_engine_utc_response().
      */
     uint32_t num_echans;
     TIK3UdmapChan *echan;
-    bool (*utc_send)(void *opaque, uint32_t echan, const uint8_t *tr);
+    int (*utc_send)(void *opaque, uint32_t echan, const uint8_t *tr);
     TIK3UdmapChan *tchan;
     TIK3UdmapChan *rchan;
     TIK3UdmapFlow *rflow;
@@ -466,12 +472,24 @@ void ti_k3_udmap_engine_psil_kick(TIK3UdmapEngine *e, uint32_t dst_thread);
  * operations, TRM Table 10-168); it counts once all @len bytes are taken.
  * @eol: an end of line follows the data (a PDMA with STATIC_TR_Z EOL set);
  * it counts, as @eop, once all @len bytes are taken (TRM 10.1.3.20.2.4).
+ * @drop: the source's PSI-L drop signal came with this data phase
+ * (TRM 10.2.3.2.5.4.2): the packet is thrown away up to its EOP.
  */
 TIK3PsilStatus ti_k3_udmap_engine_psil_send_tr(TIK3UdmapEngine *e,
                                                uint32_t src_thread,
                                                const uint8_t *data,
                                                uint32_t len, uint32_t *taken,
-                                               bool eop, bool eol);
+                                               bool eop, bool eol, bool drop);
+/*
+ * An end of line from source thread @src_thread (a PDMA with STATIC_TR_Z
+ * EOL set) to the packet-mode rchan paired with it: TRM Table 10-92 "EOL
+ * Asserted Prematurely" on a packet channel, an error: RX_ERROR set,
+ * paused under RX_PAUSE_ON_ERR, no data transfer and the data flushed
+ * (TI_K3_PSIL_DROPPED: the sender discards its open packet). A paused rchan
+ * holds it (TI_K3_PSIL_NO_DESC: again on the endpoint's space call).
+ */
+TIK3PsilStatus ti_k3_udmap_engine_psil_eol(TIK3UdmapEngine *e,
+                                           uint32_t src_thread);
 /* A trigger for tchan (@tx) or rchan @ch: 0, 1 global, 2 the local event */
 void ti_k3_udmap_engine_trigger(TIK3UdmapEngine *e, bool tx, uint32_t ch,
                                 unsigned which);

@@ -360,6 +360,134 @@ static void test_rom_param_tables(void)
 }
 
 /*
+ * The I2C, Hyperflash and Ethernet tables (TRM SPRUJ52E 4.4.4 Table 4-66,
+ * 4.4.11 Table 4-73, 4.4.7 Table 4-69) with the pins of 4.3.10 Table
+ * 4-35, 4.3.4 Table 4-13 and 4.3.13 Tables 4-41 to 4-43: primary modes
+ * by MCU_BOOTMODE 5:3 (A) and BOOTMODE 0 (B), backup by BOOTMODE 3:1.
+ * The Ethernet table's MAC is the fused one (MCU MAC_ID0/1, the -nic MAC).
+ */
+#define PTAB_NIC    " -nic hubport,hubid=0,mac=02:12:34:56:78:9a"
+
+static void check_ptab_i2c(QTestState *qts, int n, uint16_t eeprom,
+                           uint16_t busy)
+{
+    uint32_t t = PTAB(n);
+
+    check_ptab_header(qts, n, 282, 40);
+    g_assert_cmpuint(qtest_readb(qts, t + 256), ==, 0);        /* port */
+    g_assert_cmphex(qtest_readb(qts, t + 257), ==, 0x4e);      /* master */
+    g_assert_cmpuint(qtest_readl(qts, t + 260), ==, 0);        /* mod clk */
+    g_assert_cmpuint(qtest_readw(qts, t + 264), ==, 400);
+    g_assert_cmphex(qtest_readw(qts, t + 266), ==, eeprom);
+    g_assert_cmpuint(qtest_readw(qts, t + 268), ==, 0);        /* index */
+    g_assert_cmphex(qtest_readw(qts, t + 270), ==, 0);
+    g_assert_cmphex(qtest_readw(qts, t + 272), ==, 0x8000);
+    g_assert_cmpuint(qtest_readw(qts, t + 280), ==, busy);
+}
+
+static void check_ptab_eth(QTestState *qts, int n, uint16_t id,
+                           uint8_t iface, uint8_t clkout, uint8_t freq,
+                           uint8_t rmii_clk, uint8_t query)
+{
+    static const uint8_t mac[6] = { 0x02, 0x12, 0x34, 0x56, 0x78, 0x9a };
+    static const char vendor[] = "TI K3 Bootp Boot";
+    uint32_t t = PTAB(n);
+
+    check_ptab_header(qts, n, 512, id);
+    g_assert_cmpuint(qtest_readw(qts, t + 256), ==, 0);        /* mod freq */
+    g_assert_cmpuint(qtest_readb(qts, t + 258), ==, 0);        /* port */
+    g_assert_cmpuint(qtest_readb(qts, t + 259), ==, iface);
+    g_assert_cmpuint(qtest_readb(qts, t + 260), ==, 0);        /* init */
+    g_assert_cmphex(qtest_readb(qts, t + 261), ==, clkout);
+    g_assert_cmphex(qtest_readb(qts, t + 262), ==, freq);
+    g_assert_cmphex(qtest_readb(qts, t + 263), ==, rmii_clk);
+    g_assert_cmphex(qtest_readb(qts, t + 264), ==, 0x01);
+    g_assert_cmphex(qtest_readb(qts, t + 265), ==, query);
+    g_assert_cmpuint(qtest_readb(qts, t + 268), ==, 1);        /* BOOTP */
+    g_assert_cmpuint(qtest_readw(qts, t + 270), ==, 4000);
+    g_assert_cmpuint(qtest_readw(qts, t + 272), ==, 1000);
+    g_assert_cmpuint(qtest_readw(qts, t + 274), ==, 10);
+    g_assert_cmpuint(qtest_readw(qts, t + 276), ==, 10);
+    for (int i = 0; i < 6; i++) {
+        g_assert_cmphex(qtest_readb(qts, t + 280 + i), ==, mac[i]);
+        g_assert_cmphex(qtest_readb(qts, t + 321 + i), ==, mac[i]);
+    }
+    g_assert_cmphex(qtest_readl(qts, t + 288), ==, 0);         /* IP */
+    for (size_t i = 0; i < 20; i++) {
+        g_assert_cmphex(qtest_readb(qts, t + 300 + i), ==,
+                        i < sizeof(vendor) - 1 ? vendor[i] : 0);
+    }
+    g_assert_cmpuint(qtest_readb(qts, t + 320), ==, 1);        /* Ethernet */
+    g_assert_cmpuint(qtest_readb(qts, t + 329), ==, 7);        /* ID len */
+    g_assert_cmphex(qtest_readb(qts, t + 384), ==, 0);         /* filename */
+}
+
+static void test_rom_param_tables_2(void)
+{
+    QTestState *qts;
+    uint32_t t = PTAB(0);
+
+    /* I2C (B=0, A=110): EEPROM 0x51 (BOOTMODE 4), bus reset (6 = 0) */
+    qts = start_r5_path_pins(",mcu-bootmode=0x30,main-bootmode=0x10");
+    check_ptab_i2c(qts, 0, 0x51, 8000);
+    qtest_quit(qts);
+    /* EEPROM 0x50, no bus reset (BOOTMODE 6 = 1) */
+    qts = start_r5_path_pins(",mcu-bootmode=0x30,main-bootmode=0x40");
+    check_ptab_i2c(qts, 0, 0x50, 0);
+    qtest_quit(qts);
+
+    /* Hyperflash (B=0, A=000): 83 MHz, 166 MHz with BOOTMODE 6 = 1 */
+    qts = start_r5_path_pins(",mcu-bootmode=0,main-bootmode=0");
+    check_ptab_header(qts, 0, 300, 90);
+    g_assert_cmpuint(qtest_readb(qts, t + 256), ==, 0);        /* port */
+    g_assert_cmpuint(qtest_readb(qts, t + 257), ==, 0);        /* DDR */
+    g_assert_cmpuint(qtest_readb(qts, t + 258), ==, 0);        /* Csel */
+    g_assert_cmpuint(qtest_readb(qts, t + 259), ==, 1);        /* nCsel */
+    g_assert_cmpuint(qtest_readw(qts, t + 264), ==, 0);        /* ref kHz */
+    g_assert_cmpuint(qtest_readl(qts, t + 268), ==, 83333);
+    g_assert_cmphex(qtest_readl(qts, t + 272), ==, 0);         /* CS0 */
+    g_assert_cmphex(qtest_readl(qts, t + 276), ==, 0);         /* CS1 */
+    g_assert_cmpuint(qtest_readl(qts, t + 280), ==, 0);        /* index */
+    g_assert_cmphex(qtest_readl(qts, t + 284), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, t + 288), ==, 0x400000);
+    qtest_quit(qts);
+    qts = start_r5_path_pins(",mcu-bootmode=0,main-bootmode=0x40");
+    g_assert_cmpuint(qtest_readl(qts, t + 268), ==, 166666);
+    qtest_quit(qts);
+
+    /* RGMII (B=0, A=100): internal delay, MDIO scan */
+    qts = start_r5_path_pins(",mcu-bootmode=0x20,main-bootmode=0" PTAB_NIC);
+    check_ptab_eth(qts, 0, 21, 0, 0x11, 0x20, 0x61, 0x31);
+    qtest_quit(qts);
+    /* external delay (BOOTMODE 5), RGMII status (BOOTMODE 4) */
+    qts = start_r5_path_pins(",mcu-bootmode=0x20,main-bootmode=0x30" PTAB_NIC);
+    check_ptab_eth(qts, 0, 21, 1, 0x11, 0x20, 0x61, 0x30);
+    qtest_quit(qts);
+
+    /* RMII (B=1, A=100): 50 MHz out (BOOTMODE 6), internal clock (5) */
+    qts = start_r5_path_pins(",mcu-bootmode=0x20,main-bootmode=0x61" PTAB_NIC);
+    check_ptab_eth(qts, 0, 22, 2, 0x10, 0x21, 0x60, 0x31);
+    qtest_quit(qts);
+    qts = start_r5_path_pins(",mcu-bootmode=0x20,main-bootmode=0x01" PTAB_NIC);
+    check_ptab_eth(qts, 0, 22, 2, 0x11, 0x21, 0x61, 0x31);
+    qtest_quit(qts);
+
+    /* eMMC with backup Ethernet (BOOTMODE 3:1 = 4): 7 = 0 RGMII, 1 RMII */
+    qts = start_r5_path_pins(",main-bootmode=0x09" PTAB_NIC);
+    check_ptab_mmcsd(qts, 0, true, 0, 8, 0x1144d091);
+    check_ptab_eth(qts, 1, 20, 0, 0x11, 0x20, 0x61, 0x31);
+    qtest_quit(qts);
+    qts = start_r5_path_pins(",main-bootmode=0x89" PTAB_NIC);
+    check_ptab_eth(qts, 1, 20, 2, 0x11, 0x21, 0x61, 0x31);
+    qtest_quit(qts);
+
+    /* eMMC with backup I2C (BOOTMODE 3:1 = 7): 0x50, bus reset */
+    qts = start_r5_path_pins(",main-bootmode=0x8f");
+    check_ptab_i2c(qts, 1, 0x50, 8000);
+    qtest_quit(qts);
+}
+
+/*
  * What the ROM leaves in WKUP_PSC0 (TRM SPRUJ52E 5.3.7.4 names the LPSCs;
  * the TRM is silent on their state, the reading is TI's DM's): in a
  * normal boot LPSC 4 (wkupmcu2main) and 5 (main2wkupmcu) in Enable, so TI's
@@ -2550,6 +2678,8 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-r5spl/rom-boot-pins", test_rom_boot_pins);
     qtest_add_func("/j784s4-r5spl/rom-bridge-lpscs", test_rom_bridge_lpscs);
     qtest_add_func("/j784s4-r5spl/rom-param-tables", test_rom_param_tables);
+    qtest_add_func("/j784s4-r5spl/rom-param-tables-2",
+                   test_rom_param_tables_2);
     qtest_add_func("/j784s4-r5spl/boot-pins", test_boot_pins);
     qtest_add_func("/j784s4-r5spl/boot-notification", test_boot_notification);
     qtest_add_func("/j784s4-r5spl/no-notification-without-tiboot3",

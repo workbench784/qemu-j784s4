@@ -1,6 +1,7 @@
 /*
  * QTest for the J784S4 DDRSS model's requests that end at once: the
- * controller's ZQ_REQ, AREFRESH, CTRLUPD_REQ, ECC_SCRUB_START,
+ * controller's ZQ_REQ, AREFRESH (and the performance counts of both),
+ * CTRLUPD_REQ, ECC_SCRUB_START,
  * INHIBIT_DRAM_CMD and software leveling (CTL_326/327), the PI's software
  * leveling (PI_17, PI_20-25), PI_BIST_GO and PI_SREF_ENTRY_REQ, the PHY's
  * observation snapshot requests, and the FSP set point switch of a
@@ -31,6 +32,8 @@
 #define PI(k)               (0x2000 + 4 * (k))
 #define PHY(k)              (0x4000 + 4 * (k))
 
+#define PERF_CNT_SEL        0x100       /* SS(n) */
+#define PERF_CNT(k)         (0x100 + 4 * (k))
 #define INT_STATUS_0        C(293)
 #define INT_STATUS_1        C(294)
 #define INT_ACK_0           C(295)
@@ -151,6 +154,45 @@ static void test_ctl_plain(void)
         g_assert_cmphex(rd(qts, n, C(289)), ==, 3);
         no_status(qts, n);
         g_assert_false(qtest_get_irq(qts, spi_controller[n]));
+    }
+    qtest_quit(qts);
+}
+
+/*
+ * PERF_CNT_SEL (sheet 79 100h): 9h Auto Refresh, Ah ZQ Calib Long, Bh ZQ
+ * Calib Short count the software AREFRESH (CTL_59 bit 0) and ZQ_REQ
+ * (CTL_264 19:16) 2 (ZQCL) and 1 (ZQCS); ZQ Start, Latch, Init, Reset and
+ * AREFRESH written 0 count nothing
+ */
+static void test_perf_cmds(void)
+{
+    QTestState *qts = start();
+    static const uint32_t add[4] = { 2, 2, 2, 1 };
+    uint32_t base[NDDR][4];
+
+    for (int n = 0; n < NDDR; n++) {
+        init_now(qts, n);
+        /* counters 1 and 2 Auto Refresh, 3 ZQCL, 4 ZQCS */
+        qtest_writel(qts, SS(n) + PERF_CNT_SEL, 0x0b0a0909);
+        for (int k = 0; k < 4; k++) {
+            base[n][k] = qtest_readl(qts, SS(n) + PERF_CNT(k + 1));
+        }
+    }
+    for (int n = 0; n < NDDR; n++) {
+        wr(qts, n, C(59), 1u << 16);        /* TREF_ENABLE, no AREFRESH */
+        wr(qts, n, C(59), (1u << 16) | 1);
+        wr(qts, n, C(59), (1u << 16) | 1);
+        for (uint32_t zq = 1; zq <= 8; zq++) {
+            wr(qts, n, C(264), zq << 16);
+        }
+        wr(qts, n, C(264), 2u << 16);
+        /* this controller's counters moved, the others' did not */
+        for (int m = 0; m < NDDR; m++) {
+            for (int k = 0; k < 4; k++) {
+                g_assert_cmphex(qtest_readl(qts, SS(m) + PERF_CNT(k + 1)), ==,
+                                base[m][k] + (m <= n ? add[k] : 0));
+            }
+        }
     }
     qtest_quit(qts);
 }
@@ -538,6 +580,7 @@ int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("/j784s4-ddrss-req/ctl-plain", test_ctl_plain);
+    qtest_add_func("/j784s4-ddrss-req/perf-cmds", test_perf_cmds);
     qtest_add_func("/j784s4-ddrss-req/ecc-scrub", test_ecc_scrub);
     qtest_add_func("/j784s4-ddrss-req/inhibit", test_inhibit);
     qtest_add_func("/j784s4-ddrss-req/swlvl-ctl", test_swlvl_ctl);

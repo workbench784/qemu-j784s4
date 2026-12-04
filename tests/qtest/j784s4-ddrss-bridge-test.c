@@ -1,7 +1,8 @@
 /*
  * QTest for the J784S4 DDRSS model's MSMC2DDR bridge: inline ECC errors
  * (injected the way TI U-Boot's `ddr ecc_err` does), the bridge's opcode,
- * EDC and AXI timeout events and the global error lines (through the
+ * EDC errors (their logs and the write itself) and AXI timeout events
+ * and the global error lines (through the
  * model's test inputs), the performance counters' other selections, which
  * DDRSS serves an address with several active, the ECC cache's last line,
  * SDRAM_3QT and the index clamp, the LPSC reset of DDR2 and DDR3, the
@@ -308,8 +309,80 @@ static void test_edc(void)
 }
 
 /*
+ * TRM 8.2.3.1.7: the write whose data had an EDC error still goes to the
+ * SDRAM: corrected for a 1-bit error, "as a normal write" corrupting the
+ * SDRAM for a 2-bit one, with no write error status. The test input's
+ * write carries the quantum's data already there; a 2-bit error flips the
+ * input's bit position and the next bit of the 256-bit quantum.
+ */
+static void test_edc_write(void)
+{
+    QTestState *qts = start();
+    const uint64_t a = 0x00300020;          /* a 256-bit quantum */
+    const uint64_t pat = 0x0123456789abcdefULL;
+
+    for (int k = 0; k < 4; k++) {
+        qtest_writeq(qts, DDR + a + 8 * k, pat + k);
+    }
+    qtest_writel(qts, SS(0) + PERF_CNT_SEL, 0);     /* all four: writes */
+    g_assert_cmphex(qtest_readl(qts, SS(0) + PERF_CNT(1)), ==, 0);
+
+    /* 1-bit: "corrected and written to the SDRAM": one write, data intact */
+    input(qts, "test-edc-err", 0x005ull << 48 | 0x333ull << 36 | (a + 8));
+    g_assert_cmphex(qtest_readl(qts, SS(0) + PERF_CNT(1)), ==, 1);
+    for (int k = 0; k < 4; k++) {
+        g_assert_cmphex(qtest_readq(qts, DDR + a + 8 * k), ==, pat + k);
+    }
+    g_assert_cmphex(qtest_readl(qts, SS(0) + V2A_INT_RAW), ==, 0);
+
+    /* 2-bit: the write is done as is, bits 63 and 64 of the quantum */
+    input(qts, "test-edc-err", 1ull << 59 | 0x03full << 48 |
+          0x444ull << 36 | (a + 0x1f));
+    g_assert_cmphex(qtest_readl(qts, SS(0) + PERF_CNT(1)), ==, 2);
+    g_assert_cmphex(qtest_readq(qts, DDR + a), ==, pat ^ (1ull << 63));
+    g_assert_cmphex(qtest_readq(qts, DDR + a + 8), ==, (pat + 1) ^ 1);
+    g_assert_cmphex(qtest_readq(qts, DDR + a + 16), ==, pat + 2);
+    g_assert_cmphex(qtest_readq(qts, DDR + a + 24), ==, pat + 3);
+    g_assert_cmphex(qtest_readl(qts, SS(0) + V2A_2B_ERR_LOG2), ==, a >> 5);
+    /* no error status: no bridge event, the neighbours untouched */
+    g_assert_cmphex(qtest_readl(qts, SS(0) + V2A_INT_RAW), ==, 0);
+    g_assert_cmphex(qtest_readq(qts, DDR + a - 8), ==, 0);
+    g_assert_cmphex(qtest_readq(qts, DDR + a + 32), ==, 0);
+
+    /*
+     * Under inline ECC the bridge computes the ECC of the data it writes:
+     * a quantum with a pending 1-bit ECC error, overwritten by a 2-bit
+     * EDC write, reads back corrupted but with no ECC error.
+     */
+    qtest_writel(qts, SS(0) + ECC_R0_STR, 0);
+    qtest_writel(qts, SS(0) + ECC_R0_END, 0x0fff);
+    qtest_writel(qts, SS(0) + ECC_CTRL, 0x13);
+    qtest_writel(qts, SS(0) + ECC_CTRL, 0x17);
+    ecc_inject(qts, DDR + a + 16, 1ull << 3);
+    input(qts, "test-edc-err", 1ull << 59 | 0x0ffull << 48 | a);
+    g_assert_cmphex(qtest_readq(qts, DDR + a), ==, pat ^ (1ull << 63) ^ 1);
+    g_assert_cmphex(qtest_readq(qts, DDR + a + 16), ==, (pat + 2) ^ (1 << 3));
+    g_assert_cmphex(qtest_readq(qts, DDR + a + 24), ==,
+                    (pat + 3) ^ (1ull << 63));
+    g_assert_cmphex(qtest_readl(qts, SS(0) + ECC_1B_ERR_CNT), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, SS(0) + V2A_INT_RAW), ==, 0);
+    /* the injecting CPU write and this one */
+    g_assert_cmphex(qtest_readl(qts, SS(0) + PERF_CNT(1)), ==, 4);
+
+    /* DDRSS1 serves no address with DDRSS0 alone active: nothing written */
+    input(qts, "test-edc-err", 1ull << 60 | 1ull << 59 | a);
+    g_assert_cmphex(qtest_readl(qts, SS(1) + V2A_2B_ERR_LOG2), ==, a >> 5);
+    g_assert_cmphex(qtest_readq(qts, DDR + a + 8), ==, (pat + 1) ^ 1);
+    g_assert_cmphex(qtest_readl(qts, SS(0) + PERF_CNT(1)), ==, 4);
+    qtest_quit(qts);
+}
+
+/*
  * TRM 8.2.3.1.8: the AXI interface hangs: TOERR, error responses; the
  * timeout mode lasts after the hang, until BUS_TIMER = 0 or a DDRSS reset.
+ * The counter runs from the first command that cannot go and expires
+ * BUS_TIMER x 16 DDR clocks later (1066 MHz in the model: BUS_TIMER 1000h
+ * is 65536 cycles, 61478 ns; the reset value FFFFFFh 251815609 ns).
  */
 static void test_axi_timeout(void)
 {
@@ -317,9 +390,32 @@ static void test_axi_timeout(void)
 
     qtest_writel(qts, DDR + 0x1000, 0xcafe0001);
     qtest_writel(qts, SS(0) + V2A_INT_SET, TOERR);
+    /* the reset value; no count while no command is pending */
+    g_assert_cmphex(qtest_readl(qts, SS(0) + V2A_BUS_TO), ==, 0xffffff);
     input(qts, "test-axi-hang", 1);
+    qtest_clock_step(qts, 300000000);
     g_assert_cmphex(qtest_readl(qts, SS(0) + V2A_INT_RAW), ==, 0);
+    /* a read cannot go: no timeout within 251815609 ns */
     g_assert_cmphex(qtest_readl(qts, DDR + 0x1000), ==, 0);
+    qtest_clock_step(qts, 251815608);
+    g_assert_cmphex(qtest_readl(qts, SS(0) + V2A_INT_RAW), ==, 0);
+    g_assert_false(qtest_get_irq(qts, SPI_V2A_ERR0));
+    /* the interface works again first: the command goes, no timeout */
+    input(qts, "test-axi-hang", 0);
+    qtest_clock_step(qts, 300000000);
+    g_assert_cmphex(qtest_readl(qts, SS(0) + V2A_INT_RAW), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, DDR + 0x1000), ==, 0xcafe0001);
+
+    /* BUS_TIMER 1000h: TOERR at 61478 ns, a second access moves nothing */
+    qtest_writel(qts, SS(0) + V2A_BUS_TO, 0x1000);
+    input(qts, "test-axi-hang", 1);
+    g_assert_cmphex(qtest_readl(qts, DDR + 0x1000), ==, 0);
+    qtest_clock_step(qts, 30000);
+    g_assert_cmphex(qtest_readl(qts, DDR + 0x1000), ==, 0);
+    qtest_clock_step(qts, 31477);
+    g_assert_cmphex(qtest_readl(qts, SS(0) + V2A_INT_RAW), ==, 0);
+    g_assert_false(qtest_get_irq(qts, SPI_V2A_ERR0));
+    qtest_clock_step(qts, 1);
     g_assert_cmphex(qtest_readl(qts, SS(0) + V2A_INT_RAW), ==, TOERR);
     g_assert_true(qtest_get_irq(qts, SPI_V2A_ERR0));
     /* the interface works again: still "terminates any new commands" */
@@ -339,6 +435,8 @@ static void test_axi_timeout(void)
     qtest_writel(qts, PSC0 + 0x120, 1);
     input(qts, "test-axi-hang", 1);
     qtest_readl(qts, DDR + 0x1000);
+    qtest_clock_step(qts, 3842);             /* 100h x 16 cycles: 3842 ns */
+    g_assert_cmphex(qtest_readl(qts, SS(0) + V2A_INT_RAW), ==, TOERR);
     input(qts, "test-axi-hang", 0);
     g_assert_cmphex(qtest_readl(qts, DDR + 0x1000), ==, 0);
     qtest_writel(qts, PSC0 + 0xa00 + 4 * 15, 0);
@@ -909,6 +1007,7 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-ddrss-bridge/ecc", test_ecc);
     qtest_add_func("/j784s4-ddrss-bridge/opcode", test_opcode);
     qtest_add_func("/j784s4-ddrss-bridge/edc", test_edc);
+    qtest_add_func("/j784s4-ddrss-bridge/edc-write", test_edc_write);
     qtest_add_func("/j784s4-ddrss-bridge/axi-timeout", test_axi_timeout);
     qtest_add_func("/j784s4-ddrss-bridge/global-err", test_global_err);
     qtest_add_func("/j784s4-ddrss-bridge/multi-ddr", test_multi_ddr);

@@ -14,7 +14,10 @@
  * number) and the flow id set to "rx-flow". When the UDMAP has no free
  * descriptor (TI_K3_PSIL_NO_DESC) the packet is refused, and taken again
  * after the UDMAP's space callback (it kicks its threads). An RX teardown
- * request is answered at once with a teardown packet. Example:
+ * request is answered at once with a teardown packet. A packet sent to
+ * destination thread "drop-tx-thread" (0: none) goes back with the PSI-L
+ * drop signal set, as a peripheral that drops a packet it has started
+ * (TRM 10.2.3.2.4.1). Example:
  *   -device ti-k3-psil-echo,udmap=/machine/soc/main-udmap,tx-thread=0xca80,
  *           tx-count=8,rx-thread=0x4a80
  * Its default threads (TX 0xca80-0xca87, RX 0x4a80) are ones TI's
@@ -47,6 +50,7 @@ struct TIK3PsilEchoState {
     uint32_t tx_count;
     uint32_t rx_thread;
     uint32_t rx_flow;
+    uint32_t drop_tx_thread;
 };
 
 static bool echo_receive(void *opaque, uint32_t thread,
@@ -63,6 +67,23 @@ static bool echo_receive(void *opaque, uint32_t thread,
     rx = *pkt;
     rx.src_tag = thread - s->tx_thread + 1;
     rx.flow_id = s->rx_flow;
+    rx.drop = s->drop_tx_thread && thread == s->drop_tx_thread;
+    if (ti_k3_udmap_psil_peer_mode(s->udmap, s->rx_thread) == 1) {
+        /*
+         * A TR-mode rchan on the Rx thread takes the data as a stream
+         * (third-party channel, TRM 10.2.3.2.5); a packet partly taken
+         * when the rchan runs out of descriptors is not resumed (the
+         * device sends whole packets only; tests give enough).
+         */
+        uint32_t taken = 0;
+
+        st = ti_k3_udmap_psil_send_tr_drop(s->udmap, s->rx_thread,
+                                           rx.data, rx.len, &taken,
+                                           rx.tr_mode ? rx.eop : true,
+                                           false, rx.drop);
+        trace_ti_k3_psil_echo("echo tr", thread, st);
+        return st != TI_K3_PSIL_NO_DESC || taken;
+    }
     st = ti_k3_udmap_psil_send(s->udmap, s->rx_thread, &rx);
     trace_ti_k3_psil_echo("echo", thread, st);
     return st != TI_K3_PSIL_NO_DESC;
@@ -138,6 +159,8 @@ static const Property ti_k3_psil_echo_props[] = {
     DEFINE_PROP_UINT32("rx-thread", TIK3PsilEchoState, rx_thread, 0x4a80),
     DEFINE_PROP_UINT32("rx-flow", TIK3PsilEchoState, rx_flow,
                        TI_K3_PSIL_FLOW_NONE),
+    DEFINE_PROP_UINT32("drop-tx-thread", TIK3PsilEchoState, drop_tx_thread,
+                       0),
 };
 
 /*

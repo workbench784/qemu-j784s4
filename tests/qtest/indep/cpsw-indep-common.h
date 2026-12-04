@@ -112,6 +112,7 @@
 #define   NU_CTL_S_CN_SWITCH    (1u << 0)
 #define   NU_CTL_VLAN_AWARE     (1u << 1)
 #define   NU_CTL_P0_ENABLE      (1u << 2)
+#define   NU_CTL_P0_RX_PAD      (1u << 14)
 #define   NU_CTL_P0_TX_CRC_REMOVE (1u << 13)
 #define NU_EM_CONTROL       0x010
 #define NU_STAT_PORT_EN     0x014

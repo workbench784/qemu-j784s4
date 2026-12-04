@@ -475,6 +475,8 @@ static void test_rti_warm_reset(void)
 #define TCLR_CE             (1u << 6)
 #define TCLR_TRG(n)         ((n) << 10)
 #define TICK_NS(k)          (((k) * 1000000000ULL + HZ - 1) / HZ)
+#define CLK_NS              TICK_NS(1)          /* one functional clock */
+#define TCLR_PRE_PS4        ((1u << 5) | (1u << 2))  /* PRE, PTV 1: PS 4 */
 
 /* the virtual time now (qtest has no clock read: step 1 ns) */
 static int64_t clock_now(QTestState *qts)
@@ -515,10 +517,17 @@ static void test_dmtimer_pwm_pulse(void)
     g_assert_cmpuint(qtest_get_irq_raises(qts, 0) - base, ==, 0);
     step_to(qts, t0, TICK_NS(1));
     g_assert_cmpuint(qtest_get_irq_raises(qts, 0) - base, ==, 1);
+    /* the pulse lasts one prescaler period: here one functional clock */
+    g_assert_true(qtest_get_irq(qts, 0));
+    step_to(qts, t0, TICK_NS(1) + CLK_NS - 1);
+    g_assert_true(qtest_get_irq(qts, 0));
+    step_to(qts, t0, TICK_NS(1) + CLK_NS);
     g_assert_false(qtest_get_irq(qts, 0));
     step_to(qts, t0, TICK_NS(961) - 1);
     g_assert_cmpuint(qtest_get_irq_raises(qts, 0) - base, ==, 5);
     step_to(qts, t0, TICK_NS(961));
+    g_assert_true(qtest_get_irq(qts, 0));
+    step_to(qts, t0, TICK_NS(961) + CLK_NS);
     g_assert_cmpuint(qtest_get_irq_raises(qts, 0) - base, ==, 6);
     g_assert_false(qtest_get_irq(qts, 0));
 
@@ -533,6 +542,8 @@ static void test_dmtimer_pwm_pulse(void)
     step_to(qts, t0, TICK_NS(97));
     g_assert_cmpuint(qtest_get_irq_raises(qts, 0) - base, ==, 2);
     step_to(qts, t0, TICK_NS(193));
+    g_assert_true(qtest_get_irq(qts, 0));
+    step_to(qts, t0, TICK_NS(193) + CLK_NS);
     g_assert_cmpuint(qtest_get_irq_raises(qts, 0) - base, ==, 3);
     g_assert_false(qtest_get_irq(qts, 0));
     /* stopped: no more pulses */
@@ -540,6 +551,64 @@ static void test_dmtimer_pwm_pulse(void)
     base = qtest_get_irq_raises(qts, 0);
     qtest_clock_step(qts, 50 * US);
     g_assert_cmpuint(qtest_get_irq_raises(qts, 0) - base, ==, 0);
+    qtest_quit(qts);
+}
+
+/*
+ * TRM 12.9.3.3.5 and 12.9.3.3.7: a PT 0 pulse lasts one prescaler period
+ * on an overflow ("prescaler duration": PS functional clocks) and one
+ * functional clock on a match ("timer clock duration"). TIMER2 on
+ * TIMER_IO0 with PS 4.
+ */
+static void test_dmtimer_pulse_width(void)
+{
+    QTestState *qts = qtest_init("-machine j784s4-evm");
+    const int64_t ps4_ns = (4 * 1000000000ULL + HZ - 1) / HZ;   /* 209 */
+    int64_t t0;
+
+    qtest_irq_intercept_out_named(qts, "/machine/soc", "timer-io-out");
+    unlock(qts, CTRL_MMR0, 1);
+    qtest_writel(qts, TIMERIO_CTRL(0), 2);      /* OUT_SEL: TIMER2 */
+
+    /* overflow at the first PS 4 tick (209 ns): high for 4 clocks */
+    wr(qts, TIMER2, TLDR, 0xffffff00);
+    wr(qts, TIMER2, TCRR, 0xfffffffe);
+    t0 = clock_now(qts);
+    wr(qts, TIMER2, TCLR, TCLR_PRE_PS4 | TCLR_TRG(1) | TCLR_AR | TCLR_ST);
+    step_to(qts, t0, ps4_ns - 1);
+    g_assert_false(qtest_get_irq(qts, 0));
+    step_to(qts, t0, ps4_ns);
+    g_assert_true(qtest_get_irq(qts, 0));
+    step_to(qts, t0, 2 * ps4_ns - 1);
+    g_assert_true(qtest_get_irq(qts, 0));
+    step_to(qts, t0, 2 * ps4_ns);
+    g_assert_false(qtest_get_irq(qts, 0));
+
+    /* match at the second PS 4 tick (417 ns): high for one clock */
+    wr(qts, TIMER2, TCLR, 0);
+    wr(qts, TIMER2, TCRR, 0xfffffff0);
+    wr(qts, TIMER2, TMAR, 0xfffffff2);
+    t0 = clock_now(qts);
+    wr(qts, TIMER2, TCLR, TCLR_PRE_PS4 | TCLR_TRG(2) | TCLR_CE |
+       TCLR_AR | TCLR_ST);
+    step_to(qts, t0, TICK_NS(8) - 1);           /* 2 x PS 4 = 8 clocks */
+    g_assert_false(qtest_get_irq(qts, 0));
+    step_to(qts, t0, TICK_NS(8));
+    g_assert_true(qtest_get_irq(qts, 0));
+    step_to(qts, t0, TICK_NS(8) + CLK_NS - 1);
+    g_assert_true(qtest_get_irq(qts, 0));
+    step_to(qts, t0, TICK_NS(8) + CLK_NS);
+    g_assert_false(qtest_get_irq(qts, 0));
+
+    /* stopped during a pulse: the line back at SCPWM (0) at once */
+    wr(qts, TIMER2, TCLR, 0);
+    wr(qts, TIMER2, TCRR, 0xfffffffe);
+    t0 = clock_now(qts);
+    wr(qts, TIMER2, TCLR, TCLR_PRE_PS4 | TCLR_TRG(1) | TCLR_AR | TCLR_ST);
+    step_to(qts, t0, ps4_ns);
+    g_assert_true(qtest_get_irq(qts, 0));
+    wr(qts, TIMER2, TCLR, TCLR_PRE_PS4 | TCLR_TRG(1) | TCLR_AR);
+    g_assert_false(qtest_get_irq(qts, 0));
     qtest_quit(qts);
 }
 
@@ -565,5 +634,7 @@ int main(int argc, char **argv)
                    test_rti_warm_reset);
     qtest_add_func("/j784s4-timer-behav/dmtimer/pwm-pulse",
                    test_dmtimer_pwm_pulse);
+    qtest_add_func("/j784s4-timer-behav/dmtimer/pulse-width",
+                   test_dmtimer_pulse_width);
     return g_test_run();
 }

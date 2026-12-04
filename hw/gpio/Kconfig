@@ -31,6 +31,14 @@ config TCA6424
     bool
     depends on I2C
 
+config MC33978
+    bool
+    depends on SSI
+
+config MC33972
+    bool
+    depends on SSI
+
 config TCA6416
     bool
     depends on I2C

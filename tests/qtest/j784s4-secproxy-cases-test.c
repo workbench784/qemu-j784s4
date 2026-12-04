@@ -1,7 +1,11 @@
 /*
  * QTest for the J784S4 main secure proxy (NAVSS0_SEC_PROXY_0,
  * hw/misc/ti-sec-proxy.c): two producers on one target queue and a
- * THREAD_CTL rewrite with messages in flight.
+ * THREAD_CTL rewrite with messages in flight, and the inbound count
+ * saturating at 255, and the target write burst of a message whose queue
+ * no proxy thread reads into the main ring accelerator's ring, and the
+ * target read burst that pops it for an inbound thread (a bus error on
+ * it too).
  *
  * TRM SPRUJ52E 10.2.6.1.1 (several producers, one consumer per queue),
  * 10.2.6.2.2.1 (credits), 10.2.6.2.2.2 (the private word names the
@@ -231,6 +235,179 @@ static void test_ctl_rewrite_in_flight(void)
     qtest_quit(qts);
 }
 
+/*
+ * The count saturates (TRM 10.2.6.2.2.1: "The credit count saturates at
+ * 255, so if there can be more messages in the system for that proxy
+ * thread than 255 then multiple proxy threads should be used, or the
+ * count can become mismatched after a saturate"): threads 300 (200
+ * credits) and 301 (100) send 300 messages to thread 11. Its CUR_CNT
+ * stops at 255; after 255 reads it is 0 and a read gets the empty
+ * message although 45 are still queued; one more message makes the count
+ * 1 and the read then gets the oldest queued one, 301's 56th.
+ */
+static void test_count_saturates(void)
+{
+    QTestState *qts = start();
+    unsigned i;
+
+    consumer(qts);
+    producer(qts, PA, 200);
+    producer(qts, PB, 100);
+    for (i = 0; i < 200; i++) {
+        send_msg(qts, PA, 0x1000000 + 0x100 * i);
+    }
+    for (i = 0; i < 100; i++) {
+        send_msg(qts, PB, 0x2000000 + 0x100 * i);
+    }
+    g_assert_cmpuint(cur(qts, PA), ==, 0);
+    g_assert_cmpuint(cur(qts, PB), ==, 0);
+    g_assert_cmpuint(cur(qts, RX), ==, 255);
+    g_assert_cmphex(qtest_readl(qts, STATUS(RX)) & ST_ERROR, ==, 0);
+
+    for (i = 0; i < 200; i++) {
+        take_msg(qts, PA, 0x1000000 + 0x100 * i);
+    }
+    for (i = 0; i < 55; i++) {
+        take_msg(qts, PB, 0x2000000 + 0x100 * i);
+    }
+    g_assert_cmpuint(cur(qts, RX), ==, 0);
+    g_assert_cmpuint(cur(qts, PA), ==, 200);
+    g_assert_cmpuint(cur(qts, PB), ==, 55);
+    /* mismatched: 45 queued, the count 0, the read empty */
+    for (i = 0; i < 16; i++) {
+        g_assert_cmphex(qtest_readl(qts, DATA(RX, i)), ==, 0);
+    }
+    g_assert_cmpuint(cur(qts, RX), ==, 0);
+    g_assert_cmpuint(cur(qts, PB), ==, 55);
+
+    send_msg(qts, PA, 0x3000000);
+    g_assert_cmpuint(cur(qts, PA), ==, 199);
+    g_assert_cmpuint(cur(qts, RX), ==, 1);
+    take_msg(qts, PB, 0x2000000 + 0x100 * 55);
+    g_assert_cmpuint(cur(qts, RX), ==, 0);
+    g_assert_cmpuint(cur(qts, PB), ==, 56);
+    g_assert_cmphex(qtest_readl(qts, STATUS(RX)) & ST_ERROR, ==, 0);
+    qtest_quit(qts);
+}
+
+/*
+ * The target write burst (TRM SPRUJ52E 10.2.6.2.1.1 eq. 17, 10.2.6.2.2.2):
+ * thread 300 sends on QUEUE, which thread 11 (its THREAD_DST) does not
+ * read. SCFG TARGET resets to 0x38300000, ring 768 of NAVSS0_RINGACC0's
+ * FIFOS (0x38000000), so the 64-byte burst at TARGET + QUEUE * 4 KB +
+ * 0x3C0 is one push to ring 768 + QUEUE (message mode, 64-byte
+ * elements): its element in ring memory is the private word (SRC_THR 300)
+ * and words 1..15; the sender's credit is taken and stays taken (nobody
+ * read the message), thread 11 gets nothing.
+ */
+#define RA_CFG(r)       (0x31080000ULL + 0x100ULL * (r))
+#define RA_RT(r)        (0x3c000000ULL + 0x1000ULL * (r))
+#define RING            (768 + QUEUE)
+#define RING_MEM        0x90000000ULL
+
+static void test_target_write_burst(void)
+{
+    QTestState *qts = start();
+    g_assert_cmphex(qtest_readl(qts, SCFG + 0x8), ==, 0x38300000);
+    qtest_writel(qts, RA_CFG(RING) + 0x40, (uint32_t)RING_MEM);
+    qtest_writel(qts, RA_CFG(RING) + 0x44, 0);
+    /* QMODE 1 (message), ELSIZE 4 (4 << 4 = 64 bytes), 4 elements */
+    qtest_writel(qts, RA_CFG(RING) + 0x48, (1u << 30) | (4u << 24) | 4);
+    g_assert_cmpuint(qtest_readl(qts, RA_RT(RING) + 0x18), ==, 0);
+
+    g_assert_cmphex(qtest_readl(qts, STATUS(PA)), ==, 0);
+    tifs_writel(qts, CTL(PA), CTL_MAX(2) | QUEUE);
+    tifs_writel(qts, DST(PA), RX);
+    g_assert_cmpuint(cur(qts, PA), ==, 2);
+    g_assert_cmphex(qtest_readl(qts, CTL(RX)) & 0xffff, !=, QUEUE);
+    g_assert_cmpuint(cur(qts, RX), ==, 0);
+
+    send_msg(qts, PA, 0x5100);
+    g_assert_cmpuint(qtest_readl(qts, RA_RT(RING) + 0x18), ==, 1);
+    g_assert_cmphex(qtest_readl(qts, RING_MEM) & 0x3ff, ==, PA);
+    for (int w = 1; w <= 15; w++) {
+        g_assert_cmphex(qtest_readl(qts, RING_MEM + 4 * w), ==, 0x5100 + w - 1);
+    }
+    g_assert_cmpuint(cur(qts, PA), ==, 1);
+    g_assert_cmpuint(cur(qts, RX), ==, 0);
+
+    send_msg(qts, PA, 0x5200);
+    g_assert_cmpuint(qtest_readl(qts, RA_RT(RING) + 0x18), ==, 2);
+    g_assert_cmpuint(cur(qts, PA), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, STATUS(PA)) & ST_ERROR, ==, 0);
+    qtest_quit(qts);
+}
+
+/*
+ * The target read burst (TRM SPRUJ52E 10.2.6.2.1.1 eq. 18, 10.2.6.2.2.1-2,
+ * 10.2.6.2.6.2): after two write bursts into ring 768 + QUEUE, thread 11
+ * is set to read QUEUE. Its count is the ring's two messages; its first
+ * read pops the oldest (RT OCC 2 -> 1), the private word names thread 300
+ * and the words are the message sent; reading it gives 300 its credit
+ * back. The second likewise; then the count and the ring are 0 and a
+ * read gets the empty message.
+ */
+static void ring_msg(QTestState *qts, uint64_t mem)
+{
+    qtest_writel(qts, RA_CFG(RING) + 0x40, (uint32_t)mem);
+    qtest_writel(qts, RA_CFG(RING) + 0x44, (uint32_t)(mem >> 32));
+    qtest_writel(qts, RA_CFG(RING) + 0x48, (1u << 30) | (4u << 24) | 4);
+    tifs_writel(qts, CTL(PA), CTL_MAX(2) | QUEUE);
+    tifs_writel(qts, DST(PA), RX);
+    send_msg(qts, PA, 0x5100);
+    send_msg(qts, PA, 0x5200);
+    g_assert_cmpuint(qtest_readl(qts, RA_RT(RING) + 0x18), ==, 2);
+    g_assert_cmpuint(cur(qts, PA), ==, 0);
+    g_assert_cmpuint(cur(qts, RX), ==, 0);
+    /* thread 11 reads QUEUE now */
+    tifs_writel(qts, CTL(RX), (qtest_readl(qts, CTL(RX)) & ~0xffffu) | QUEUE);
+    g_assert_cmpuint(cur(qts, RX), ==, 2);
+}
+
+static void test_target_read_burst(void)
+{
+    QTestState *qts = start();
+
+    ring_msg(qts, RING_MEM);
+    take_msg(qts, PA, 0x5100);
+    g_assert_cmpuint(qtest_readl(qts, RA_RT(RING) + 0x18), ==, 1);
+    g_assert_cmpuint(cur(qts, PA), ==, 1);
+    g_assert_cmpuint(cur(qts, RX), ==, 1);
+    take_msg(qts, PA, 0x5200);
+    g_assert_cmpuint(qtest_readl(qts, RA_RT(RING) + 0x18), ==, 0);
+    g_assert_cmpuint(cur(qts, PA), ==, 2);
+    g_assert_cmpuint(cur(qts, RX), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, DATA(RX, 1)), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, STATUS(RX)) & ST_ERROR, ==, 0);
+    qtest_quit(qts);
+}
+
+/*
+ * A bus error on the target read burst (TRM SPRUJ52E 10.2.6.2.12): the
+ * ring's base is an address nothing decodes, so the read burst's data is
+ * corrupt, 0s in the model: the private word's SRC_THR reads 0, the
+ * credit goes to thread 0 and thread 300's credit is lost. The ring
+ * accelerator logs the pop's bus error (TRM 10.2.4.2.4).
+ */
+#define RA_GCFG         0x31160000ULL
+#define NOWHERE         0xfff000000000ULL
+
+static void test_target_read_bus_error(void)
+{
+    QTestState *qts = start();
+
+    ring_msg(qts, NOWHERE);
+    qtest_readl(qts, RA_GCFG + 0x44);       /* the pushes' log read out */
+    for (int w = 0; w <= 15; w++) {
+        g_assert_cmphex(qtest_readl(qts, DATA(RX, w)), ==, 0);
+    }
+    g_assert_cmpuint(qtest_readl(qts, RA_RT(RING) + 0x18), ==, 1);
+    g_assert_cmphex(qtest_readl(qts, RA_GCFG + 0x44), ==, RING);
+    g_assert_cmpuint(cur(qts, PA), ==, 0);
+    g_assert_cmpuint(cur(qts, RX), ==, 1);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -238,5 +415,13 @@ int main(int argc, char **argv)
                    test_two_producers);
     qtest_add_func("/j784s4-secproxy-cases/ctl-rewrite-in-flight",
                    test_ctl_rewrite_in_flight);
+    qtest_add_func("/j784s4-secproxy-cases/count-saturates",
+                   test_count_saturates);
+    qtest_add_func("/j784s4-secproxy-cases/target-write-burst",
+                   test_target_write_burst);
+    qtest_add_func("/j784s4-secproxy-cases/target-read-burst",
+                   test_target_read_burst);
+    qtest_add_func("/j784s4-secproxy-cases/target-read-bus-error",
+                   test_target_read_bus_error);
     return g_test_run();
 }

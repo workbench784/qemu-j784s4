@@ -32,6 +32,14 @@ OBJECT_DECLARE_SIMPLE_TYPE(TIK3ClecState, TI_K3_CLEC)
 #define TI_K3_CLEC_C7X_CORES    4
 #define TI_K3_CLEC_C7X_EVTS     64
 #define TI_K3_CLEC_C7X_EVT      "c7x-evt"
+/*
+ * The DRU and A72 event outputs (TRM 9.2.2.2.1 note: EXT_EVTNUM 128 and
+ * up, RTMAP not looked at): GPIO out "dru-arm-evt" EXT_EVTNUM - 128
+ * pulses once per event sent.
+ */
+#define TI_K3_CLEC_EXT_EVT_BASE 128
+#define TI_K3_CLEC_EXT_EVTS     128
+#define TI_K3_CLEC_EXT_EVT      "dru-arm-evt"
 
 struct TIK3ClecState {
     SysBusDevice parent_obj;
@@ -53,6 +61,7 @@ struct TIK3ClecState {
     qemu_irq soc_irq[TI_K3_CLEC_SOC_OUTS];
     qemu_irq esm_irq[TI_K3_CLEC_ESM_OUTS];
     qemu_irq c7x_irq[TI_K3_CLEC_C7X_CORES * TI_K3_CLEC_C7X_EVTS];
+    qemu_irq ext_irq[TI_K3_CLEC_EXT_EVTS];
     bool updating, update_again;    /* re-entry (SoC out loops back in) */
     /* the SoC's word on a master without a security state (NULL: none) */
     bool (*secure_master)(MemTxAttrs attrs, hwaddr addr, bool write);

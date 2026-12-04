@@ -491,6 +491,74 @@ static void test_mbox_ack_refire(void)
 }
 
 /*
+ * workbook IRQ_STATUS_RAW_j: "writing 1 sets the bit for two cycles"
+ * to test interrupt generation, still subject to the enables; writing 0
+ * does nothing. The forced bit reads 1 and raises an enabled user's line
+ * at once, and is gone two module clock cycles (8 ns of virtual time)
+ * later, the line low again; a masked forced bit raises nothing.
+ */
+static void raw_pulse(int m, int k)
+{
+    QTestState *qts = qtest_init(MACHINE_ARGS);
+    uint64_t b = MBOX(m, k);
+
+    qtest_irq_intercept_out_named(qts, mbox_path(m, k), "sysbus-irq");
+    qtest_writel(qts, b + MB_IRQ_EN_SET(1), MB_NEWMSG(0));
+    g_assert_false(qtest_get_irq(qts, 1));
+
+    /* write 1: set, reported, the line up */
+    qtest_writel(qts, b + MB_IRQ_RAW(1), MB_NEWMSG(0));
+    g_assert_cmphex(qtest_readl(qts, b + MB_IRQ_RAW(1)) & MB_NEWMSG(0), ==,
+                    MB_NEWMSG(0));
+    g_assert_cmphex(qtest_readl(qts, b + MB_IRQ_CLR(1)), ==, MB_NEWMSG(0));
+    g_assert_true(qtest_get_irq(qts, 1));
+    g_assert_cmpuint(qtest_get_irq_raises(qts, 1), ==, 1);
+    /* other users untouched */
+    g_assert_cmphex(qtest_readl(qts, b + MB_IRQ_RAW(0)), ==, 0xaaaaaaaau);
+    /* one cycle in: still set */
+    qtest_clock_step(qts, 4);
+    g_assert_cmphex(qtest_readl(qts, b + MB_IRQ_RAW(1)) & MB_NEWMSG(0), ==,
+                    MB_NEWMSG(0));
+    g_assert_true(qtest_get_irq(qts, 1));
+    /* two cycles: gone, the line low */
+    qtest_clock_step(qts, 4);
+    g_assert_cmphex(qtest_readl(qts, b + MB_IRQ_RAW(1)), ==, 0xaaaaaaaau);
+    g_assert_cmphex(qtest_readl(qts, b + MB_IRQ_CLR(1)), ==, 0);
+    g_assert_false(qtest_get_irq(qts, 1));
+    g_assert_cmpuint(qtest_get_irq_raises(qts, 1), ==, 1);
+
+    /* write 0: no effect */
+    qtest_writel(qts, b + MB_IRQ_RAW(1), 0);
+    g_assert_cmphex(qtest_readl(qts, b + MB_IRQ_RAW(1)), ==, 0xaaaaaaaau);
+    g_assert_false(qtest_get_irq(qts, 1));
+
+    /* masked: the bit shows in RAW only, no interrupt, gone after 8 ns */
+    qtest_writel(qts, b + MB_IRQ_RAW(1), MB_NEWMSG(1));
+    g_assert_cmphex(qtest_readl(qts, b + MB_IRQ_RAW(1)), ==,
+                    0xaaaaaaaau | MB_NEWMSG(1));
+    g_assert_cmphex(qtest_readl(qts, b + MB_IRQ_CLR(1)), ==, 0);
+    g_assert_false(qtest_get_irq(qts, 1));
+    qtest_clock_step(qts, 8);
+    g_assert_cmphex(qtest_readl(qts, b + MB_IRQ_RAW(1)), ==, 0xaaaaaaaau);
+    g_assert_cmpuint(qtest_get_irq_raises(qts, 1), ==, 1);
+
+    /* a forced bit over a real pending event: the event stays */
+    qtest_writel(qts, b + MB_MESSAGE(0), 0x5);
+    g_assert_true(qtest_get_irq(qts, 1));
+    qtest_writel(qts, b + MB_IRQ_RAW(1), MB_NEWMSG(0));
+    qtest_clock_step(qts, 8);
+    g_assert_cmphex(qtest_readl(qts, b + MB_IRQ_CLR(1)), ==, MB_NEWMSG(0));
+    g_assert_true(qtest_get_irq(qts, 1));
+    qtest_quit(qts);
+}
+
+static void test_mbox_raw_pulse(void)
+{
+    raw_pulse(0, 9);
+    raw_pulse(1, 10);
+}
+
+/*
  * the mailboxes' reset, MODSS_RST from the
  * MAIN domain (Table 7-3, Table 5-28: MAIN_PSC_0's always-on LPSC): a MAIN
  * warm reset (SW_MAIN_WARMRST) empties the queues and clears the enables
@@ -695,6 +763,8 @@ int main(int argc, char **argv)
                    test_mbox_program_guide);
     qtest_add_func("/j784s4-ipc-intr-behav/mbox/ack-refire",
                    test_mbox_ack_refire);
+    qtest_add_func("/j784s4-ipc-intr-behav/mbox/raw-pulse",
+                   test_mbox_raw_pulse);
     qtest_add_func("/j784s4-ipc-intr-behav/mbox/main-reset",
                    test_mbox_main_reset);
     qtest_add_func("/j784s4-ipc-intr-behav/spinlock/all-locks",

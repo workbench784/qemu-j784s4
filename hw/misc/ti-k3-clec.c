@@ -29,7 +29,10 @@
  * SOC_EVENTS_IN n as event n) or on an ESR_j write (sent only with
  * MRR_j.ESE set, as above). An event is looked
  * up in its MRR (TRM 9.2.2.2.1): EXT_EVTNUM 128 and up goes to the DRU or
- * the A72s whatever RTMAP says (not lines here); below 128 RTMAP is the
+ * the A72s whatever RTMAP says, one pulse of GPIO out "dru-arm-evt"
+ * EXT_EVTNUM - 128 per event (the SoC leaves these lines unconnected:
+ * QEMU's DRU has no event trigger input and its Cortex-A72 no EVENTI;
+ * which number is which DRU or A72 input is TI-silent); below 128 RTMAP is the
  * destination: no bit set drops the event (its EDR flag), RTMAP bit 1
  * (TI's CSL_CLEC_RTMAP_SYS) sends it to SoC out EXT_EVTNUM, bits 5:2 are
  * the C7x cores: bit 2 + n sends C7X_EVTNUM on C7X_COREPAC(4 + n)_EVENT_OUT
@@ -48,7 +51,7 @@
  * the OR of its sources' levels (GPIO in "esm-src" k * 4 + i), whatever
  * the MRRs say. An MRR write that leaves IS_LVL set while the input is
  * high and the flag clear is an event at once, as after ECR. Not
- * modelled: the DRU and A72 EVENTI destinations, EXT_EVTNUM 64-127,
+ * modelled: what the DRU and A72 EVENTI receivers do, EXT_EVTNUM 64-127,
  * MRR AC_DRU (bit 22), stored with no behaviour,
  * the CLEC's internal events (TI gives them no number: "dropped event",
  * the "invalid event number" event of 9.2.2.2.1, the error events),
@@ -165,7 +168,13 @@ static void ti_k3_clec_to_c7x(TIK3ClecState *s, uint32_t mrr)
     unsigned rtmap = CLEC_MRR_RTMAP(mrr);
 
     if (CLEC_MRR_EXT(mrr) >= CLEC_EXT_DRU_ARM) {
-        return;                 /* TRM 9.2.2.2.1 note: RTMAP don't care */
+        /*
+         * TRM 9.2.2.2.1 note: RTMAP don't care, the event number only.
+         * HW-VERIFY(c7x): an event j with EXT_EVTNUM 128-255 is sent on the CLEC's DRU/A72 event output EXT_EVTNUM - 128, once per event (also while its EFR flag is still pending), whatever RTMAP holds (0 included: not dropped, no EDR flag); TI: TRM 9.2.2.2.1 says events "mapped to DRU and ARM" look only at the event number, RTMAP "don't care" for EXT_EVNUM 128 or higher, silent on which number reaches which DRU trigger or A72 EVENTI input; TI U-Boot's R5 SPL routes slots 512/513 (the A72 clusters' EVENTO) with EXT_EVTNUM 192/193; check: on an EVM after U-Boot, from a secure master read MRR_512 (0x7A001000, EXT 192) and EDR_16 (0x7800B040) after an A72 SEV: bit 0 clear and EFR_16 (0x7800A040) bit 0 set mean the model is right
+         */
+        qemu_irq_pulse(s->ext_irq[CLEC_MRR_EXT(mrr) -
+                                  TI_K3_CLEC_EXT_EVT_BASE]);
+        return;
     }
     for (unsigned n = 0; n < TI_K3_CLEC_C7X_CORES; n++) {
         if (rtmap & BIT(CLEC_RTMAP_C7X0 + n)) {
@@ -457,6 +466,8 @@ static void ti_k3_clec_init(Object *obj)
                              TI_K3_CLEC_ESM_OUTS);
     qdev_init_gpio_out_named(DEVICE(obj), s->c7x_irq, TI_K3_CLEC_C7X_EVT,
                              TI_K3_CLEC_C7X_CORES * TI_K3_CLEC_C7X_EVTS);
+    qdev_init_gpio_out_named(DEVICE(obj), s->ext_irq, TI_K3_CLEC_EXT_EVT,
+                             TI_K3_CLEC_EXT_EVTS);
 }
 
 static const VMStateDescription vmstate_ti_k3_clec = {

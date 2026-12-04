@@ -110,7 +110,8 @@ struct SDHCIState {
      * "inject-error" (QOM property, uint32, also settable at run time):
      * Error Interrupt Status bits the next command meets on the bus, as
      * a card or a line fault would cause them (bits 0-3 on the CMD line,
-     * 4-6 on the DAT lines, 8 the Auto CMD); cleared when used.
+     * 4-6 on the DAT lines, 8 the Auto CMD, with bits 17-20 choosing its
+     * AUTOCMD_ERR_STS bits 1-4, a timeout when none); cleared when used.
      */
     uint32_t inject_error;
     bool gap_paused;        /* stopped at a block gap, can be continued */

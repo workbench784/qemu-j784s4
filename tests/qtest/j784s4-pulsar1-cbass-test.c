@@ -30,6 +30,19 @@
  * ISC: defaults 214 and 216, R5FSS2's PBDG_WMST0 region 0 over the page
  * gives 0x77 to its write only.
  *
+ * /j784s4-pulsar1-cbass/isc-target: what the ISC's outgoing Priv-ID,
+ * secure and priv bits do at the targets of these cores' main-port
+ * writes. MCU MSRAM's firewall 1050 region 1 allows only Priv-ID 0x5A,
+ * non-secure user write; the CLEC refuses a non-secure write of an event
+ * whose MRR has S = 1 (TRM 9.2.2.2.3; MRR_1001 at reset). Two runs of
+ * the same programs: with R5FSS1's CPU0_WMST at its default (Priv-ID
+ * 0xD6, privileged) its MSRAM write is blocked (code 3, data abort), and
+ * with R5FSS2's CPU0_WMST default region NONSEC its MRR_1001 write is
+ * refused (data abort, MRR unchanged); then R5FSS1's default region
+ * Priv-ID 0x5A, NONSEC, NOPRIV 01b passes the firewall, and R5FSS2's
+ * region 0 over the MRR's page with SEC Ah makes the write secure: it
+ * lands.
+ *
  * The vCPUs run (TCG) with the tispl-mini firmware path so A72 CPU 0
  * waits in WFI, as j784s4-r5cores-test. Waits are bounded, 5 s each.
  */
@@ -271,6 +284,28 @@ static void put_prog(QTestState *qts, const R5 *r, uint32_t rd, uint32_t wr1,
     }
 }
 
+/*
+ * The data abort vector (0x10) branches to 0x80: [mark] = val; b .
+ * (ARM, after put_prog()).
+ */
+static void put_abort(QTestState *qts, const R5 *r, uint32_t mark,
+                      uint32_t val)
+{
+    static const uint32_t code[] = {
+        0xe59f4008,         /* 0x80 ldr r4, [pc, #8] -> 0x90 */
+        0xe59f5008,         /* 0x84 ldr r5, [pc, #8] -> 0x94 */
+        0xe5845000,         /* 0x88 str r5, [r4] */
+        0xeafffffe,         /* 0x8c b . */
+    };
+
+    qtest_writel(qts, r->soc + 0x10, 0xea00001a);       /* b 0x80 */
+    for (int i = 0; i < ARRAY_SIZE(code); i++) {
+        qtest_writel(qts, r->soc + 0x80 + 4 * i, code[i]);
+    }
+    qtest_writel(qts, r->soc + 0x90, mark);
+    qtest_writel(qts, r->soc + 0x94, val);
+}
+
 static QTestState *start(const char *args)
 {
     QTestState *qts = qtest_initf("-machine j784s4-evm,r5f=all,tispl=" FIT
@@ -421,6 +456,101 @@ static void test_mem_isc(void)
     qtest_quit(qts);
 }
 
+/* firewall 1050 (MCU_MSRAM_1MB0) region 1's slots, its logger */
+#define FWREG(id, r, w)     (0x45000000ULL + (id) * 0x400ULL + (r) * 0x20 + \
+                             (w) * 4)
+#define GLB_MCU             0x45b06000ULL
+#define GLB_HDR1            0x28
+#define MSRAM_BUF           0x41c10000ULL
+/* CLEC MRR_1001 (event 1001: no input wired), S = 1 at reset */
+#define CLEC_MRR_1001       (0x78001000ULL + 1001 * 0x10000ULL)
+#define MRR_RESET           0x81010000u
+#define MRR_VAL             0x81000500u /* S, IS_LVL, EXT 5, RTMAP 0 */
+
+/*
+ * One run: R5FSS1 core 0 writes the word at DDR_OUT + 0x40 to MCU MSRAM,
+ * R5FSS2 core 0 to CLEC MRR_1001; a data abort marks 0xA1 / 0xA2, a
+ * finished program 0x11 / 0x22. @isc: the ISC settings that let both
+ * pass; else the ones the targets refuse.
+ */
+static QTestState *target_run(bool isc)
+{
+    const uint64_t p1w = ISC_P1_MEM + 0x400, p2w = ISC_P1_MEM + 0x1400;
+    QTestState *qts = start("");
+
+    prepare(qts, &r5_p1);
+    prepare(qts, &r5_p2);
+    put_prog(qts, &r5_p1, DDR_OUT + 0x40, MSRAM_BUF + 4, DDR_OUT + 0x44,
+             DDR_OUT, 0x11);
+    put_abort(qts, &r5_p1, DDR_OUT, 0xa1);
+    put_prog(qts, &r5_p2, DDR_OUT + 0x40, CLEC_MRR_1001, DDR_OUT + 0x48,
+             DDR_OUT + 4, 0x22);
+    put_abort(qts, &r5_p2, DDR_OUT + 4, 0xa2);
+    qtest_writel(qts, DDR_OUT + 0x40, MRR_VAL);
+    qtest_writel(qts, MSRAM_BUF + 4, 0);
+
+    /* 1050 region 1: Priv-ID 0x5A, non-secure user write only */
+    qtest_writel(qts, FWREG(1050, 1, 1), 0x5a1000);
+    qtest_writel(qts, FWREG(1050, 1, 2), 0);
+    qtest_writel(qts, FWREG(1050, 1, 3), 0);
+    g_assert_cmphex(qtest_readl(qts, CLEC_MRR_1001), ==, MRR_RESET);
+
+    /* R5FSS2 CPU0_WMST default region: NONSEC (Priv-ID 0xD8 kept) */
+    qtest_writel(qts, p2w + ISC_DEF, 0x0010d800);
+    g_assert_cmphex(qtest_readl(qts, p2w + ISC_DEF), ==, 0x0010d84a);
+    if (isc) {
+        /* R5FSS1 default region: Priv-ID 0x5A, NONSEC, NOPRIV 01b */
+        qtest_writel(qts, p1w + ISC_DEF, 0x04105a00);
+        g_assert_cmphex(qtest_readl(qts, p1w + ISC_DEF), ==, 0x04105a4a);
+        /* R5FSS2 region 0 over the MRR's page: SEC Ah */
+        qtest_writel(qts, p2w + ISC_START_L, (uint32_t)CLEC_MRR_1001);
+        qtest_writel(qts, p2w + ISC_START_H, 0);
+        qtest_writel(qts, p2w + ISC_END_L, (uint32_t)CLEC_MRR_1001);
+        qtest_writel(qts, p2w + ISC_END_H, 0);
+        qtest_writel(qts, p2w, 0x000ad80a);
+        g_assert_cmphex(qtest_readl(qts, p2w), ==, 0x000ad80a);
+    }
+    release(qts, &r5_p1);
+    release(qts, &r5_p2);
+    return qts;
+}
+
+/*
+ * TRM 3.2.3.1 (Figure 3-3: PRIV_ID, SEC, NONSEC, NOPRIV of the outgoing
+ * transfer), 3.2.4.2.1 (firewall slots: Priv-ID, secure/non-secure,
+ * supervisor/user), 9.2.2.2.3 (CLEC: a non-secure access to an S = 1
+ * event's registers is a privilege error): the pulsar1_mem ISC's result
+ * reaches the target.
+ */
+static void test_isc_target(void)
+{
+    QTestState *qts = target_run(false);
+
+    /* Priv-ID 0xD6 (no slot): blocked, code 3, logged, data abort */
+    g_assert_true(poll_word(qts, DDR_OUT, 0xa1));
+    g_assert_cmphex(qtest_readl(qts, MSRAM_BUF + 4), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, DDR_OUT + 0x44), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, GLB_MCU + GLB_HDR1), ==, 3u << 16);
+    /* ROUTEID 2693 (0xA85), WRITE, PRIV, non-secure, PRIV_ID 0xD6 */
+    g_assert_cmphex(qtest_readl(qts, GLB_MCU + DATA2), ==, 0x0a8522d6);
+    /* NONSEC: the CLEC refuses the write, MRR_1001 unchanged */
+    g_assert_true(poll_word(qts, DDR_OUT + 4, 0xa2));
+    g_assert_cmphex(qtest_readl(qts, CLEC_MRR_1001), ==, MRR_RESET);
+    g_assert_cmphex(qtest_readl(qts, DDR_OUT + 0x48), ==, 0);
+    qtest_quit(qts);
+
+    qts = target_run(true);
+    /* Priv-ID 0x5A, non-secure, user: the slot passes it */
+    g_assert_true(poll_word(qts, DDR_OUT, 0x11));
+    g_assert_cmphex(qtest_readl(qts, MSRAM_BUF + 4), ==, MRR_VAL);
+    g_assert_cmphex(qtest_readl(qts, DDR_OUT + 0x44), ==, MRR_VAL);
+    /* SEC Ah over the page: a secure write, MRR_1001 takes it */
+    g_assert_true(poll_word(qts, DDR_OUT + 4, 0x22));
+    g_assert_cmphex(qtest_readl(qts, CLEC_MRR_1001), ==, MRR_VAL);
+    g_assert_cmphex(qtest_readl(qts, DDR_OUT + 0x48), ==, MRR_VAL);
+    qtest_quit(qts);
+}
+
 /* The line of the -d unimp log naming @at ends with @ids. */
 static void check_line(const char *text, uint64_t at, const char *who,
                        const char *ids)
@@ -492,5 +622,6 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-pulsar1-cbass/regs", test_regs);
     qtest_add_func("/j784s4-pulsar1-cbass/mem-isc", test_mem_isc);
     qtest_add_func("/j784s4-pulsar1-cbass/periph-isc", test_periph_isc);
+    qtest_add_func("/j784s4-pulsar1-cbass/isc-target", test_isc_target);
     return g_test_run();
 }

@@ -911,6 +911,41 @@ static void test_dma_2048(void)
     qtest_quit(q);
 }
 
+/*
+ * 12.10.3.2.12: MCRC_CTRL1 PWDN puts the module in power down, clearing it
+ * wakes the module up. Reading (the model's HW-VERIFY(safety) at
+ * mcrc_pwdn_set()): while powered down a PSA_SIGREG write is dropped and
+ * the timeout counter stands still; after the wake-up the patterns are
+ * compressed again and the counter runs on from where it stood.
+ */
+static void test_pwdn_wake(void)
+{
+    QTestState *q = start();
+
+    restart(q, 1, M_FULL);
+    counts(q, 2, 2, 1);
+    mw(q, CH(2) + WDTOPLD, 100);                  /* 51.2 us */
+    mode(q, 2, M_SEMI);                           /* counter loaded */
+    STEP_US(q, 30);
+    mw(q, MCRC_CTRL1, 1);
+    g_assert_cmphex(mr(q, MCRC_CTRL1), ==, 1);
+    pattern(q, 1, 1);
+    g_assert_cmphex(mrq(q, CH(1) + PSA), ==, 0);  /* not compressed */
+    g_assert_cmphex(mrq(q, CH(1) + RAW), ==, 0);  /* nor captured */
+    STEP_US(q, 100);
+    g_assert_cmphex(mr(q, MCRC_STATUS), ==, 0);   /* counter stood still */
+    mw(q, MCRC_CTRL1, 0);                         /* wake up */
+    g_assert_cmphex(mr(q, MCRC_CTRL1), ==, 0);
+    pattern(q, 1, 1);
+    g_assert_cmphex(mrq(q, CH(1) + PSA), ==, psa_ref(0, 1));
+    g_assert_cmphex(mrq(q, CH(1) + RAW), ==, 1);
+    STEP_US(q, 15);                               /* 45 us counted */
+    g_assert_cmphex(mr(q, MCRC_STATUS), ==, 0);
+    STEP_US(q, 10);                               /* 55 us: past 51.2 */
+    g_assert_cmphex(mr(q, MCRC_STATUS), ==, ST(2, TMO));
+    qtest_quit(q);
+}
+
 int main(int argc, char **argv)
 {
     static const struct { const char *path; void (*fn)(void); } t[] = {
@@ -928,6 +963,7 @@ int main(int argc, char **argv)
         { "crc-reg-rewrite", test_crc_reg_rewrite },
         { "raw-modes", test_raw_modes },
         { "psa-swre-held", test_psa_swre_held },
+        { "pwdn-wake", test_pwdn_wake },
         { "pcount-next-sector", test_pcount_next_sector },
         { "cursec-pass-kept", test_cursec_pass_kept },
         { "cursec-half-service", test_cursec_half_service },

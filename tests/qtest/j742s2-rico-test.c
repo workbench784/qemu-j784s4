@@ -263,9 +263,12 @@ static void test_power(void)
     g_assert_cmphex(rd8(qts, MAIN_I2C5, TPS62873, 0x04), ==, 0x00);
     g_assert_cmpint(qom_int(qts, CAMPWR, "microvolt"), ==, 750000);
     g_assert_cmpint(qom_int(qts, CAMPWR, "rated-current-ma"), ==, 15000);
+    /* DVS ramps at VRAMP 10b, 1.25 mV/us: 50 mV in 40 us */
     wr8(qts, MAIN_I2C5, TPS62873, 0x00, 0x50);
+    qtest_clock_step(qts, 100 * 1000);
     g_assert_cmpint(qom_int(qts, CAMPWR, "microvolt"), ==, 800000);
     wr8(qts, MAIN_I2C5, TPS62873, 0x00, 0x46);
+    qtest_clock_step(qts, 100 * 1000);
 
     /* P11 driven low: EN low, the output off, PG low on P20 */
     wr8(qts, MAIN_I2C5, TCA6424, 0x05, 0xfd);

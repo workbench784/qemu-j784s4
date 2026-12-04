@@ -54,6 +54,10 @@
  *    protocol: the mock-link comment below, docs/j784s4/blocks/c7x/model.md);
  *    migration blocked unless "mock-migrate" (QEMU's side migrates, the
  *    destination's cores as after the client left).
+ *  - the CLEC's events (GPIO in "clec-evt", MSMC_C7X_EVT_IN_0..5): each
+ *    event the CLEC sends the core is counted per event number
+ *    (read-only "clec-events", "clec-last-event", "clec-event-count[k]");
+ *    no C7x code runs to service it.
  *  - C71SS MMRs (MSMC1_CFGS0 at 0x68800000 + 16 MB k, the C71SS DRU at
  *    + 0x200000; workbook sheets 30-40). Every register of the workbook
  *    with its reset value; R/W bits stored, R and reserved bits keep
@@ -1956,11 +1960,43 @@ void ti_j784s4_c7x_set_dru_event(TIJ784S4C7xState *s,
     ti_k3_dru_set_event_route(&s->dru, fn, opaque);
 }
 
+/*
+ * An event from the CLEC (TRM SPRUJ52E 9.1: the C71x DSPs take their
+ * events from the CLEC; 9.2.2.2.1: the event is queued to each C7x port
+ * set in its bitmap, with its C7X_EVTNUM). No C7x code runs to take it:
+ * the core counts each event per number, as its interrupt controller's
+ * input would see it (a rising edge is one event).
+ */
+static void ti_c7x_clec_evt(void *opaque, int n, int level)
+{
+    TIJ784S4C7xState *s = opaque;
+
+    if (!level || n < 0 || n >= TI_J784S4_C7X_CLEC_EVTS) {
+        return;
+    }
+    s->clec_events++;
+    s->clec_last_evt = n;
+    s->clec_evt_count[n]++;
+}
+
 static void ti_j784s4_c7x_init(Object *obj)
 {
     TIJ784S4C7xState *s = TI_J784S4_C7X(obj);
 
     object_initialize_child(obj, "dru", &s->dru, TYPE_TI_K3_DRU);
+    qdev_init_gpio_in_named(DEVICE(obj), ti_c7x_clec_evt,
+                            TI_J784S4_C7X_CLEC_EVT,
+                            TI_J784S4_C7X_CLEC_EVTS);
+    object_property_add_uint32_ptr(obj, "clec-events", &s->clec_events,
+                                   OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(obj, "clec-last-event",
+                                   &s->clec_last_evt, OBJ_PROP_FLAG_READ);
+    for (int k = 0; k < TI_J784S4_C7X_CLEC_EVTS; k++) {
+        g_autofree char *name = g_strdup_printf("clec-event-count[%d]", k);
+
+        object_property_add_uint32_ptr(obj, name, &s->clec_evt_count[k],
+                                       OBJ_PROP_FLAG_READ);
+    }
 }
 
 static void ti_j784s4_c7x_realize(DeviceState *dev, Error **errp)
@@ -2032,6 +2068,9 @@ static void ti_j784s4_c7x_reset(DeviceState *dev)
         s->row_logged[i] = false;
     }
     s->msmc_irq_logged = false;
+    s->clec_events = 0;
+    s->clec_last_evt = 0;
+    memset(s->clec_evt_count, 0, sizeof(s->clec_evt_count));
 }
 
 static int ti_j784s4_c7x_post_load(void *opaque, int version_id)
@@ -2080,7 +2119,7 @@ static bool ti_c7x_v7_dru(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_ti_j784s4_c7x = {
     .name = TYPE_TI_J784S4_C7X,
-    .version_id = 8,
+    .version_id = 9,
     .minimum_version_id = 1,
     .pre_save = ti_j784s4_c7x_pre_save,
     .post_load = ti_j784s4_c7x_post_load,
@@ -2111,6 +2150,10 @@ static const VMStateDescription vmstate_ti_j784s4_c7x = {
         VMSTATE_UINT32_V(rs_linux_ept, TIJ784S4C7xState, 6),
         /* version 7's own DRU engine state: skipped (ti-k3-dru has it) */
         VMSTATE_UNUSED_BUFFER(ti_c7x_v7_dru, 0, C7X_V7_DRU_BYTES),
+        VMSTATE_UINT32_V(clec_events, TIJ784S4C7xState, 9),
+        VMSTATE_UINT32_V(clec_last_evt, TIJ784S4C7xState, 9),
+        VMSTATE_UINT32_ARRAY_V(clec_evt_count, TIJ784S4C7xState,
+                               TI_J784S4_C7X_CLEC_EVTS, 9),
         VMSTATE_END_OF_LIST()
     }
 };

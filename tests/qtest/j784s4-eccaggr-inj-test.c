@@ -37,6 +37,7 @@
 #define EP_ERR_STAT2    0x24
 #define CTRL_ENABLE     0x01
 #define CTRL_CHECK      0x02
+#define CTRL_RMW        0x04
 #define CTRL_FORCE_SEC  0x08
 #define CTRL_FORCE_DED  0x10
 #define CTRL_N_ROW      0x20
@@ -189,6 +190,51 @@ static void test_ecc_enable(void)
 }
 
 /*
+ * ENABLE_RMW (TRM 12.10.6.2.7.4.3 field table, 12.10.6.3.2 note): with
+ * read-modify-write disabled ECC detection and correction no longer work,
+ * and once it is enabled again the RAM must be rewritten to correct the
+ * ECC codes. The MCU MSRAM (64-bit rows): a 32-bit write with ENABLE_RMW
+ * 0 leaves its row without the ECC of its data, which no read reports
+ * while ENABLE_RMW is 0; with ENABLE_RMW 1 again a read reports it (DED,
+ * ECC_ERR_STAT2 the row) until the row is rewritten. A full 64-bit write
+ * with ENABLE_RMW 0 gives the row its ECC.
+ */
+static void test_enable_rmw(void)
+{
+    QTestState *qts = qtest_init(MACHINE);
+    uint64_t b = MSRAM_AGGR;
+
+    wr(qts, b + EA_DED_EN_SET, 1);
+    wr(qts, b + EA_SEC_EN_SET, 1);
+    svbus_write(qts, b, 0, EP_CTRL, CTRL_RESET & ~CTRL_RMW);
+    g_assert_cmphex(svbus_read(qts, b, 0, EP_CTRL), ==, 0x183);
+    wr(qts, MSRAM + 0x100, 0x22222222);         /* row 20h: partial */
+    qtest_writeq(qts, MSRAM + 0x200, 0x5555555566666666ULL);  /* row 40h */
+    /* detection off while ENABLE_RMW is 0 */
+    g_assert_cmphex(rd(qts, MSRAM + 0x100), ==, 0x22222222);
+    g_assert_cmphex(rd(qts, b + EA_DED_STATUS) & 1, ==, 0);
+    g_assert_cmphex(rd(qts, b + EA_SEC_STATUS) & 1, ==, 0);
+
+    svbus_write(qts, b, 0, EP_CTRL, CTRL_RESET);
+    g_assert_cmphex(qtest_readq(qts, MSRAM + 0x200), ==,
+                    0x5555555566666666ULL);
+    g_assert_cmphex(rd(qts, b + EA_DED_STATUS) & 1, ==, 0);
+    rd(qts, MSRAM + 0x104);                     /* the stale row */
+    g_assert_cmphex(rd(qts, b + EA_DED_STATUS) & 1, ==, 1);
+    g_assert_cmphex(rd(qts, b + EA_SEC_STATUS) & 1, ==, 0);
+    g_assert_cmphex(svbus_read(qts, b, 0, EP_ERR_STAT1) & 0xc, ==, 0x4);
+    g_assert_cmphex(svbus_read(qts, b, 0, EP_ERR_STAT2), ==, 0x20);
+    svbus_write(qts, b, 0, EP_ERR_STAT1, 3u << 10);     /* CLR_ECC_DED */
+    g_assert_cmphex(rd(qts, b + EA_DED_STATUS) & 1, ==, 0);
+    /* rewritten with read-modify-write on: good again */
+    wr(qts, MSRAM + 0x100, 0x33333333);
+    g_assert_cmphex(rd(qts, MSRAM + 0x100), ==, 0x33333333);
+    g_assert_cmphex(rd(qts, b + EA_DED_STATUS) & 1, ==, 0);
+    g_assert_cmphex(svbus_read(qts, b, 0, EP_ERR_STAT1) & 0xf, ==, 0);
+    qtest_quit(qts);
+}
+
+/*
  * 12.10.6.3.2, 12.10.6.2.7.4.3 field table): in write-through mode a
  * write to the armed row is an access that takes the error. With the
  * aggregators' "write-through" property on, the MCU MSRAM's FORCE_SEC
@@ -247,5 +293,6 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-eccaggr-inj/inject-only-ip", test_inject_only_ip);
     qtest_add_func("/j784s4-eccaggr-inj/ecc-enable", test_ecc_enable);
     qtest_add_func("/j784s4-eccaggr-inj/write-through", test_write_through);
+    qtest_add_func("/j784s4-eccaggr-inj/enable-rmw", test_enable_rmw);
     return g_test_run();
 }

@@ -53,6 +53,7 @@
 #define CB_CHECK        0x02            /* ECC_CBASS_CTRL ECC_CHECK */
 #define CB_FORCE_SE     0x08
 #define CB_FORCE_DE     0x10
+#define CB_FORCE_N_BIT  0x20
 
 #define MSRAM_AGGR      0x4070b000ULL
 #define MSRAM           0x41c00000ULL
@@ -373,6 +374,43 @@ static void test_cbass_inject(void)
 }
 
 /*
+ * 12.10.6.2.6 and 12.10.6.3.9 FORCE_N_BIT on dom0_ecc_aggr20 endpoint 14,
+ * group 1 (EDC): with FORCE_N_BIT 0 the injection keeps ECC_BIT1/ECC_GRP
+ * ("Keep current settings after injection"); with it 1 the fields move
+ * to the next bit ("Increment to next bit or group after injection"),
+ * FORCE_N_BIT itself stays set, and the next injection needs only
+ * FORCE_SE written again: a second injection, a second pending count.
+ */
+static void test_cbass_force_n_bit(void)
+{
+    QTestState *qts = qtest_init(MACHINE);
+    uint64_t b = DOM0_AGGR20;
+    const uint32_t cn = CB_CHECK | CB_FORCE_N_BIT;
+    uint32_t v;
+
+    svbus_write(qts, b, 14, EP_CTRL, CB_CHECK);
+    svbus_write(qts, b, 14, EP_ERR_CTRL1, 1);     /* bit 0, group 1 */
+    svbus_write(qts, b, 14, EP_CTRL, CB_CHECK | CB_FORCE_SE);
+    g_assert_cmphex(svbus_read(qts, b, 14, EP_CTRL), ==, CB_CHECK);
+    g_assert_cmphex(svbus_read(qts, b, 14, EP_ERR_CTRL1), ==, 1);
+    v = svbus_read(qts, b, 14, EP_ERR_STAT1);
+    g_assert_cmphex((v >> 4) & 3, ==, 1);       /* INJ_COR_PEND */
+    svbus_write(qts, b, 14, EP_ERR_STAT1, 3u << 12);
+    g_assert_cmphex(svbus_read(qts, b, 14, EP_ERR_STAT1) & 0xff, ==, 0);
+
+    svbus_write(qts, b, 14, EP_CTRL, cn | CB_FORCE_SE);
+    g_assert_cmphex(svbus_read(qts, b, 14, EP_CTRL), ==, cn);
+    g_assert_cmphex(svbus_read(qts, b, 14, EP_ERR_CTRL1), ==, (1u << 16) | 1);
+    g_assert_cmphex((svbus_read(qts, b, 14, EP_ERR_STAT1) >> 4) & 3, ==, 1);
+
+    svbus_write(qts, b, 14, EP_CTRL, cn | CB_FORCE_SE);
+    g_assert_cmphex(svbus_read(qts, b, 14, EP_CTRL), ==, cn);
+    g_assert_cmphex(svbus_read(qts, b, 14, EP_ERR_CTRL1), ==, (2u << 16) | 1);
+    g_assert_cmphex((svbus_read(qts, b, 14, EP_ERR_STAT1) >> 4) & 3, ==, 2);
+    qtest_quit(qts);
+}
+
+/*
  * 12.10.6.2.7.4.1 on ESM0 for ECC_AGGR0's events (appendix sheet 2: 422
  * corrected, 423 uncorrected; group 13 bits 6 and 7), set up together in
  * one pass: 422 with its interrupt (low priority first), no pin; 423 with
@@ -453,6 +491,8 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-eccaggr-t2/status-info", test_status_info);
     qtest_add_func("/j784s4-eccaggr-t2/ded-causes", test_ded_causes);
     qtest_add_func("/j784s4-eccaggr-t2/cbass-inject", test_cbass_inject);
+    qtest_add_func("/j784s4-eccaggr-t2/cbass-force-n-bit",
+                   test_cbass_force_n_bit);
     qtest_add_func("/j784s4-eccaggr-t2/esm-setup", test_esm_setup);
     return g_test_run();
 }

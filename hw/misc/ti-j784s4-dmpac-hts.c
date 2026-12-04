@@ -56,7 +56,15 @@
  *   PROD_EN producer socket on another scheduler of the pipeline, or, for
  *   the spare consumers of HWA12 / HWA13 with EHWA_PROD (the host is the
  *   producer), no SET_PEND from the host since the last frame it ended.
- * No pixel moves: DOF, SDE, FOCO and the DRU get no start from here.
+ * - Engine lines ("engine" outputs, through the DMPAC top block's
+ *   enables): a frame whose pipeline holds HWA0's scheduler pulses the
+ *   DOF's start when it begins; one that holds HWA1's pulses the SDE's
+ *   init when it begins and, when it ends, one SDE task start per task of
+ *   the frame (the head of pipe's HOP_THREAD_COUNT), before the TDONE and
+ *   PIPE_DONE pulses: the SDE ends its frame (SDE_FRAME_DONE) when the
+ *   tasks cover its blocks.
+ * No pixel moves: FOCO and the DRU get no start from here, the DOF no
+ * task starts (its frame holds the pipeline: no flow engine).
  *
  * Not modelled: tasks one by one. Counts do not move per task, so
  * PROD_SELECT / CONS_SELECT (their encoding is not public), COUNT_DEC
@@ -153,6 +161,11 @@ QEMU_BUILD_BUG_ON(HTS_REGS_END != TI_J784S4_DMPAC_HTS_WORDS * 4);
 #define COUNT_POSTLOAD(v)       extract32(v, 8, 8)
 /* the HWA whose tasks never end: DMPAC0_DOF_0 (no flow engine) */
 #define HTS_HWA_DOF             0
+#define HTS_HWA_SDE             1
+/* the "engine" lines (the DMPAC top's TI_J784S4_DMPAC_TOP_* order) */
+#define HTS_ENGINE_DOF_START    0
+#define HTS_ENGINE_SDE_INIT     2
+#define HTS_ENGINE_SDE_TSTART   3
 #define PROD_EN                 BIT(0)
 #define PROD_DEC                BIT(30)
 #define BUF_COUNT_DEC(v)        extract32(v, 21, 6)
@@ -524,6 +537,7 @@ static void hts_pipe_begin(TIJ784S4DmpacHtsState *s, int p)
 {
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     const HTSSched *dof = hts_hwa_sched(HTS_HWA_DOF);
+    const HTSSched *sde = hts_hwa_sched(HTS_HWA_SDE);
 
     s->run |= BIT(p);
     s->stalled &= ~BIT(p);
@@ -533,6 +547,12 @@ static void hts_pipe_begin(TIJ784S4DmpacHtsState *s, int p)
         timer_del(s->wdt_timer);
     }
     timer_mod_ns(s->pipe_timer[p], now + hts_frame_ns(s, p));
+    if (dof && hts_sched_in(s, dof, p)) {
+        qemu_irq_pulse(s->engine[HTS_ENGINE_DOF_START]);
+    }
+    if (sde && hts_sched_in(s, sde, p)) {
+        qemu_irq_pulse(s->engine[HTS_ENGINE_SDE_INIT]);
+    }
 }
 
 /*
@@ -540,6 +560,16 @@ static void hts_pipe_begin(TIJ784S4DmpacHtsState *s, int p)
  */
 static void hts_pipe_finish(TIJ784S4DmpacHtsState *s, int p)
 {
+    const HTSSched *sde = hts_hwa_sched(HTS_HWA_SDE);
+
+    /*
+     * HW-VERIFY(dmpac): each task the HTS issues to HWA1 (the SDE) is one SDE task start, and a frame of N tasks (the head of pipe's HOP_THREAD_COUNT) gives the SDE N task starts, the SDE's init at the frame's start; the model issues them all at the frame's end, before TDONE and PIPE_DONE; TI: TRM 6.8.1.1 says the DMPAC's messaging and control go through the HTS, sheet 91 HOP_THREAD_COUNT "number of threads/tasks", the INTD map names HWA1's TDONE next to SDE_BLK_DONE and SDE_FRAME_DONE; that HWA1 is the SDE and the per-task order are silent; check: on an EVM run TI's PDK vhwa_sde_test at 128x64 and count SDE_BLK_DONE (DMPAC0_INTD_0 STATUS_REG_LEVEL_DMPAC_OUT_0_0 bit 16) against HWA1's HOP_THREAD_COUNT of the frame's head of pipe
+     */
+    if (sde && hts_sched_in(s, sde, p)) {
+        for (uint32_t n = hts_pipe_threads(s, p); n; n--) {
+            qemu_irq_pulse(s->engine[HTS_ENGINE_SDE_TSTART]);
+        }
+    }
     for (int i = 0; i < hts_nsched; i++) {
         const HTSSched *h = &hts_sched[i];
         int ev;
@@ -777,6 +807,8 @@ static void ti_j784s4_dmpac_hts_init(Object *obj)
                              TI_J784S4_DMPAC_HTS_NHWA_EV);
     qdev_init_gpio_out_named(DEVICE(obj), s->wdt_err, "wdt-err",
                              TI_J784S4_DMPAC_HTS_NHWA_EV);
+    qdev_init_gpio_out_named(DEVICE(obj), s->engine, "engine",
+                             TI_J784S4_DMPAC_HTS_NENGINE);
     memory_region_init_io(&s->iomem, obj, &hts_ops, s,
                           TYPE_TI_J784S4_DMPAC_HTS, TI_J784S4_DMPAC_HTS_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);

@@ -32,6 +32,18 @@
  *   pattern adapter's PA_PSCOUNT with PA_ENABLE and PA_BUF_CNTL), STATE idle,
  *   LDC BUSY / LDC_EN, the accelerators' frame-done events, PIPE_DONE_p
  *   and PIPE_EN back to 0.  No pixel is read, computed or written.
+ * - HTS scheduler enabled late: SCH_EN 0 -> 1 of a scheduler whose
+ *   PIPELINE_NUM names an active pipeline starts it as PIPE_EN would
+ *   have (STATE running, COUNT_PRELOAD of its PROD_EN sockets); a
+ *   rewrite of an enabled scheduler reloads nothing.
+ * - HTS spare schedulers 0/1 (HWA12/HWA13, the external host's): while
+ *   one runs in a pipeline its external channel start (named GPIO out
+ *   "hts-spare-start") is high, from its start (PIPE_EN, or SCH_EN of a
+ *   late joiner) to the pipeline's done; with SCHEDULER_CONTROL
+ *   START_LOOP_BACK the start loops back onto done and the line stays low.
+ * - HTS PROD_DEC (HWA12/HWA13 PROD0_CONTROL bit 30, write-only): a 1
+ *   takes BUF_CONTROL COUNT_DEC off the socket's COUNT at once, not
+ *   below 0; SET_PEND (CONS0_CONTROL bit 30) is stored nowhere.
  * - While a pipeline runs, a UTC channel's LOCALOUT (TR end) is a task
  *   done of the DMA scheduler whose DMA_CHANNEL_NO names it: TDONE_COUNT
  *   and the producer COUNT (up to DEPTH) count it (vpac_utc_local_in).
@@ -117,6 +129,7 @@ QEMU_BUILD_BUG_ON(TI_VPAC_NWORDS != TI_VPAC_NWORDS_GEN);
 #define   PIPE_EN               BIT(0)
 #define   SCH_EN                BIT(0)
 #define   SCH_PAUSE             BIT(6)
+#define   SCH_START_LOOP_BACK   BIT(23) /* HWA12-21, 26, 27 */
 #define   SCH_STATE_SHIFT       7
 #define   SCH_STATE_MASK        (0xfu << 7)
 #define   SCH_DMA_CH_SHIFT      13      /* DMA schedulers: DMA_CHANNEL_NO */
@@ -380,6 +393,30 @@ static void vpac_set_state(TIJ784S4VpacState *s, const TIVpacHtsSched *h,
 }
 
 /*
+ * The external channel start of spare scheduler 0/1 (HWA12/HWA13, TRM
+ * 6.7.2.8.5: "inserting external host") when @h starts (@run) or its
+ * pipeline is done.
+ *
+ * HW-VERIFY(vpac): spare scheduler n's external channel start is a level held from its task start to the pipeline's done (no external host is modelled, so its task done is the pipeline's), and with START_LOOP_BACK (SCHEDULER_CONTROL bit 23) set at the start it is never asserted while the scheduler still starts, finishes and loads its counts as without; TI: sheet 248 HWA12/HWA13_SCHEDULER_CONTROL START_LOOP_BACK "loop back start onto done in same cycle w/o asserting external channel start", whether the start is a pulse or a level and how long the host holds its task are silent; check: on an EVM wire the spare scheduler 0 external start to a GPIO or the HTS debug events, set HWA12_SCHEDULER_CONTROL (0x03811D80) = 0x1001 on pipeline 0, PIPELINE_CONTROL_0 (0x03810000) = 1, see the start; repeat with 0x801001 and see none
+ */
+static void vpac_spare_start(TIJ784S4VpacState *s, const TIVpacHtsSched *h,
+                             bool run)
+{
+    int n;
+
+    if (h->dma || h->num < 12 || h->num > 13) {
+        return;
+    }
+    n = h->num - 12;
+    if (run && (V(h->ctl) & SCH_START_LOOP_BACK)) {
+        trace_ti_vpac_pipe(s->instance, extract32(V(h->ctl), 1, 3),
+                           "spare scheduler start looped back");
+        return;
+    }
+    qemu_set_irq(s->spare_start[n], run);
+}
+
+/*
  * Producer socket @m of @h at a pipeline's start (@post false: COUNT_PRELOAD)
  * or end (@post true: COUNT_POSTLOAD). Without a pattern adapter, or with
  * PAm_CONTROL PA_ENABLE or PA_BUF_CNTL clear, the value goes to the socket's
@@ -436,6 +473,9 @@ static bool vpac_pipe_held(TIJ784S4VpacState *s, int p)
     if (vpac_top_pipe_halted(s, p)) {
         return true;
     }
+    if (vpac_sched_in(s, vpac_hwa_sched(0), p) && ti_vpac_viss_held(s)) {
+        return true;
+    }
     for (unsigned i = 0; i < ARRAY_SIZE(ti_vpac_hts_sched); i++) {
         const TIVpacHtsSched *h = &ti_vpac_hts_sched[i];
 
@@ -476,6 +516,7 @@ static void vpac_pipe_start(TIJ784S4VpacState *s, int p)
                 vpac_prod_load(s, h, m, false);
             }
         }
+        vpac_spare_start(s, h, true);
     }
     if (ldc && vpac_sched_in(s, ldc, p) && (V(LDC_CTRL) & LDC_EN)) {
         V(LDC_CTRL) |= LDC_BUSY;
@@ -513,6 +554,7 @@ static void vpac_pipe_finish(TIJ784S4VpacState *s, int p)
                 vpac_prod_load(s, h, m, true);
             }
         }
+        vpac_spare_start(s, h, false);
         if (h->hop && (V(h->hop) & HOP_TDONE_COUNT_EN)) {
             uint32_t hop = V(h->hop);
             uint32_t n = (hop & HOP_HOP) ? extract32(hop, 1, 13) : hop_max;
@@ -782,6 +824,107 @@ static void vpac_utc_local_in(void *opaque, int n, int level)
     }
 }
 
+/* ---- HTS register writes ------------------------------------------ */
+
+#define PROD_DEC                BIT(30)
+
+/*
+ * HW-VERIFY(vpac): a scheduler enabled (SCH_EN 0 -> 1) while the pipeline its PIPELINE_NUM names is active joins it at once: STATE 1 and COUNT_PRELOAD into each PROD_EN socket (or PA_PSCOUNT with PA_ENABLE and PA_BUF_CNTL), as at PIPE_EN, and it finishes with the pipeline; enabling it for an idle pipeline, or rewriting an enabled one, loads nothing; TI: sheet 248 COUNT_PRELOAD "count preload after scheduler start/init" and SCH_EN "write '1' to enable scheduler", PIPE_EN "activates the connected schedulers", which write order software must use is silent; check: on an EVM write PIPELINE_CONTROL_3 (0x0381000C) = 1 with no scheduler on pipeline 3, HWA12_PROD0_CONTROL (0x03811E20) = 1, HWA12_PROD0_COUNT (0x03811E28) = 4, then HWA12_SCHEDULER_CONTROL (0x03811D80) = 0x1007 and read 0x03811E28 bits 31:19 (4) and 0x03811D80 bits 10:7 (nonzero)
+ *
+ * HW-VERIFY(vpac): writing 1 to PROD_DEC of HWA12/HWA13_PROD0_CONTROL takes COUNT_DEC (PROD0_BUF_CONTROL 30:23) off PROD0_COUNT COUNT at once, whether or not the scheduler runs, and stops at 0 (no wrap); the bit reads 0; TI: sheet 248 PROD_DEC "Writing '1' decrement prod count value" (access W), COUNT_DEC "Count decrement value for prod count", silent on the running state and underflow; check: on an EVM with HWA12_PROD0_COUNT (0x03811E28) at 3, write HWA12_PROD0_CONTROL (0x03811E20) = 0x40000001, read bits 31:19 (2), set 0x03811E24 = 0x01802000 (COUNT_DEC 3), write 0x03811E20 = 0x40000001 again and read 0 (not 0x1fff)
+ */
+static void vpac_hts_write(TIJ784S4VpacState *s, hwaddr off, uint32_t old,
+                           uint32_t nv, uint32_t v, uint32_t wo)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(ti_vpac_hts_sched); i++) {
+        const TIVpacHtsSched *h = &ti_vpac_hts_sched[i];
+
+        if (off == h->ctl) {
+            int p = extract32(nv, 1, 3);
+
+            if ((nv & SCH_EN) && !(old & SCH_EN) &&
+                (s->pipe_active & BIT(p))) {
+                trace_ti_vpac_pipe(s->instance, p, "scheduler joins");
+                vpac_set_state(s, h, VPAC_STATE_RUNNING);
+                for (int m = 0; m < h->nprod; m++) {
+                    if (V(h->prod_ctl[m]) & PROD_EN) {
+                        vpac_prod_load(s, h, m, false);
+                    }
+                }
+                vpac_spare_start(s, h, true);
+            }
+            return;
+        }
+        if (!(v & wo & PROD_DEC)) {
+            continue;
+        }
+        for (int m = 0; m < h->nprod; m++) {
+            if (off == h->prod_ctl[m]) {
+                uint32_t c = V(h->prod_cnt[m]);
+                uint32_t dec = extract32(V(PROD_BUF_CONTROL(off)), 23, 8);
+                uint32_t cnt = extract32(c, 19, 13);
+
+                V(h->prod_cnt[m]) = deposit32(c, 19, 13,
+                                              cnt > dec ? cnt - dec : 0);
+                return;
+            }
+        }
+    }
+}
+
+/*
+ * An HWA scheduler's HOP TDONE_COUNT while its pipeline runs: the tasks
+ * done so far, in proportion to the part of the frame that has run (the
+ * model has no lines or blocks: a frame is one span of frame-ns); at the
+ * frame end vpac_pipe_finish stores the whole count.
+ * HW-VERIFY(vpac): an HWA scheduler with TDONE_COUNT_EN reads TDONE_COUNT rising task by task over a frame, from 0 at the start to its task count (own HOP_THREAD_COUNT as head of pipe, else the largest of the pipeline's heads) at the end, evenly in time; held (a gated block or PAUSE) it reads 0 and the release runs the whole frame, halted by debug it keeps what it had and the resume runs the rest; TI: TRM 6.7.1.1 "HTS: schedules the threads and tasks", sheet 248 HOP TDONE_COUNT "current tdone count value", how fast it rises inside a frame is silent; check: on an EVM read HWA6_HOP (0x03810F44) bits 29:17 several times during a long PDK vhwa_nf_test frame: values between 0 and the input height, rising, mean the model is right
+ */
+static uint32_t vpac_hwa_tdone_read(TIJ784S4VpacState *s, hwaddr off,
+                                    uint32_t v)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(ti_vpac_hts_sched); i++) {
+        const TIVpacHtsSched *h = &ti_vpac_hts_sched[i];
+        uint32_t n = 0;
+        int64_t left;
+        int p;
+
+        if (h->dma || !h->hop || h->hop != off ||
+            !(v & HOP_TDONE_COUNT_EN) || !(V(h->ctl) & SCH_EN)) {
+            continue;
+        }
+        p = extract32(V(h->ctl), 1, 3);
+        if (p >= TI_VPAC_NUM_PIPES || !(s->pipe_active & BIT(p)) ||
+            !s->frame_ns) {
+            return v;
+        }
+        if (v & HOP_HOP) {
+            n = extract32(v, 1, 13);
+        } else {
+            for (unsigned j = 0; j < ARRAY_SIZE(ti_vpac_hts_sched); j++) {
+                const TIVpacHtsSched *g = &ti_vpac_hts_sched[j];
+
+                if (g->hop && vpac_sched_in(s, g, p) &&
+                    (V(g->hop) & HOP_HOP)) {
+                    n = MAX(n, extract32(V(g->hop), 1, 13));
+                }
+            }
+        }
+        if (s->pipe_frozen & BIT(p)) {
+            left = s->pipe_left_ns[p];
+        } else if ((s->pipe_stalled & BIT(p)) || vpac_pipe_held(s, p) ||
+                   !timer_pending(&s->pipe_timer[p])) {
+            left = s->frame_ns;
+        } else {
+            left = timer_expire_time_ns(&s->pipe_timer[p]) -
+                   qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        }
+        left = MIN(MAX(left, 0), (int64_t)s->frame_ns);
+        n = muldiv64(n, s->frame_ns - left, s->frame_ns);
+        return deposit32(v, 17, 13, n);
+    }
+    return v;
+}
+
 /* ---- MMIO ----------------------------------------------------------- */
 
 /*
@@ -807,6 +950,7 @@ static uint64_t vpac_read(void *opaque, hwaddr off, unsigned size)
         v = ti_vpac_ldc_read(s, off, v);
     }
     v = vpac_top_read(s, off, v);
+    v = vpac_hwa_tdone_read(s, off, v);
     trace_ti_vpac_read(s->instance, off, v);
     return v;
 }
@@ -854,10 +998,14 @@ static void vpac_write_word(TIJ784S4VpacState *s, hwaddr off, uint32_t val)
             for (unsigned j = 0; j < ARRAY_SIZE(ti_vpac_hts_sched); j++) {
                 if (vpac_sched_in(s, &ti_vpac_hts_sched[j], p)) {
                     vpac_set_state(s, &ti_vpac_hts_sched[j], 0);
+                    vpac_spare_start(s, &ti_vpac_hts_sched[j], false);
                 }
             }
         }
         return;
+    }
+    if (off >= HTS_PIPELINE_CONTROL(0) && off < TI_LDC_BASE) {
+        vpac_hts_write(s, off, old, nv, v, d->wo);
     }
     if (off >= TI_LDC_BASE && off < TI_LDC_END) {
         ti_vpac_ldc_write(s, off, old, nv);
@@ -959,6 +1107,9 @@ static void vpac_reset(DeviceState *dev)
         timer_del(&s->wdt_timer[p]);
     }
     s->pipe_active = 0;
+    for (int n = 0; n < TI_VPAC_NUM_SPARE_PEND; n++) {
+        qemu_set_irq(s->spare_start[n], 0);
+    }
     s->pipe_stalled = 0;
     ti_vpac_ldc_reset(s);
     ti_vpac_viss_reset(s);
@@ -988,6 +1139,8 @@ static void vpac_realize(DeviceState *dev, Error **errp)
                             TI_VPAC_NUM_EVENTS);
     qdev_init_gpio_in_named(dev, vpac_spare_pend_in, TI_VPAC_SPARE_PEND,
                             TI_VPAC_NUM_SPARE_PEND);
+    qdev_init_gpio_out_named(dev, s->spare_start, TI_VPAC_SPARE_START,
+                             TI_VPAC_NUM_SPARE_PEND);
     qdev_init_gpio_in_named(dev, vpac_utc_local_in, TI_VPAC_UTC_LOCAL,
                             TI_VPAC_NUM_UTC_CHANS);
     vpac_nf_realize(s);

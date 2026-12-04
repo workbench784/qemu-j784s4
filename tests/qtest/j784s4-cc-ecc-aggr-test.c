@@ -12,7 +12,12 @@
  *   other ESM0 input;
  * - the AW4-7 MSMC1 aggregators ECC0/ECC1 share one line pair per AW
  *   (out 9/10, 19/20, 21/22, 23/24): the line stays high while either
- *   aggregator has an enabled pending error.
+ *   aggregator has an enabled pending error;
+ * - MSMC_ECC_AGGR0/1 (0x4D20000000/0400), the MSMC's own aggregators that
+ *   TRM 8.1.2.7 names as where the MSMC reports its parity and EDC faults:
+ *   Table 9-2's MSMC_ECCAGGR0/1 uncorrected / corrected (out 0/1, 2/3),
+ *   which the appendix's sheet 2 takes to ESM0 48/49, 50/51, and no other
+ *   ESM0 input.
  * An ESM0 level input latches in RAW until a W1C of ESM_STS while low
  * (TRM 12.10.2.3.1.2.1).
  *
@@ -186,11 +191,62 @@ static void test_aw_or(void)
     qtest_quit(q);
 }
 
+/*
+ * TRM 8.1.2.7: the MSMC reports parity and EDC faults through the compute
+ * cluster's MSMC ECC aggregators. The fault is set by software here (the
+ * model has no memory faults); what is shown is the route of each MSMC
+ * aggregator's levels to its own ESM0 inputs only.
+ */
+static void test_msmc_esm(void)
+{
+    static const struct {
+        const char *name;
+        uint64_t addr;
+        int uncorr, corr;
+    } msmc[] = {
+        { "MSMC_ECC_AGGR0", 0x4d20000000ULL, 48, 49 },
+        { "MSMC_ECC_AGGR1", 0x4d20000400ULL, 50, 51 },
+    };
+    QTestState *q = qtest_init("-machine j784s4-evm");
+
+    for (int i = 0; i < ARRAY_SIZE(msmc); i++) {
+        uint64_t a = msmc[i].addr;
+        uint32_t base[ESM0_GROUPS];
+
+        g_test_message("%s -> ESM0 %d / %d", msmc[i].name,
+                       msmc[i].uncorr, msmc[i].corr);
+        esm_snapshot(q, base);
+        g_assert_false(esm_raw(q, msmc[i].uncorr));
+        g_assert_false(esm_raw(q, msmc[i].corr));
+
+        /* DED of RAM 0: nothing until enabled, then the uncorrected line */
+        qtest_writel(q, a + EA_DED_STATUS0, 1);
+        esm_only(q, base, -1);
+        qtest_writel(q, a + EA_DED_EN_SET0, 1);
+        esm_only(q, base, msmc[i].uncorr);
+        qtest_writel(q, a + EA_DED_EN_CLR0, 1);
+        esm_clear(q, msmc[i].uncorr);
+        esm_only(q, base, -1);
+
+        /* SEC of RAM 0: the corrected line, a level while enabled */
+        qtest_writel(q, a + EA_SEC_STATUS0, 1);
+        qtest_writel(q, a + EA_SEC_EN_SET0, 1);
+        esm_only(q, base, msmc[i].corr);
+        esm_clear(q, msmc[i].corr);
+        g_assert_true(esm_raw(q, msmc[i].corr));
+        qtest_writel(q, a + EA_SEC_EN_CLR0, 1);
+        esm_clear(q, msmc[i].corr);
+        esm_only(q, base, -1);
+    }
+    qtest_quit(q);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("/j784s4/cc-ecc-aggr/regs", test_regs);
     qtest_add_func("/j784s4/cc-ecc-aggr/esm", test_esm);
     qtest_add_func("/j784s4/cc-ecc-aggr/aw-or", test_aw_or);
+    qtest_add_func("/j784s4/cc-ecc-aggr/msmc-esm", test_msmc_esm);
     return g_test_run();
 }

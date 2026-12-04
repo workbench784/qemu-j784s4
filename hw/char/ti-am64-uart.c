@@ -89,13 +89,13 @@ static void am64_uart_log_unimp(AM64Uart *au, bool is_write, hwaddr addr,
  * IrDA and CIR (MDR1 = 1, 4, 5, 6; 12.1.6.3.8.3, .4): the IR transmitter
  * with its frame closing (TXFLH:L or the EOT tag), store-and-controlled
  * start, underrun, RESUME, abort and SIP; the IrDA receiver with the
- * status FIFO, frame-length and overrun errors and the IrDA/CIR views of
- * IER, IIR and LSR. There is no IR transceiver: no frame reaches the
- * chardev, the IrDA receiver gets the frames of MCR[4] loopback only, CIR
- * receives nothing. Logged once under -d unimp: the IR line, SYSC
- * wake-up and autoidle and WER[6:0] (no wake-up path in this SoC model,
- * Table 12-71),
- * MDR2[3] pulse shaping. Not
+ * status FIFO, frame-length and overrun errors; the CIR receiver with its
+ * start on a 1 bit and its stop after EBLR zeros or by ACREG[5]; the
+ * IrDA/CIR views of IER, IIR and LSR. There is no IR transceiver: no
+ * frame reaches the chardev, the IrDA and CIR receivers get what the
+ * transmitter sends in MCR[4] loopback only. Logged once under -d unimp:
+ * the IR line, SYSC wake-up and autoidle and WER[6:0] (no wake-up path in
+ * this SoC model, Table 12-71), MDR2[3] pulse shaping. Not
  * on this device (TRM 12.1.6.1.4: synchronous, ISO7816, multi-drop,
  * 9-bit): MDR4, SCCR, ERHR/ETHR, MAR/MMR/MBR, EFR2[7,5:2] and ECR[5,0] are
  * kept or ignored per the sheet and logged.
@@ -176,6 +176,7 @@ static void am64_uart_log_unimp(AM64Uart *au, bool is_write, hwaddr addr,
 #define TI_UART_ACREG_ABORT_EN 0x02
 #define TI_UART_ACREG_DIS_TX_UNDERRUN 0x10
 #define TI_UART_ACREG_DIS_IR_RX 0x20
+#define TI_UART_ACREG_SD_MOD 0x40
 #define TI_UART_MDR1_SCT    0x20
 #define TI_UART_MDR1_FRAME_END_MODE 0x80
 #define TI_UART_MDR2_IRTX_UNDERRUN 0x01
@@ -188,11 +189,15 @@ static void am64_uart_log_unimp(AM64Uart *au, bool is_write, hwaddr addr,
 #define TI_UART_IR_TX_STATUS 0x20
 #define TI_UART_IR_LINE_STS 0x40
 #define TI_UART_IR_EOF      0x80
+/* IIR_CIR / IER_CIR [2]: the CIR receiver stopped after EBLR zeros */
+#define TI_UART_CIR_RX_STOP 0x04
 /* SFLSR: error flags of the oldest frame in the status FIFO */
 #define TI_UART_SFLSR_CRC   0x02
 #define TI_UART_SFLSR_ABORT 0x04
 #define TI_UART_SFLSR_FL    0x08
 #define TI_UART_SFLSR_OE    0x10
+/* ir_rx_flags only: the frame's address matched neither EFR[1:0] address */
+#define TI_UART_IR_RX_NOT_OURS 0x80
 #define TI_UART_SYSC_SOFTRESET  0x02
 #define TI_UART_SYSS_RESETDONE  0x01
 
@@ -441,8 +446,9 @@ static unsigned ti_uart_tx_level(SerialState *s)
  * byte of a frame at RHR, RX overrun (latched until RESUME is read), the
  * status FIFO at its trigger level (MDR2[2:1]: 1, 4, 7, 8 entries), a
  * frame with a CRC, abort or frame-length error in the status FIFO, TX
- * status and received EOF (latched); CIR: THR and TX status (no
- * receiver).
+ * status and received EOF (latched); CIR (sheet 243_UART0 UART_IIR_CIR):
+ * RHR and THR, the receiver's stop after EBLR zeros and RX overrun
+ * (latched), TX status.
  */
 static const uint8_t ti_uart_sts_trig[4] = { 1, 4, 7, 8 };
 
@@ -486,11 +492,12 @@ static uint8_t ti_uart_ir_iir(AM64Uart *au)
     unsigned lvl = ti_uart_rx_level(s);
     uint8_t v = s->thr_ipending ? TI_UART_IR_THR : 0;
 
-    if (!ti_uart_irda_mode(au)) {
-        return v | (au->ir_pend & TI_UART_IR_TX_STATUS);
-    }
     if ((s->fcr & TI_UART_FCR_FE) ? lvl >= s->recv_fifo_itl : lvl) {
         v |= TI_UART_IR_RHR;
+    }
+    if (!ti_uart_irda_mode(au)) {
+        return v | (au->ir_pend & (TI_UART_CIR_RX_STOP | TI_UART_IR_RX_OE |
+                                   TI_UART_IR_TX_STATUS));
     }
     if (lvl && (au->ir_rx_tags & 1)) {
         v |= TI_UART_IR_LAST_BYTE;
@@ -573,6 +580,7 @@ static void ti_uart_dma_map(AM64Uart *au, unsigned *tx_line,
  * event is the wake-up interrupt of SCR[4]: SSR[1] and the interrupt line,
  * cleared only by SCR[4] = 0.
  */
+/* HW-VERIFY(uart): WER[7] TX_WAKEUP_EN counts in the IrDA and CIR modes too (TX_STATUS_IT and the THR interrupt wake as in UART mode); TI: 12.1.6.3.5.1.2 names TX_STATUS_IT "(IrDA and CIR modes)" as a WER[7] event, while Tables 12-84 and 12-85 list only UART_WER[6-4] as used by the IrDA and CIR functions; check: MAIN UART5 (0x02850000) in SIR (MDR1 0x02850020 = 1), TXFLL 0x02850028 = 1, SCR 0x02850040 = 0x10, WER 0x0285005C = 0x80, IER 0x02850004 = 0x20: write one byte to THR, wait 1 ms, read SSR 0x02850044 (bit 1 set by the model) */
 static bool ti_uart_tx_wake_cond(AM64Uart *au)
 {
     SerialState *s = &au->serial;
@@ -872,10 +880,24 @@ static void ti_uart_modem_update(AM64Uart *au)
  * have the pin (12.1.6.1.1); on the others the line is left unconnected.
  */
 /* HW-VERIFY(uart): DTR* is inactive (high) in loopback (MCR[4] = 1) whatever MCR[0] is, as TI says for RTS*; TI: Table 12-68 note 4 says RTS* becomes inactive in loopback mode, note 7 and sheet 243_UART0 UART_MCR[0] say only that MCR[0] = 1 activates DTR*, silent on loopback; check: MAIN UART0 with DTR pinned out, MCR 0x02800010 = 0x01 (DTR* low on a scope), then MCR = 0x11: the model is right if DTR* goes high */
+/*
+ * The IrDA transceiver's SD/MODE output (TRM SPRUJ52E 12.1.6.2, Table 12-70
+ * note 3; sheet 243_UART0 UART_ACREG[6] SD_MOD): high while SD_MOD = 0,
+ * low while SD_MOD = 1. The pin is the instance's "sd" GPIO out
+ * (true = high), driven again on every ACREG write and at reset.
+ */
+/* HW-VERIFY(uart): the SD pin follows ACREG[6] in every MDR1 mode, not only in IrDA; TI: sheet 243_UART0 UART_ACREG[6] (0: SD high, 1: SD low) and Table 12-70 list SD with the IrDA pins, silent on the UART and CIR modes; check: MDR1 = 0, ACREG = 40h, measure the SD/MODE pin (low?) */
+static void ti_uart_update_sd(AM64Uart *au)
+{
+    qemu_set_irq(au->sd_pin,
+                 !(au->regs[TI_UART_ACREG] & TI_UART_ACREG_SD_MOD));
+}
+
 static void ti_uart_update_dtr(AM64Uart *au)
 {
     SerialState *s = &au->serial;
-    bool high = (s->mcr & TI_UART_MCR_LOOP) || !(s->mcr & TI_UART_MCR_DTR);
+    bool high = ti_uart_ir_mode(au) || (s->mcr & TI_UART_MCR_LOOP) ||
+                !(s->mcr & TI_UART_MCR_DTR);
 
     if (high != au->dtr_level) {
         au->dtr_level = high;
@@ -921,8 +943,12 @@ static bool ti_uart_dir_tx(AM64Uart *au)
  * high while receiving; the transmitter is busy until TEMT); with
  * auto-RTS the receiver threshold logic, deasserted a delay after the
  * HALT level is reached (ti_uart_rts_delay_ns()); else MCR[1]. A change
- * from active to inactive raises the RTS interrupt (IER[6]).
+ * from active to inactive raises the RTS interrupt (IER[6]). The IrDA and
+ * CIR functions do not use MCR (TRM 12.1.6.3.7.2.2, 12.1.6.3.7.2.3): in
+ * those modes MCR[1] RTS and MCR[0] DTR keep their value but leave the
+ * RTS* and DTR* pins inactive (high); back in a UART mode they apply again.
  */
+/* HW-VERIFY(uart): in IrDA and CIR modes (MDR1 = 1, 4, 5, 6) the RTS* and DTR* outputs stay inactive (high) whatever MCR[1:0] hold, and MCR keeps its value for the return to a UART mode; TI: 12.1.6.3.7.2.2 and 12.1.6.3.7.2.3 say the IrDA and CIR functions do not use MCR (Tables 12-84, 12-85 list no MCR), silent on the pins; check: MAIN UART5 (0x02850000) with MDR1 0x02850020 = 0, MCR 0x02850010 = 03h (RTS* and DTR* low on a scope), then MDR1 = 6: the model is right if both pins go high, and low again with MDR1 = 0 */
 static void ti_uart_update_rts(AM64Uart *au)
 {
     SerialState *s = &au->serial;
@@ -938,7 +964,7 @@ static void ti_uart_update_rts(AM64Uart *au)
         high = au->rx_halted &&
                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >= au->rts_halt_end;
     } else {
-        high = !(s->mcr & TI_UART_MCR_RTS);
+        high = ti_uart_ir_mode(au) || !(s->mcr & TI_UART_MCR_RTS);
     }
     ti_uart_update_dtr(au);
     if (high == au->rts_level) {
@@ -946,7 +972,7 @@ static void ti_uart_update_rts(AM64Uart *au)
     }
     au->rts_level = high;
     qemu_set_irq(au->rts_pin, high);
-    if (high && (au->ier_hi & TI_UART_IER_RTS)) {
+    if (high && !ti_uart_ir_mode(au) && (au->ier_hi & TI_UART_IER_RTS)) {
         au->modem_pending |= TI_UART_IER_RTS;
         ti_uart_irq_update(au);
     }
@@ -1957,9 +1983,23 @@ static void ti_uart_ir_tx_idle(AM64Uart *au)
  * CRC and stop flag, 6 in FIR) is cut there with FRAME_TOO_LONG; a byte
  * that finds the RX FIFO full is an overrun (SFLSR[4], IIR[3]).
  */
-/* HW-VERIFY(uart): in IrDA modes MCR[4] loopback takes each transmitted frame into the IrDA receiver (data bytes to the RX FIFO, then the frame's status entry), although the receiver is otherwise off while transmitting; a frame closed by underrun arrives with a CRC error, an aborted one with ABORT; CIR is not looped back; TI: sheet 243_UART0 UART_MCR[4] loops the transmit output to the receive input without naming a mode, 12.1.6.3.8.3.3.2 disables the IR receiver while transmitting, Table 12-84 shows no MCR in IrDA mode while Tables 12-108/12-110 write MCR in SIR and MIR; check: SIR, MCR = 10h, TXFLL = 2: write 2 bytes to THR and read SFLSR, SFREGL and RHR */
+/* HW-VERIFY(uart): in IrDA modes MCR[4] loopback takes each transmitted frame into the IrDA receiver (data bytes to the RX FIFO, then the frame's status entry), although the receiver is otherwise off while transmitting; a frame closed by underrun arrives with a CRC error, an aborted one with ABORT; CIR is looped back as well (ti_uart_cir_rx_byte()); TI: sheet 243_UART0 UART_MCR[4] loops the transmit output to the receive input without naming a mode, 12.1.6.3.8.3.3.2 disables the IR receiver while transmitting, Table 12-84 shows no MCR in IrDA mode while Tables 12-108/12-110 write MCR in SIR and MIR; check: SIR, MCR = 10h, TXFLL = 2: write 2 bytes to THR and read SFLSR, SFREGL and RHR */
 /* HW-VERIFY(uart): the status FIFO's frame length (SFREGH:SFREGL) counts the data bytes the frame put into the RX FIFO, without CRC and flags; a ninth frame's status, with the status FIFO full, is lost; an empty status FIFO reads 0 at SFLSR, SFREGL and SFREGH; TI: 12.1.6.3.8.3.3.9 says length and error bits are written for each frame, eight entries, silent on what the length counts and on a full FIFO; check: SIR loopback, TXFLL = 5: SFREGL after one frame (5?), then nine frames without reading the status FIFO */
 /* HW-VERIFY(uart): RXFLH:RXFLL = 0 sets no receive length limit; bytes beyond the limit are dropped and the frame's status entry, written at its end, carries FRAME_TOO_LONG; an RX overrun drops the rest of the frame and halts the receiver until UART_RESUME is read; TI: sheet 243_UART0 UART_RXFLL (n + 3, n + 6), UART_LSR_IRDA[4] (reception stops until the next start flag), UART_RESUME (clears the flags that halt reception after an overrun), Tables 12-107/12-109 receive with RXFL left at its reset value 0; check: SIR loopback, RXFLL = 5: send a frame of 4 bytes and read SFLSR (08h?) and RXFIFO_LVL (2?) */
+/*
+ * IR address checking (12.1.6.3.8.3.3.3): with EFR[0] the frames for
+ * XON1_ADDR1, with EFR[1] those for XON2_ADDR2, with both either address;
+ * EFR[1:0] = 0 takes every frame. The address is the frame's first byte.
+ */
+/* HW-VERIFY(uart): the address compared is the first byte of the received frame, it goes to the RX FIFO with the data when it matches, and a frame for another device leaves nothing at all (no RX FIFO bytes, no status FIFO entry, no EOF interrupt); TI: 12.1.6.3.8.3.3.3 says only frames intended for the device are written to the RX FIFO and is silent on which byte holds the address, whether it is stored and on the status FIFO; check: SIR, MCR = 10h, TXFLL = 2, in mode B XON1 = 41h and EFR = 01h: send 41h 78h, then 43h 78h; read RXFIFO_LVL (2?), SFREGL and SFLSR twice (one entry?) */
+static bool ti_uart_ir_addr_ok(AM64Uart *au, uint8_t ch)
+{
+    unsigned chk = au->efr & TI_UART_EFR_SW_RX;
+
+    return !chk || ((chk & 1) && ch == au->xon1) ||
+           ((chk & 2) && ch == au->xon2);
+}
+
 static void ti_uart_ir_rx_byte(AM64Uart *au, uint8_t ch)
 {
     SerialState *s = &au->serial;
@@ -1976,6 +2016,10 @@ static void ti_uart_ir_rx_byte(AM64Uart *au, uint8_t ch)
         au->ir_rx_drop = false;
         au->ir_rx_cnt = 0;
         au->ir_rx_flags = 0;
+        if (!ti_uart_ir_addr_ok(au, ch)) {
+            au->ir_rx_flags = TI_UART_IR_RX_NOT_OURS;
+            au->ir_rx_drop = true;
+        }
     }
     if (au->ir_rx_drop) {
         return;
@@ -2012,6 +2056,9 @@ static void ti_uart_ir_rx_end(AM64Uart *au, uint8_t flags)
         return;
     }
     au->ir_rx_open = false;
+    if (au->ir_rx_flags & TI_UART_IR_RX_NOT_OURS) {
+        return;                     /* another device's frame: no trace */
+    }
     if (au->ir_rx_cnt && lvl) {
         /* the newest byte in the RX FIFO is this frame's last */
         au->ir_rx_tags |= 1ULL << (lvl - 1);
@@ -2022,6 +2069,71 @@ static void ti_uart_ir_rx_end(AM64Uart *au, uint8_t flags)
         au->ir_sts_num++;
     }
     au->ir_pend |= TI_UART_IR_EOF;
+}
+
+/*
+ * The CIR receiver (TRM SPRUJ52E 12.1.6.3.8.4.2.3, Figure 12-68; sheet
+ * 243_UART0 UART_EBLR, UART_LSR_CIR, UART_IIR_CIR): the bits of MCR[4]
+ * loopback, one per 16T as the transmitter sends them. Reception starts
+ * at a 1 (auto start detect), each 8 bits from there make a character in
+ * the RX FIFO, and with EBLR != 0 it stops after EBLR consecutive 0 bits:
+ * LSR_CIR[5] RX_STOP and IIR_CIR[2] RX_STOP_IT; the next 1 starts it
+ * again. ACREG[5] DIS_IR_RX stops it without an interrupt, until cleared.
+ * A character that finds the RX FIFO full is lost: IIR_CIR[3] RX_OE_IT,
+ * and the receiver halts until UART_RESUME is read, as in IrDA.
+ */
+/* HW-VERIFY(uart): in CIR mode MCR[4] loopback takes the transmitted bits into the CIR receiver, least significant bit of each TX FIFO byte first (the order they leave the shift register); reception starts at the first 1 bit, which becomes bit 0 of the first received character; a full 8 bits go to the RX FIFO before the EBLR stop check, the bits of an unfinished character are lost at a stop; MDR2[6] IRRXINVERT and MDR3[0] DISABLE_CIR_RX_DEMOD do not change looped bits (no pin, no carrier); IIR_CIR[2] RX_STOP_IT is cleared by an IIR read; TI: 12.1.6.3.8.4.2.3 (stop after the EBLR count, re-enabled when a 1 is detected), sheet 243_UART0 UART_EBLR (consecutive zeros), UART_LSR_CIR[5] (cleared on a single LSR read), UART_MCR[4] (loopback, no mode named), silent on the bit order, the character alignment and on the reset of IIR_CIR[2] (Table 12-74 lists bits 0, 2, 3 blank); check: CIR (MDR1 = 6), MCR = 10h, EBLR = 8, FCR = 01h: write 81h, 00h, 00h to THR, wait 0.1 ms, read RXFIFO_LVL (2?), RHR (81h, 00h?), LSR (A1h then 81h?) and with IER = 04h IIR (04h?) */
+static void ti_uart_cir_rx_byte(AM64Uart *au, uint8_t ch)
+{
+    SerialState *s = &au->serial;
+    unsigned eblr = au->regs[TI_UART_EBLR];
+    bool fifo = s->fcr & TI_UART_FCR_FE;
+
+    if (!(s->mcr & TI_UART_MCR_LOOP)) {
+        return;
+    }
+    if (au->regs[TI_UART_ACREG] & TI_UART_ACREG_DIS_IR_RX) {
+        au->cir_rx_on = false;
+        return;
+    }
+    for (unsigned i = 0; i < 8; i++) {
+        bool bit = (ch >> i) & 1;
+
+        if (au->ir_rx_halt) {
+            return;
+        }
+        if (!au->cir_rx_on) {
+            if (!bit) {
+                continue;
+            }
+            au->cir_rx_on = true;
+            au->cir_acc = au->cir_nbits = au->cir_zeros = 0;
+        }
+        au->cir_acc |= bit << au->cir_nbits;
+        if (++au->cir_nbits == 8) {
+            if (fifo ? fifo8_is_full(&s->recv_fifo) :
+                       (s->lsr & TI_UART_LSR_DR)) {
+                au->ir_pend |= TI_UART_IR_RX_OE;
+                au->ir_rx_halt = true;
+                au->cir_rx_on = false;
+                return;
+            }
+            if (fifo) {
+                *ti_uart_rx_err_slot(au, fifo8_num_used(&s->recv_fifo)) = 0;
+                fifo8_push(&s->recv_fifo, au->cir_acc);
+            } else {
+                s->rbr = au->cir_acc;
+            }
+            s->lsr |= TI_UART_LSR_DR;
+            au->cir_acc = au->cir_nbits = 0;
+        }
+        au->cir_zeros = bit ? 0 : MIN(au->cir_zeros + 1, 255);
+        if (eblr && au->cir_zeros >= eblr) {
+            au->cir_rx_on = false;
+            au->cir_lsr_stop = true;
+            au->ir_pend |= TI_UART_CIR_RX_STOP;
+        }
+    }
 }
 
 static void ti_uart_ir_frame_end(AM64Uart *au, bool underrun)
@@ -2064,8 +2176,9 @@ static void ti_uart_ir_tx_start(AM64Uart *au)
         (s->lsr & TI_UART_LSR_THRE)) {
         return;
     }
-    if (!au->ir_tx_open && (au->regs[TI_UART_MDR1] & TI_UART_MDR1_SCT) &&
-        !au->ir_sct_go) {
+    /* CIR uses MDR1[3:0] only (Table 12-85): no store-and-controlled */
+    if (!au->ir_tx_open && ti_uart_irda_mode(au) &&
+        (au->regs[TI_UART_MDR1] & TI_UART_MDR1_SCT) && !au->ir_sct_go) {
         return;                     /* store and controlled: SCTX_EN */
     }
     if (s->fcr & TI_UART_FCR_FE) {
@@ -2116,6 +2229,8 @@ static void ti_uart_ir_timer(void *opaque)
     }
     if (ti_uart_irda_mode(au)) {
         ti_uart_ir_rx_byte(au, au->ir_tsr);
+    } else {
+        ti_uart_cir_rx_byte(au, au->ir_tsr);
     }
     if (au->ir_abort) {
         ti_uart_ir_abort(au);
@@ -2191,7 +2306,7 @@ static void ti_uart_acreg_write(AM64Uart *au, uint8_t old, uint8_t val)
         (mode == TI_UART_MODE_MIR || mode == TI_UART_MODE_FIR)) {
         au->ir_sip = true;
     }
-    if ((val & TI_UART_ACREG_SCTX_EN) &&
+    if ((val & TI_UART_ACREG_SCTX_EN) && ti_uart_irda_mode(au) &&
         (au->regs[TI_UART_MDR1] & TI_UART_MDR1_SCT)) {
         au->ir_sct_go = true;
     }
@@ -2229,6 +2344,9 @@ static void ti_uart_ir_line_reset(AM64Uart *au)
     au->ir_sct_go = au->ir_abort = au->ir_sip = false;
     au->ir_tx_cnt = 0;
     au->ir_rx_open = au->ir_rx_drop = false;
+    au->cir_rx_on = au->cir_lsr_stop = false;
+    au->cir_acc = au->cir_nbits = au->cir_zeros = 0;
+    au->ir_pend &= ~TI_UART_CIR_RX_STOP;
 }
 
 /* Device reset: also the status FIFO, the halts and the latches */
@@ -2252,6 +2370,11 @@ static void ti_uart_soft_reset(AM64Uart *au)
     au->in_soft_reset = false;
 }
 
+void am64_uart_module_reset(AM64Uart *au)
+{
+    ti_uart_soft_reset(au);
+}
+
 /*
  * MDR1 MODE_SELECT (TRM 12.1.6.3.7.2: effective in operational mode,
  * LCR[7] = 0; Table 12-82): 7 disables the UART, 0/2/3 the UART modes.
@@ -2272,7 +2395,7 @@ static void ti_uart_mdr1_write(AM64Uart *au, uint8_t old)
     ti_uart_ir_line_reset(au);
     if (ti_uart_ir_mode(au)) {
         ti_uart_log_flow(au, TI_UART_LOG_IR, "IrDA/CIR line (MDR1 "
-                         "MODE_SELECT 1, 4, 5, 6: no IR transceiver; IrDA "
+                         "MODE_SELECT 1, 4, 5, 6: no IR transceiver; IR "
                          "frames reach only the MCR[4] loopback)");
         /* what waits in the TX FIFO goes out as IR */
         ti_uart_ir_tx_start(au);
@@ -2286,6 +2409,7 @@ static void ti_uart_mdr1_write(AM64Uart *au, uint8_t old)
         qemu_chr_fe_accept_input(&s->chr);
     }
     ti_uart_irq_update(au);
+    ti_uart_update_rts(au);      /* MCR[1:0] unused in IR modes */
 }
 
 /*
@@ -2313,8 +2437,8 @@ static uint64_t ti_uart_lsr_read(AM64Uart *au)
          * (bit 0 is 1 when empty, as the reset values show); IrDA: the
          * status FIFO full and empty, the last byte of a frame at RHR
          * (cleared by this read), the errors of the frame at the top of
-         * the status FIFO (12.1.6.3.8.3.3.6). LSR_CIR[5] RX_STOP needs
-         * the CIR receiver, which has no input here.
+         * the status FIFO (12.1.6.3.8.3.3.6); CIR: RX_STOP after the
+         * receiver's EBLR stop, cleared by this read.
          */
         /* HW-VERIFY(uart): LSR_IRDA[5] RX_LAST_BYTE is 1 while the next byte at RHR is the last of a frame, until one LSR read has shown it; TI: sheet 243_UART0 UART_LSR_IRDA[5] (set when the last byte is available to be read, cleared on a single read of LSR), silent on whether earlier bytes of the frame must be read first; check: SIR loopback, TXFLL = 2: send a frame, read LSR (A0h set?), RHR, LSR (20h?), LSR (00h?) */
         /* HW-VERIFY(uart): LSR in IrDA mode bit 0 RX_FIFO_E reads 1 with the RX FIFO empty; TI: sheet 243_UART0 UART_LSR_IRDA reset 83h, while the field text reads the other way round; check: MDR1 = 1 after reset, read LSR (83h?) */
@@ -2330,6 +2454,9 @@ static uint64_t ti_uart_lsr_read(AM64Uart *au)
                 v |= 0x20;
                 au->ir_lsr_last_ack = true;
             }
+        } else if (au->cir_lsr_stop) {
+            v |= 0x20;
+            au->cir_lsr_stop = false;
         }
         return v;
     }
@@ -2410,7 +2537,8 @@ static bool ti_uart_read(AM64Uart *au, unsigned idx, uint64_t *val)
              */
             /* HW-VERIFY(uart): IIR_IRDA and IIR_CIR show only the sources enabled in IER, and a read clears the TX status and EOF latches whether shown or not; TI: sheet 243_UART0 UART_IIR_IRDA/UART_IIR_CIR (interrupt active bits) and Tables 12-73/12-74 (reset by an IIR read), silent on disabled sources; check: SIR, IER = 0, end a frame, read IIR (00h or 20h?), set IER = 20h and read IIR again */
             *val = ti_uart_ir_iir(au) & ti_uart_ir_ier(au);
-            au->ir_pend &= ~(TI_UART_IR_TX_STATUS | TI_UART_IR_EOF);
+            au->ir_pend &= ~(TI_UART_IR_TX_STATUS | TI_UART_IR_EOF |
+                             TI_UART_CIR_RX_STOP);
             ti_uart_update_line(au);
             return true;
         }
@@ -2779,6 +2907,7 @@ static bool ti_uart_write(AM64Uart *au, unsigned idx, uint8_t val)
          */
         if (idx == TI_UART_ACREG) {
             au->regs[idx] |= (old | val) & TI_UART_ACREG_EOT;
+            ti_uart_update_sd(au);
             ti_uart_acreg_write(au, old, val);
         } else if (val & TI_UART_BLR_STS_FIFO_RESET) {
             au->ir_sts_rd = au->ir_sts_num = 0;
@@ -2925,6 +3054,7 @@ static void ti_uart_regs_reset(AM64Uart *au)
     au->rts_halt_end = 0;
     ti_uart_hook_reset(au);
     ti_uart_update_rts(au);
+    ti_uart_update_sd(au);
     ti_uart_update_dma(au);
     ti_uart_irq_update(au);
     ti_uart_clkstop_eval(au);
@@ -2966,9 +3096,10 @@ static void am64_uart_realize(DeviceState *dev, Error **errp)
         sysbus_init_irq(SYS_BUS_DEVICE(au), &au->irq);
         qdev_init_gpio_out_named(dev, au->dma_req, "dma-req", 2);
         qdev_init_gpio_out_named(dev, &au->rts_pin, "rts-n", 1);
+        qdev_init_gpio_out_named(dev, &au->sd_pin, "sd", 1);
         au->rts_level = true;
         if (au->modem_full) {
-            /* only the MAIN domain instances have DTR* (TRM 12.1.6.1.1) */
+            /* DTR* only where the SoC pins it out (TRM 12.1.6.1.1) */
             qdev_init_gpio_out_named(dev, &au->dtr_pin, "dtr-n", 1);
         }
         au->dtr_level = true;
@@ -3184,7 +3315,7 @@ static bool am64_uart_ti_ir_needed(void *opaque)
 
 static const VMStateDescription vmstate_am64_uart_ti_ir = {
     .name = "ti-am64-uart/ti-ir",
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .needed = am64_uart_ti_ir_needed,
     .fields = (const VMStateField[]) {
@@ -3210,6 +3341,11 @@ static const VMStateDescription vmstate_am64_uart_ti_ir = {
         VMSTATE_BOOL(ir_rx_drop, AM64Uart),
         VMSTATE_BOOL(ir_rx_halt, AM64Uart),
         VMSTATE_BOOL(ir_lsr_last_ack, AM64Uart),
+        VMSTATE_BOOL_V(cir_rx_on, AM64Uart, 2),
+        VMSTATE_BOOL_V(cir_lsr_stop, AM64Uart, 2),
+        VMSTATE_UINT8_V(cir_acc, AM64Uart, 2),
+        VMSTATE_UINT8_V(cir_nbits, AM64Uart, 2),
+        VMSTATE_UINT8_V(cir_zeros, AM64Uart, 2),
         VMSTATE_END_OF_LIST()
     }
 };

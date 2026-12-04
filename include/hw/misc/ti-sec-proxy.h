@@ -75,6 +75,8 @@ enum TISciThreadIds {
 #define SEC_PROXY_READ_DEPTH_DEFAULT (8)
 /* J784S4: the DM's NAVSS0 thread 341 holds 103 (TISCI sec_proxy.html) */
 #define SEC_PROXY_READ_DEPTH_MAX (128)
+/* Queue-route messages a read thread holds beyond its depth (model's). */
+#define SEC_PROXY_SPILL_MAX (1024)
 
 /*
  * Upper bound of "num-threads"; the thread array is sized by it. The
@@ -124,6 +126,17 @@ struct TISecProxyThreadInfo {
     uint32_t *queue;
     uint32_t vm_queue_words;   /* migration: words of queue in the stream */
     /*
+     * Read thread: queue-route messages beyond its depth (the rest of the
+     * target ring, SEC_PROXY_SPILL_MAX at most), num_spill of them in
+     * order after the queue; lost: arrivals the count could not take
+     * once at 255, so RT STATUS CUR_CNT = num_messages + num_spill - lost
+     * (ti_sec_proxy_cur()).
+     */
+    uint32_t *spill;
+    uint32_t num_spill;
+    uint32_t vm_spill_words;   /* migration: words of spill in the stream */
+    uint32_t lost;
+    /*
      * Set by ti_sec_proxy_set_credits(): num_messages of this outbound
      * thread is its receiver's free slots, a commit with none is not sent.
      * Configuration, not migrated (num_messages is).
@@ -166,6 +179,13 @@ struct TISecProxyState {
      * 10.2.6.2.11), set by ti_sec_proxy_set_inta(); NULL: none sent.
      */
     struct TIK3IntaState *inta;
+    /*
+     * The ring accelerator whose FIFOS window (at target_fifos) the target
+     * bursts of the queue route reach (TRM 10.2.6.2.1.1), set by
+     * ti_sec_proxy_set_target_ring(); NULL: not reached (logged).
+     */
+    struct TIK3RingaccState *target_ringacc;
+    uint64_t target_fifos;
     uint32_t regs[RMAX_TI_SEC_PROXY];
     RegisterInfo regs_info[RMAX_TI_SEC_PROXY];
     struct TISecProxyThreadInfo thread_info[SEC_PROXY_MAX_THREADS];
@@ -244,6 +264,10 @@ void ti_sec_proxy_reset_thread_count(TISecProxyState *sp, uint16_t thread_id);
  * THR_EVT, ERR_EVT) to @inta as levels of those global events.
  */
 void ti_sec_proxy_set_inta(TISecProxyState *sp, struct TIK3IntaState *inta);
+/* The ring accelerator and its FIFOS window base the target bursts reach */
+void ti_sec_proxy_set_target_ring(TISecProxyState *sp,
+                                  struct TIK3RingaccState *ra,
+                                  uint64_t fifos);
 
 void ti_sec_proxy_set_credits(TISecProxyState *sp, uint16_t thread_id,
                               uint8_t credits);

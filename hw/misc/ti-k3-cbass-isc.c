@@ -54,8 +54,9 @@
  * machine's catch-all (null-error loggers) and firewalls take the
  * master's attributes through it (ti_j784s4_unmod_who()); the MemTxAttrs
  * the target itself receives are not rewritten (no target in the model
- * reads a Priv-ID, and secure is read only by the GIC, which no DMA
- * master here writes). A decode error of a CBASS_AC_NONSAFE0 master, the
+ * reads a Priv-ID; secure is read by the GIC, which no DMA master here
+ * writes, and by the CLEC's MRR.S check, which asks the ISC for an R5F
+ * core's access: ti_j784s4_clec_secure()). A decode error of a CBASS_AC_NONSAFE0 master, the
  * ones without an ISC too (VPAC0/1 DATA_MST_0/1, DMPAC0 DATA_MST), is
  * captured by CBASS_AC_NONSAFE0_ERR (ti_k3_cbass_isc_entry_err()). Of
  * the AC masters only the VPAC0/1 LDC0_M_MST reads issue with their Route
@@ -301,24 +302,12 @@ bool ti_k3_cbass_isc_apply(TIK3CbassIsc *s, uint16_t routeid, uint64_t addr,
                            TIK3CbassIscAttrs *a)
 {
     int ep = s ? ti_k3_cbass_isc_of_route(routeid) : -1;
-    uint32_t c, p;
 
     if (ep < 0) {
         return false;
     }
-    c = isc_region(s, ep, isc_match(s, ep, addr))[W_CONTROL];
-    if (!(c & CTL_PASS)) {
-        a->privid = (c >> CTL_PRIVID_SHIFT) & 0xff;
-    }
-    if (((c >> CTL_SEC_SHIFT) & 0xf) == 0xa) {
-        a->secure = true;
-    } else if (c & CTL_NONSEC) {
-        a->secure = false;
-    }
-    p = a->priv ? 1 : 0;
-    p |= (c >> CTL_PRIV_SHIFT) & 3;
-    p &= ~((c >> CTL_NOPRIV_SHIFT) & 3);
-    a->priv = p != 0;
+    ti_k3_isc_ctl_apply(isc_region(s, ep, isc_match(s, ep, addr))[W_CONTROL],
+                        a);
     return true;
 }
 

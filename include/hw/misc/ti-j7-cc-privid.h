@@ -33,6 +33,12 @@ struct TIJ7CcPrividState {
      * list: 1 for every A72 host); 0: none, the registers keep TI's reset.
      */
     uint8_t a72_sysfw_privid;
+
+    /*
+     * A72 core 4p + c, whose DBGEN/NIDEN inputs COREPACp_COREc_DBG_CFG
+     * drives; set by the SoC before realize, NULL: no such core.
+     */
+    CPUState *a72_cpu[8];
 };
 
 /* The Priv ID core @core of A72 cluster @cluster carries (its CPU_PRIVID). */

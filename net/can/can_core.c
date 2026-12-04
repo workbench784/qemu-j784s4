@@ -257,6 +257,67 @@ int64_t can_bus_current_send_vtime(CanBusState *bus)
     return bus->send_vtime;
 }
 
+bool can_bus_arbitration_lost(CanBusClientState *client, uint64_t key,
+                              int64_t now)
+{
+    CanBusState *bus = client->bus;
+    CanBusClientState *peer;
+    uint64_t k;
+
+    if (!bus) {
+        return false;
+    }
+    QTAILQ_FOREACH(peer, &bus->clients, next) {
+        if (peer != client && !peer->link_down && peer->info->arb_ready &&
+            peer->info->arb_ready(peer, now, &k) && k < key) {
+            return true;
+        }
+    }
+    return false;
+}
+
+CanBusClientState *can_bus_arbitration_tie(CanBusClientState *client,
+                                           uint64_t key, int64_t now)
+{
+    CanBusState *bus = client->bus;
+    CanBusClientState *peer;
+    uint64_t k;
+
+    if (!bus) {
+        return NULL;
+    }
+    QTAILQ_FOREACH(peer, &bus->clients, next) {
+        if (peer != client && !peer->link_down && peer->info->arb_ready &&
+            peer->info->tie_frame && peer->info->tie_result &&
+            peer->info->arb_ready(peer, now, &k) && k == key) {
+            return peer;
+        }
+    }
+    return NULL;
+}
+
+int can_bus_arbitration_ties(CanBusClientState *client, uint64_t key,
+                             int64_t now, CanBusClientState **peers, int max)
+{
+    CanBusState *bus = client->bus;
+    CanBusClientState *peer;
+    uint64_t k;
+    int n = 0;
+
+    if (!bus) {
+        return 0;
+    }
+    QTAILQ_FOREACH(peer, &bus->clients, next) {
+        if (n < max && peer != client && !peer->link_down &&
+            peer->info->arb_ready && peer->info->tie_frame &&
+            peer->info->tie_result &&
+            peer->info->arb_ready(peer, now, &k) && k == key) {
+            peers[n++] = peer;
+        }
+    }
+    return n;
+}
+
 int can_bus_inject_error_state(CanBusClientState *from, int target,
                                CanBusErrorState st, uint8_t tec,
                                uint8_t rec)

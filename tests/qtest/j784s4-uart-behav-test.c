@@ -1184,6 +1184,34 @@ static void test_rx_timeout_restart(void)
     t_end(t);
 }
 
+/*
+ * The IrDA SD/MODE output (TRM 12.1.6.2, Table 12-70 note 3; sheet
+ * 243_UART0 UART_ACREG[6] SD_MOD): 0 sets the SD pin high, 1 sets it low;
+ * the reset value 0 leaves it high. The pin is the instance's "sd" GPIO
+ * out (true = high).
+ */
+static void test_sd_pin(void)
+{
+    T *t = t_start_ser(false);
+    g_autofree char *path = NULL;
+
+    g_assert(t);
+    path = uart_path(t->u);
+    qtest_irq_intercept_out_named(t->qts, path, "sd");
+    wr(t, MDR1, 1);                             /* IrDA SIR */
+    wr(t, ACREG, 0x40);
+    g_assert_false(qtest_get_irq(t->qts, 0));   /* SD_MOD = 1: low */
+    g_assert_cmphex(rd(t, ACREG) & 0x40, ==, 0x40);
+    wr(t, ACREG, 0x00);
+    g_assert_true(qtest_get_irq(t->qts, 0));    /* SD_MOD = 0: high */
+    wr(t, ACREG, 0x40);
+    g_assert_false(qtest_get_irq(t->qts, 0));
+    wr(t, SYSC, 0x02);                          /* module reset */
+    g_assert_cmphex(rd(t, ACREG), ==, 0x00);
+    g_assert_true(qtest_get_irq(t->qts, 0));    /* reset value 0: high */
+    t_end(t);
+}
+
 static int strict_run(void)
 {
     (qtest_add_func)("j784s4-uart-behav/frame-time", test_frame_time);
@@ -1217,5 +1245,6 @@ static int strict_run(void)
     (qtest_add_func)("j784s4-uart-behav/xoff-no-irq", test_xoff_no_irq);
     (qtest_add_func)("j784s4-uart-behav/rx-timeout-restart",
                      test_rx_timeout_restart);
+    (qtest_add_func)("j784s4-uart-behav/sd-pin", test_sd_pin);
     return (g_test_run)();
 }

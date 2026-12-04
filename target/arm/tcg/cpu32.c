@@ -657,6 +657,25 @@ static void cortex_r5_initfn(Object *obj)
     cpu->pmsav7_dregion = 16;
     cpu->isar.reset_pmcr_el0 = 0x41151800;
     /*
+     * Cache identification (ARM DDI 0460D 4.3.3, 4.3.20, 4.3.21): 32 KB
+     * L1 instruction and data caches, 4-way, 32-byte lines (the size the
+     * SoC's integration picks; TRM SPRUJ52E 6.3.2.2.1). CTR: ARMv7 format,
+     * DminLine and IminLine 8 words, PIPT instruction cache. CLIDR: one
+     * level, separate I and D (Ctype1 011b), LoUU and LoC 1. CCSIDR:
+     * WT, WB, RA and WA all set, NumSets 255, Associativity 3, LineSize 1.
+     * QEMU models no cache contents; these only tell software the geometry
+     * its maintenance loops walk.
+     * HW-VERIFY(r5f): a J784S4 R5F reads CTR 8003C003h, CLIDR 09000003h
+     * and CCSIDR F01FE019h for both L1 caches; TI: 6.3.2.2.1 gives 32 KB
+     * each, not the register values (Arm DDI 0460D gives the encodings per
+     * cache size); check: MRC p15,0,r0,c0,c0,1 / p15,1,r0,c0,c0,1 and,
+     * after CSSELR 0 and 1, p15,1,r0,c0,c0,0 on any R5F core.
+     */
+    cpu->ctr = 0x8003c003;
+    SET_IDREG(isar, CLIDR, 0x09000003);
+    SET_IDREG_DEMUX(isar, CCSIDR_EL1, 0, 0xf01fe019); /* 32K L1 dcache */
+    SET_IDREG_DEMUX(isar, CCSIDR_EL1, 1, 0xf01fe019); /* 32K L1 icache */
+    /*
      * ACTLR (ARM DDI 0460D 4.3.17, Table 4-25): read/write; reset CEC
      * b100, the TCM ECC check enables [27:25] from PARECCENRAMm and the
      * external error enables [2:0] from ERRENRAMm (pins: 0 here), the

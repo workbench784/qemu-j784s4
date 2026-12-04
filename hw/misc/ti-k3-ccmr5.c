@@ -192,6 +192,20 @@ static void ccmr5_write(void *opaque, hwaddr addr, uint64_t val,
             ccmr5_compare_error(s, b);
             break;
         case MKEY_ST_ERR_FORCE:
+            /*
+             * HW-VERIFY(r5f): in self-test error forcing (1111) the compare
+             * stays on: with a CPU1 signal inverted (POL_INV) the forced
+             * self-test error comes with a compare error and CMPE1, and no
+             * compare-disabled window is modelled; TI: TRM 6.3.2.5.1.7 says
+             * both "the compare unit is still running in lockstep mode" and
+             * "the core compare disabled signal is asserted on entry and
+             * de-asserted when complete", while Table 6-18 (key 1111) gives
+             * the compare error signal and CMPE1 as enabled (the model
+             * follows the table); check: lockstep MCU_R5FSS0, write 1 to
+             * CCMPOLCNTRL 0x400F0018 while the key is 0110 (self test), then
+             * 0xF to CCMKEYR1 0x400F0004: CCMSR1 0x400F0000 bit 16 (CMPE1)
+             * set and MCU_ESM0 events 96 and 97 raised mean the model is right
+             */
             s->key[b] = MKEY_COMPARE;
             ccmr5_pulse(s, TI_K3_CCMR5_IRQ_SELFTEST);
             break;

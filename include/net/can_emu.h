@@ -150,7 +150,35 @@ typedef struct CanBusClientInfo {
                                 CanBusClientState *from,
                                 CanBusErrorState st, uint8_t tec,
                                 uint8_t rec);
+    /*
+     * optional: bus arbitration. Is this node about to start a frame at
+     * virtual time now (bus idle, a request pending)? Then *key is its
+     * arbitration field in bus order, dominant 0, lower wins (ISO
+     * 11898-1: base ID << 20, RTR or SRR << 19, IDE << 18, extension << 1,
+     * the extended RTR), and the node makes sure it runs its
+     * transmitter at now.
+     */
+    bool (*arb_ready)(CanBusClientState *, int64_t now, uint64_t *key);
+    /*
+     * optional: two nodes with the same arbitration field start a frame
+     * together (can_bus_arbitration_tie()). tie_frame: the frame this node
+     * sends and whether it is error passive; until its tie_result it does
+     * not take the other node's frame as received. tie_result: what came
+     * of its frame, a CAN_BUS_TIE_* value.
+     */
+    bool (*tie_frame)(CanBusClientState *, qemu_can_frame *f, bool *passive);
+    void (*tie_result)(CanBusClientState *, int result);
 } CanBusClientInfo;
+
+/* CanBusClientInfo.tie_result */
+#define CAN_BUS_TIE_SEND    (-1)    /* the other node stopped: send alone */
+#define CAN_BUS_TIE_SENT    0       /* sent together, the same frame */
+#define CAN_BUS_TIE_NOACK   3       /* sent together, not acknowledged */
+#define CAN_BUS_TIE_BIT1    4       /* bit error at a differing bit */
+/* bit error; the frame the others now send is not taken as received */
+#define CAN_BUS_TIE_BIT1_RX 5
+/* the others with the same frame start again, as if not tied */
+#define CAN_BUS_TIE_AGAIN   6
 
 struct CanBusClientState {
     CanBusClientInfo *info;
@@ -210,6 +238,26 @@ CanBusClientState *can_bus_current_sender(CanBusState *bus);
  * run when it follows the host clock).
  */
 int64_t can_bus_current_send_vtime(CanBusState *bus);
+
+/*
+ * Does another node on client's bus, ready to start a frame at now, have an
+ * arbitration field lower than key? (CanBusClientInfo.arb_ready)
+ */
+bool can_bus_arbitration_lost(CanBusClientState *client, uint64_t key,
+                              int64_t now);
+/*
+ * Another node on client's bus, ready to start a frame at now with the same
+ * arbitration field key and the tie callbacks, or NULL.
+ */
+CanBusClientState *can_bus_arbitration_tie(CanBusClientState *client,
+                                           uint64_t key, int64_t now);
+/*
+ * Every other node on client's bus ready to start a frame at now with the
+ * same arbitration field key and the tie callbacks, at most max of them
+ * into peers; returns their number.
+ */
+int can_bus_arbitration_ties(CanBusClientState *client, uint64_t key,
+                             int64_t now, CanBusClientState **peers, int max);
 /*
  * Put the client at index target (-1: every client but from) that has
  * set_error_state in state st; returns the number of clients reached.

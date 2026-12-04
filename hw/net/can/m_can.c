@@ -75,7 +75,20 @@
  *
  * Limits (not modelled)
  * ---------------------
- * - No bit timing, arbitration, bus errors other than the above; no error
+ * - Arbitration only between M_CAN nodes with timing=bitrate that start a
+ *   frame at the same virtual time (the bus idle again after a frame, or
+ *   requests written while it was busy): the lowest arbitration field
+ *   (m_can_arb_field(): standard before extended of the same base ID)
+ *   goes first, the others wait for its end (can_bus_arbitration_lost(),
+ *   m_can_arb_ready()); a data frame before a remote frame of the same ID.
+ *   Two nodes with the same arbitration field start together
+ *   (m_can_tie_start()): equal frames go out once, both sent; at the first
+ *   differing bit the recessive sender reads a bit error, and its active
+ *   error flag destroys the frame for both (TEC + 8 each, both retry),
+ *   while its passive error flag lets the other frame go on. Receivers'
+ *   REC and LEC are not moved by those error frames; three or more
+ *   senders of one field are resolved two at a time.
+ * - No bit timing, bus errors other than the above; no error
  *   frames on QEMU's can-bus (a classic node's error frame for an FD frame
  *   does not reach the sender). Unless force-ack=on, a frame nobody
  *   acknowledged (no other active controller on the bus) is retried by
@@ -211,6 +224,12 @@ enum {
 #define PSR_LEC_BIT0 5
 #define PSR_LEC_ACK  3
 #define PSR_EP      BIT(5)
+
+/* MCanState.tie besides CAN_BUS_TIE_*; M_CAN_TIE_AFTER: m_can_tie_start() */
+#define M_CAN_TIE_NONE  (-2)
+#define M_CAN_TIE_AFTER 1
+/* senders starting one arbitration field together, besides this node */
+#define M_CAN_TIE_MAX   8
 #define PSR_EW      BIT(6)
 #define PSR_BO      BIT(7)
 #define PSR_DLEC    (7 << 8)
@@ -1294,6 +1313,23 @@ static ssize_t m_can_receive(CanBusClientState *client,
     }
     /* the start of frame: dominant on the RX pin (a wakeup event) */
     qemu_irq_pulse(s->rx_dominant);
+    if (s->tie_rx_drop && cnt) {
+        /*
+         * The other sender's frame of a tie (m_can_tie_start()): ours went
+         * out with it, or our bit error stopped us; the bus is busy for it.
+         */
+        bool fd = frames[0].flags & QEMU_CAN_FRMF_TYPE_FD;
+
+        s->tie_rx_drop = false;
+        if (s->bitrate_timing) {
+            s->rx_busy_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                m_can_bus_ns(s, fd, frames[0].flags & QEMU_CAN_FRMF_BRS,
+                             frames[0].can_id & QEMU_CAN_EFF_FLAG,
+                             (frames[0].can_id & QEMU_CAN_RTR_FLAG) ? 0 :
+                             MIN(frames[0].can_dlc, fd ? 64 : 8));
+        }
+        return 0;
+    }
     for (size_t i = 0; i < cnt; i++) {
         ack |= m_can_rx_frame(s, &frames[i]);
     }
@@ -1438,7 +1474,10 @@ static bool m_can_tx_ram_fail(MCanState *s, unsigned b)
     return m_can_txb_addr(s, b) + 8 + dsz > s->mram_size;
 }
 
-/* Arbitration priority key: lower wins (standard before extended). */
+/*
+ * Local priority among this node's pending buffers: lowest Message ID first
+ * (standard before extended of the same base ID), then the lowest buffer.
+ */
 static uint64_t m_can_tx_key(MCanState *s, unsigned b)
 {
     uint32_t t0 = m_can_ram_rd(s, m_can_txb_addr(s, b));
@@ -1447,6 +1486,27 @@ static uint64_t m_can_tx_key(MCanState *s, unsigned b)
         return ((uint64_t)field(t0, 0, 29) << 1 | 1) << 6 | b;
     }
     return ((uint64_t)field(t0, 18, 11) << 19) << 6 | b;
+}
+
+/*
+ * The arbitration field of buffer b's frame in bus order (ISO 11898-1),
+ * dominant 0, lower wins on the bus: base ID, then RTR (standard) or SRR
+ * (extended, recessive), IDE, the 18 extension bits and the extended
+ * frame's RTR. So a data frame goes before a remote frame of the same ID,
+ * a standard frame before an extended one of the same base ID. A buffer
+ * with RTR goes out as a classic remote frame even with FDF
+ * (m_can_tx_frame()); FD data frames send RRS dominant.
+ */
+static uint64_t m_can_arb_field(MCanState *s, unsigned b)
+{
+    uint32_t t0 = m_can_ram_rd(s, m_can_txb_addr(s, b));
+    uint64_t rtr = !!(t0 & EL0_RTR);
+
+    if (t0 & EL0_XTD) {
+        return (uint64_t)field(t0, 18, 11) << 20 | 1 << 19 | 1 << 18 |
+               (uint64_t)field(t0, 0, 18) << 1 | rtr;
+    }
+    return (uint64_t)field(t0, 18, 11) << 20 | rtr << 19;
 }
 
 static uint32_t m_can_txfqs(MCanState *s)
@@ -1594,7 +1654,9 @@ static bool m_can_tx_one(MCanState *s, unsigned b)
     uint32_t cccr = s->regs[R_CCCR], e0, e1;
     qemu_can_frame f;
     bool fd, brs, acked = false;
+    int tie = s->tie;
 
+    s->tie = M_CAN_TIE_NONE;
     m_can_tx_frame(s, b, &f, &e0, &e1);
     if (s->regs[R_CCCR] & CCCR_INIT) {
         /*
@@ -1618,7 +1680,7 @@ static bool m_can_tx_one(MCanState *s, unsigned b)
         m_can_counters(s, s->tec + 8, s->rec, true);
         return m_can_tx_failed(s, b);
     }
-    if (!m_can_loopback(s) && s->bus_client.bus &&
+    if (!m_can_loopback(s) && s->bus_client.bus && tie < 0 &&
         can_bus_frame_held(&s->bus_client, &f, 1)) {
         int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
@@ -1641,6 +1703,17 @@ static bool m_can_tx_one(MCanState *s, unsigned b)
     brs = f.flags & QEMU_CAN_FRMF_BRS;
     trace_m_can_tx(DEVICE(s)->canonical_path, b, f.can_id, f.can_dlc,
                    f.flags);
+    if (tie == CAN_BUS_TIE_BIT1) {
+        /*
+         * Started together with a frame of the same arbitration field that
+         * differs later (m_can_tie_start()): bit error, retransmitted.
+         * HW-VERIFY(mcan): two MCANs that start frames of the same identifier with different data together both read PSR.LEC = 4 (Bit1Error) and TEC + 8 per try while the node sending recessive at the first differing bit is error active, both retrying, until that node goes error passive: its passive error flag then lets the other frame complete; TI: silent (TRM SPRUJ52E 12.4.4 does not cover two senders of one identifier; ISO 11898-1 bit error and error flag rules), the sender of the dominant bit may read a stuff error (LEC 1) instead; check: two MCANs and a third node on a bus, the same standard ID with data 11h and 12h requested on both while the third node's frame is on the bus, read PSR and ECR of both after each frame time
+         */
+        s->regs[R_PSR] = (s->regs[R_PSR] & ~PSR_LEC_MASK) | PSR_LEC_BIT1;
+        m_can_set_ir(s, IR_PEA);
+        m_can_counters(s, s->tec + 8, s->rec, true);
+        return m_can_tx_failed(s, b);
+    }
     if (fd && (s->regs[R_DBTP] & DBTP_TDC)) {
         /*
          * PSR.TDCV: the measured TX-to-RX delay (0: no transceiver) plus
@@ -1661,6 +1734,9 @@ static bool m_can_tx_one(MCanState *s, unsigned b)
             !m_can_tx_pin_forced(s)) {
             can_bus_client_send(&s->bus_client, &f, 1);
         }
+    } else if (tie == CAN_BUS_TIE_SENT || tie == CAN_BUS_TIE_NOACK) {
+        /* the other sender put the same frame on the bus with ours */
+        acked = tie == CAN_BUS_TIE_SENT;
     } else if (s->bus_client.bus) {
         ssize_t r = can_bus_client_send(&s->bus_client, &f, 1);
 
@@ -1791,6 +1867,288 @@ static void m_can_suspend_in(void *opaque, int n, int level)
     s->suspend = level;
 }
 
+/* the pending request that goes next: lowest ID, the FIFO by its head */
+static int m_can_tx_pick(MCanState *s, int *headp)
+{
+    unsigned ndtb = m_can_ndtb(s), tfqs = m_can_tfqs(s);
+    uint32_t fq = m_can_fq_mask(s);
+    uint32_t pend = s->regs[R_TXBRP];
+    uint64_t best_key = UINT64_MAX;
+    int best = -1, head = -1;
+
+    for (unsigned b = 0; b < ndtb + tfqs; b++) {
+        bool in_fifo = (fq & BIT(b)) && !m_can_queue_mode(s);
+
+        if (!(pend & BIT(b)) || in_fifo) {
+            continue;
+        }
+        if (m_can_tx_key(s, b) < best_key) {
+            best_key = m_can_tx_key(s, b);
+            best = b;
+        }
+    }
+    if (!m_can_queue_mode(s) && (pend & fq)) {
+        /* FIFO head: first pending from the get index on */
+        for (unsigned k = 0; k < tfqs; k++) {
+            unsigned b = ndtb + (s->txf_get - ndtb + k) % tfqs;
+
+            if (pend & BIT(b)) {
+                head = b;
+                break;
+            }
+        }
+        if (head >= 0 && m_can_tx_key(s, head) < best_key) {
+            best = head;
+        }
+    }
+    *headp = head;
+    return best;
+}
+
+/* CanBusClientInfo.arb_ready: the conditions under which m_can_tx_run() sends */
+static bool m_can_arb_ready(CanBusClientState *client, int64_t now,
+                            uint64_t *key)
+{
+    MCanState *s = container_of(client, MCanState, bus_client);
+    uint32_t cccr = s->regs[R_CCCR];
+    int head, best;
+
+    if (!s->bitrate_timing || s->tx_held || m_can_loopback(s) ||
+        s->tie != M_CAN_TIE_NONE ||
+        (cccr & (CCCR_INIT | CCCR_CCE | CCCR_MON | CCCR_ASM)) ||
+        (s->regs[R_PSR] & PSR_BO) || m_can_bus_held(s) ||
+        m_can_tx_pin_forced(s) == 2 ||
+        now < MAX(s->tx_free_ns, s->rx_busy_ns)) {
+        return false;
+    }
+    best = m_can_tx_pick(s, &head);
+    if (best < 0 || m_can_tx_ram_fail(s, best)) {
+        return false;
+    }
+    *key = m_can_arb_field(s, best);
+    timer_mod_anticipate(s->tx_timer, now);
+    return true;
+}
+
+/*
+ * A frame as the bus carries it after the arbitration field, dominant 0:
+ * FDF (r0/r1), BRS, ESI, DLC, then the data bytes. The first differing bit
+ * of two such strings is the first byte memcmp() finds, its highest bit.
+ */
+static unsigned m_can_tie_key(const qemu_can_frame *f, uint8_t *k)
+{
+    bool fd = f->flags & QEMU_CAN_FRMF_TYPE_FD;
+    unsigned len = fd ? MIN(f->can_dlc, 64) : MIN(f->can_dlc, 8);
+    unsigned dlc = fd ? can_len2dlc(len) : len;
+
+    if (!fd && len == 8) {
+        dlc += field(f->flags, QEMU_CAN_FRMF_LEN8_DLC_SHIFT, 3);
+    }
+    k[0] = (fd ? 0x80 : 0) | ((f->flags & QEMU_CAN_FRMF_BRS) ? 0x20 : 0) |
+           ((f->flags & QEMU_CAN_FRMF_ESI) ? 0x10 : 0) | dlc;
+    if (f->can_id & QEMU_CAN_RTR_FLAG) {
+        return 1;
+    }
+    memcpy(k + 1, f->data, len);
+    return 1 + len;
+}
+
+/* CanBusClientInfo.tie_frame: the frame m_can_tx_run() is about to send */
+static bool m_can_tie_frame(CanBusClientState *client, qemu_can_frame *f,
+                            bool *passive)
+{
+    MCanState *s = container_of(client, MCanState, bus_client);
+    uint32_t e0, e1;
+    int head, best = m_can_tx_pick(s, &head);
+
+    if (best < 0) {
+        return false;
+    }
+    m_can_tx_frame(s, best, f, &e0, &e1);
+    *passive = s->regs[R_PSR] & PSR_EP;
+    s->tie_rx_drop = true;
+    return true;
+}
+
+/* CanBusClientInfo.tie_result: m_can_tx_one() takes it at now */
+static void m_can_tie_result(CanBusClientState *client, int result)
+{
+    MCanState *s = container_of(client, MCanState, bus_client);
+
+    if (result == CAN_BUS_TIE_AGAIN) {
+        /* the winners of a tie of three or more (m_can_tie_multi()) */
+        s->tie = M_CAN_TIE_NONE;
+        s->tie_rx_drop = false;
+    } else if (result == CAN_BUS_TIE_BIT1_RX) {
+        /* lost; the winners' frame comes later at this time */
+        s->tie = CAN_BUS_TIE_BIT1;
+        s->tie_rx_drop = true;
+    } else {
+        s->tie = result;
+        s->tie_rx_drop = false;
+    }
+    timer_mod_anticipate(s->tx_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+}
+
+/*
+ * Buffer b and peer's frame start together with the same arbitration
+ * field (ISO 11898-1: both go on as transmitters). Equal frames go out
+ * once, sent for both. Otherwise at the first differing bit the sender of
+ * the recessive bit reads dominant: a bit error. Error active, its error
+ * flag destroys the frame and the other sender reads a bit error too;
+ * error passive, its flag is recessive and the other frame goes on.
+ * Sets this node's outcome (s->tie); returns peer's outcome to give it
+ * after our m_can_tx_one() (M_CAN_TIE_AFTER: SENT or NOACK by our ACK),
+ * or M_CAN_TIE_NONE when peer has it already.
+ */
+static int m_can_tie_start(MCanState *s, unsigned b, CanBusClientState *peer)
+{
+    qemu_can_frame mine, theirs;
+    uint8_t km[65], kt[65];
+    unsigned lm, lt;
+    uint32_t e0, e1;
+    bool their_ep;
+    int d;
+
+    if (!peer->info->tie_frame(peer, &theirs, &their_ep)) {
+        return M_CAN_TIE_NONE;
+    }
+    m_can_tx_frame(s, b, &mine, &e0, &e1);
+    lm = m_can_tie_key(&mine, km);
+    lt = m_can_tie_key(&theirs, kt);
+    d = memcmp(km, kt, MIN(lm, lt));
+    trace_m_can_tie(DEVICE(s)->canonical_path, b, mine.can_id, d);
+    if (d == 0) {
+        s->tie = CAN_BUS_TIE_SEND;
+        return M_CAN_TIE_AFTER;
+    }
+    if (d < 0) {
+        if (their_ep) {
+            /* ours goes on; peer keeps ignoring it as a receiver */
+            s->tie = CAN_BUS_TIE_SEND;
+            return CAN_BUS_TIE_BIT1;
+        }
+        s->tie = CAN_BUS_TIE_BIT1;
+        peer->info->tie_result(peer, CAN_BUS_TIE_BIT1);
+        return M_CAN_TIE_NONE;
+    }
+    s->tie = CAN_BUS_TIE_BIT1;
+    if (s->regs[R_PSR] & PSR_EP) {
+        s->tie_rx_drop = true;      /* its frame, now going on alone */
+        peer->info->tie_result(peer, CAN_BUS_TIE_SEND);
+    } else {
+        peer->info->tie_result(peer, CAN_BUS_TIE_BIT1);
+    }
+    return M_CAN_TIE_NONE;
+}
+
+/*
+ * Buffer b and n >= 2 other senders' frames start together with the same
+ * arbitration field: m_can_tie_start() for three or more. At the first
+ * bit where the frames still on the bus differ, the senders of the
+ * recessive bit read a bit error; one of them error active destroys the
+ * frame for all (bit error for every sender); all error passive, they
+ * drop out and the others go on to the next difference. The senders left
+ * with equal frames send them once. Sets this node's outcome (s->tie) and
+ * after[i] for peers[i] as m_can_tie_start() returns it (M_CAN_TIE_NONE
+ * when given already).
+ * HW-VERIFY(mcan): with three or more MCANs starting frames of one identifier together, each node sending recessive where another sends dominant reads PSR.LEC = 4 (Bit1Error) and TEC + 8; while one of them is error active every sender reads Bit1Error and retries; once all of them are error passive, the senders of equal frames among the rest complete theirs as one frame (TXBTO on each, TEC - 1) and the dropped ones follow; TI: silent (TRM SPRUJ52E 12.4.4 does not cover several senders of one identifier; ISO 11898-1 bit error and error flag rules); check: four MCANs on a bus, the same standard ID with data 11h, 11h and 12h requested on three while the fourth node's frame is on the bus, read PSR, ECR and TXBTO of the three after each frame time
+ */
+static void m_can_tie_multi(MCanState *s, unsigned b,
+                            CanBusClientState **peers, int n, int *after)
+{
+    qemu_can_frame fr[M_CAN_TIE_MAX + 1];
+    uint8_t k[M_CAN_TIE_MAX + 1][65];
+    unsigned len[M_CAN_TIE_MAX + 1] = { 0 };
+    bool ep[M_CAN_TIE_MAX + 1] = { false }, in[M_CAN_TIE_MAX + 1];
+    bool alive[M_CAN_TIE_MAX + 1];
+    uint32_t e0, e1;
+    int i, a0, nw = 0;
+
+    m_can_tx_frame(s, b, &fr[0], &e0, &e1);
+    ep[0] = s->regs[R_PSR] & PSR_EP;
+    in[0] = true;
+    for (i = 1; i <= n; i++) {
+        in[i] = peers[i - 1]->info->tie_frame(peers[i - 1], &fr[i], &ep[i]);
+        after[i - 1] = M_CAN_TIE_NONE;
+    }
+    for (i = 0; i <= n; i++) {
+        alive[i] = in[i];
+        if (in[i]) {
+            len[i] = m_can_tie_key(&fr[i], k[i]);
+        }
+    }
+    for (;;) {
+        uint8_t diff = 0, top;
+        unsigned j;
+        bool active = false;
+
+        for (a0 = 0; !alive[a0]; a0++) {
+        }
+        /* equal first bytes (FDF, DLC) give equal lengths */
+        for (j = 0; j < len[a0]; j++) {
+            for (i = 0; i <= n; i++) {
+                if (alive[i]) {
+                    diff |= k[i][j] ^ k[a0][j];
+                }
+            }
+            if (diff) {
+                break;
+            }
+        }
+        trace_m_can_tie(DEVICE(s)->canonical_path, b, fr[0].can_id, diff);
+        if (!diff) {
+            break;              /* the frames left are equal */
+        }
+        for (top = 0x80; !(diff & top); top >>= 1) {
+        }
+        for (i = 0; i <= n; i++) {
+            if (alive[i] && (k[i][j] & top) && !ep[i]) {
+                active = true;
+            }
+        }
+        if (active) {
+            /* an active error flag destroys the frame for every sender */
+            s->tie = CAN_BUS_TIE_BIT1;
+            for (i = 1; i <= n; i++) {
+                if (in[i]) {
+                    peers[i - 1]->info->tie_result(peers[i - 1],
+                                                   CAN_BUS_TIE_BIT1);
+                }
+            }
+            return;
+        }
+        for (i = 0; i <= n; i++) {
+            if (alive[i] && (k[i][j] & top)) {
+                alive[i] = false;   /* passive error flag: drops out */
+            }
+        }
+    }
+    if (alive[0]) {
+        /* ours goes out for the senders of equal frames */
+        s->tie = CAN_BUS_TIE_SEND;
+        for (i = 1; i <= n; i++) {
+            if (in[i]) {
+                after[i - 1] = alive[i] ? M_CAN_TIE_AFTER : CAN_BUS_TIE_BIT1;
+            }
+        }
+        return;
+    }
+    s->tie = CAN_BUS_TIE_BIT1;
+    s->tie_rx_drop = true;          /* the winners' frame, sent next */
+    for (i = 1; i <= n; i++) {
+        nw += alive[i];
+    }
+    for (i = 1; i <= n; i++) {
+        if (!in[i]) {
+            continue;
+        }
+        peers[i - 1]->info->tie_result(peers[i - 1], !alive[i] ?
+                                       CAN_BUS_TIE_BIT1_RX : nw == 1 ?
+                                       CAN_BUS_TIE_SEND : CAN_BUS_TIE_AGAIN);
+    }
+}
+
 static void m_can_tx_run(MCanState *s)
 {
     uint32_t cccr = s->regs[R_CCCR];
@@ -1806,6 +2164,7 @@ static void m_can_tx_run(MCanState *s)
     /* HW-VERIFY(mcan): in Restricted Operation Mode (CCCR.ASM = 1, no loopback) a TXBAR request is neither sent nor cancelled: its MCAN_TXBRP bit stays set, and the frame goes out by itself once ASM is cleared, without a new TXBAR write; the model holds the request and sends it only at its next TX scan; TI: TRM SPRUJ52E 12.4.4.3.3.5 says only that a node in Restricted Operation sends no data and remote frames; silent on what happens to a pending request and on when it is sent after ASM is reset; check: MCU_MCAN0 (wrapper 0x40520000, core 0x40528000; under Linux keep can0 up so its clocks stay on, and restart the interface afterwards) on a bus with a second node and `candump` there: in configuration mode (CCCR 0x40528018 = 0x3) set ASM (CCCR = 0x7), leave it (CCCR = 0x4), write a TX buffer and TXBAR 0x405280D0 = 0x1, read TXBRP 0x405280CC (bit 0 set, nothing on the bus), then CCCR = 0x1, 0x3, 0x0 (ASM cleared): the reading is right if the frame appears on the bus and TXBTO 0x405280D8 bit 0 sets without another TXBAR write */
     if ((cccr & (CCCR_INIT | CCCR_CCE)) || (s->regs[R_PSR] & PSR_BO) ||
         ((cccr & (CCCR_MON | CCCR_ASM)) && !m_can_loopback(s))) {
+        s->tie = M_CAN_TIE_NONE;
         return;     /* PSR.BO with INIT 0: Bus_Off recovery, m_can_boff_timer */
     }
     if (m_can_bus_held(s)) {
@@ -1820,35 +2179,9 @@ static void m_can_tx_run(MCanState *s)
         return;
     }
     while (s->regs[R_TXBRP] & (m_can_buf_mask(0, ndtb) | fq)) {
-        uint32_t pend = s->regs[R_TXBRP];
-        uint64_t best_key = UINT64_MAX;
-        int best = -1, head = -1;
+        int head;
+        int best = m_can_tx_pick(s, &head);
 
-        for (unsigned b = 0; b < ndtb + tfqs; b++) {
-            bool in_fifo = (fq & BIT(b)) && !m_can_queue_mode(s);
-
-            if (!(pend & BIT(b)) || in_fifo) {
-                continue;
-            }
-            if (m_can_tx_key(s, b) < best_key) {
-                best_key = m_can_tx_key(s, b);
-                best = b;
-            }
-        }
-        if (!m_can_queue_mode(s) && (pend & fq)) {
-            /* FIFO head: first pending from the get index on */
-            for (unsigned k = 0; k < tfqs; k++) {
-                unsigned b = ndtb + (s->txf_get - ndtb + k) % tfqs;
-
-                if (pend & BIT(b)) {
-                    head = b;
-                    break;
-                }
-            }
-            if (head >= 0 && m_can_tx_key(s, head) < best_key) {
-                best = head;
-            }
-        }
         if (best >= 0 && m_can_tx_ram_fail(s, best)) {
             qemu_log_mask(LOG_GUEST_ERROR, "%s: Tx buffer %d past the "
                           "message RAM (IR.MRAF, CCCR.ASM)\n",
@@ -1860,15 +2193,52 @@ static void m_can_tx_run(MCanState *s)
         if (best >= 0 && s->bitrate_timing) {
             int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
             int64_t dur;
+            bool tied = s->tie != M_CAN_TIE_NONE, ok;
+            CanBusClientState *peers[M_CAN_TIE_MAX];
+            int after[M_CAN_TIE_MAX], np = 0;
 
-            if (now < s->tx_free_ns) {
-                timer_mod(s->tx_timer, s->tx_free_ns);
+            /* the bus idle: our own frame and pause, and others' frames */
+            if (!tied && now < MAX(s->tx_free_ns, s->rx_busy_ns)) {
+                timer_mod(s->tx_timer, MAX(s->tx_free_ns, s->rx_busy_ns));
                 break;
+            }
+            /*
+             * Arbitration (ISO 11898-1; TRM 12.4.4.3.8.2: requested buffers
+             * compete externally with the other nodes' frames): another
+             * node starting now with a lower ID goes first; ours waits for
+             * the end of its frame (rx_busy_ns, from 1 ns on).
+             */
+            if (!tied && !m_can_loopback(s) &&
+                can_bus_arbitration_lost(&s->bus_client,
+                                         m_can_arb_field(s, best), now)) {
+                timer_mod(s->tx_timer, now + 1);
+                break;
+            }
+            /* another node starting the same arbitration field with ours */
+            if (!tied && !m_can_loopback(s)) {
+                np = can_bus_arbitration_ties(&s->bus_client,
+                                              m_can_arb_field(s, best), now,
+                                              peers, M_CAN_TIE_MAX);
+                if (np == 1) {
+                    after[0] = m_can_tie_start(s, best, peers[0]);
+                } else if (np > 1) {
+                    m_can_tie_multi(s, best, peers, np, after);
+                }
             }
             /* HW-VERIFY(mcan): a transmission is reported complete (MCAN_TXBRP bit cleared, TXBTO and IR.TC set, TX event written, the frame in the receivers' FIFOs) at the start of its time on the bus, with the bus then held busy for a computed frame time (classic 47 or 67 bits + 8 per data byte, FD 30 or 49 + 13 nominal bits and 8 per byte + 26 at the data rate, one stuff bit per 8); TI: silent as such (TRM SPRUJ52E 12.4.4 sets TXBTO and IR.TC when the transmission has completed, which on a bus is the end of the frame; the durations are the model's approximation of ISO 11898-1 framing); check: MCU_MCAN0 (wrapper 0x40520000, core 0x40528000; under Linux keep can0 up so its clocks stay on, and restart the interface afterwards) at 500 kbit/s with a second node: from a kernel test module or JTAG write TXBAR 0x405280D0 and poll TXBTO 0x405280D8 with time stamps for an 8-byte classic frame: hardware sets it about 220 to 260 us later (the frame's length with its real stuff bits), the model in the same access; a scope on MCU_MCAN0_TX gives the real frame time to compare with the model's 123 bit times (246 us) */
             dur = m_can_frame_ns(s, best);
             s->tx_free_ns = now + dur;
-            if (!m_can_tx_one(s, best)) {
+            ok = m_can_tx_one(s, best);
+            for (int i = 0; i < np; i++) {
+                if (after[i] != M_CAN_TIE_NONE) {
+                    peers[i]->info->tie_result(peers[i],
+                                               after[i] != M_CAN_TIE_AFTER ?
+                                               after[i] : ok ?
+                                               CAN_BUS_TIE_SENT :
+                                               CAN_BUS_TIE_NOACK);
+                }
+            }
+            if (!ok) {
                 if (s->tx_held) {
                     /* never on the bus: it stays free for the next try */
                     s->tx_free_ns = now;
@@ -2449,6 +2819,9 @@ int m_can_connect_to_bus(MCanState *s, CanBusState *bus)
         .bus_dominant = m_can_bus_dominant,
         .rx_room = m_can_rx_room,
         .rx_room_freed = m_can_rx_room_freed,
+        .arb_ready = m_can_arb_ready,
+        .tie_frame = m_can_tie_frame,
+        .tie_result = m_can_tie_result,
     };
 
     s->bus_client.info = &info;
@@ -2479,6 +2852,8 @@ static void m_can_reset_hold(Object *obj, ResetType type)
     s->ts_base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     s->tx_free_ns = 0;
     s->rx_busy_ns = 0;
+    s->tie = M_CAN_TIE_NONE;
+    s->tie_rx_drop = false;
     s->tec = s->rec = 0;
     s->tx_held = false;
     s->tx_held_since = -1;

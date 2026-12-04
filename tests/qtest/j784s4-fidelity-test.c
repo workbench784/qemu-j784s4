@@ -571,7 +571,7 @@ static void test_cpsw_rx_mmio(const void *opaque)
     /* CPSW1: host port on, flow base 82, ALE bypass, port 1 MAC on. */
     qtest_writel(qts, CPSW1 + P0_FLOW_ID_OFFSET, PKT_FLOW);
     qtest_writel(qts, CPSW1 + P0_RX_MAXLEN, 2024);
-    qtest_writel(qts, CPSW1 + NU_CONTROL, 1U << 2);
+    qtest_writel(qts, CPSW1 + NU_CONTROL, (1U << 2) | (1U << 14));
     qtest_writel(qts, CPSW1 + NU_STAT_PORT_EN, 3);
     qtest_writel(qts, CPSW1 + ALE_CONTROL, (1U << 31) | (1U << 4));
     qtest_writel(qts, CPSW1 + P1_MAC_CONTROL, 0xa1);

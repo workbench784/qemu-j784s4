@@ -62,6 +62,7 @@
 #define RESP_TRANSFER(rd, cba)  (((rd) ? 0x80 : 0) | (((cba) & 7) << 4) | 1)
 #define RESP_TRANSFER_RD        RESP_TRANSFER(true, e->mem_cba_status)
 #define RESP_TRANSFER_WR        RESP_TRANSFER(false, e->mem_cba_status)
+#define RESP_ABORTED            0x02    /* ABORTED_ERR: PSI-L drop */
 #define RESP_SUBMISSION_ICNT0   0x03    /* SUBMISSION_ERR, ICNT0 was 0 */
 #define RESP_UNSUP_TR_TYPE      0x04    /* UNSUPPORTED_ERR, TR_TYPE */
 #define RESP_UNSUP_CFG          0x34    /* UNSUPPORTED_ERR, CFG_SPECIFIC */
@@ -608,7 +609,7 @@ static uint64_t pattern_addr(uint64_t base, const uint16_t *cnt,
 
 static TIK3PsilStatus rx_tr(TIK3UdmapEngine *e, uint32_t ri,
                             const uint8_t *data, uint32_t len,
-                            uint32_t *taken, bool eop, bool eol);
+                            uint32_t *taken, bool eop, bool eol, bool drop);
 
 /*
  * The line of a split TR's CSF EOL_ADV (Table 10-65): 1-3 ICNT0,
@@ -670,7 +671,8 @@ static bool tx_tr_deliver(TIK3UdmapEngine *e, uint32_t ch, TIK3UdmapChan *c,
         if (!is_tr_rx(&e->rchan[ri])) {
             return true;
         }
-        if (rx_tr(e, ri, buf, n, taken, eop, eol) == TI_K3_PSIL_NO_DESC) {
+        if (rx_tr(e, ri, buf, n, taken, eop, eol, false) ==
+            TI_K3_PSIL_NO_DESC) {
             return false;
         }
         *taken = n;
@@ -721,6 +723,8 @@ static void tr_error(TIK3UdmapEngine *e, uint32_t ch, TIK3UdmapChan *c,
 static bool utc_step(TIK3UdmapEngine *e, uint32_t ch, TIK3UdmapChan *c,
                      const uint8_t *rec, uint8_t *status)
 {
+    int r;
+
     if (c->utc_wait) {
         if (!c->utc_resp && (c->ctl & TI_K3_UDMAP_CTL_FTDOWN)) {
             qemu_log_mask(LOG_GUEST_ERROR, "ti-k3-udmap: echan %u: forced "
@@ -750,9 +754,19 @@ static bool utc_step(TIK3UdmapEngine *e, uint32_t ch, TIK3UdmapChan *c,
         c->blocked = true;
         return false;
     }
-    if (!e->utc_send || !e->utc_send(e->opaque, ch - e->num_tchans, rec)) {
+    r = e->utc_send ? e->utc_send(e->opaque, ch - e->num_tchans, rec)
+                    : TI_K3_UTC_TR_HELD;
+    if (r == TI_K3_UTC_TR_HELD) {
         c->blocked = true;              /* held until the UTC's kick */
         return false;
+    }
+    if (r != TI_K3_UTC_TR_TAKEN) {
+        /*
+         * TRM 10.4.3.1.3.2: refused at submission, its Transfer Response
+         * comes at once (the credit is back with it)
+         */
+        *status = r;
+        return true;
     }
     c->credit_count--;
     c->utc_wait = true;
@@ -1440,6 +1454,7 @@ static void rx_teardown_done(TIK3UdmapEngine *e, uint32_t ri,
     r->starved = r->space_pending = false;
     r->starve_until = 0;
     r->rx_discard = false;
+    r->rx_drop = false;
     r->rx_line_end = false;
     r->trig_wait = false;
     r->rx_in_pkt = false;
@@ -1518,16 +1533,24 @@ static uint32_t rx_tags(uint32_t ri, const TIK3UdmapFlow *f, uint32_t fid,
  * data at the flow's SOP offset, which word 2 (26:18) records.
  */
 /*
- * GCFG PERF_CTRL TIMEOUT_CNT (workbook sheet 209): an Rx channel whose
- * flow has error handling 1 and finds its free queue empty waits at
- * least TIMEOUT_CNT clocks before it looks at the queue again; 0, no
- * wait. A push in the meantime is taken when the wait is over.
+ * GCFG PERF_CTRL TIMEOUT_CNT (workbook sheet 209, TRM 10.2.3.2.4.2): an Rx
+ * channel whose flow has error handling 1 and finds its free queue empty
+ * waits at least TIMEOUT_CNT clocks before it looks at the queue again;
+ * 0, no wait. A push in the meantime is taken when the wait is over. The
+ * retry rate comes from one timer all channels share, period TIMEOUT_CNT:
+ * the retry is at the first tick of that timer at least TIMEOUT_CNT clocks
+ * after the starvation, so the wait is TIMEOUT_CNT up to twice that.
  */
+/* HW-VERIFY(dma): the shared starvation timer runs free from the virtual clock's 0 with period TIMEOUT_CNT, and a starved Rx channel retries at its first tick no earlier than TIMEOUT_CNT clocks after the starvation (wait TIMEOUT_CNT to 2 x TIMEOUT_CNT - 1); TI: TRM 10.2.3.2.4.2 says all channels share one timer whose period is TIMEOUT_CNT, the wait is at least TIMEOUT_CNT and typically larger, not precise; the timer's phase and how a channel is matched to its ticks are not said; check: on a board with TIMEOUT_CNT = FFFFh (262 us at 250 MHz), starve two rchans (flows with error handling 1, empty FDQs) about 100 us apart, push one free descriptor to each FDQ at once, and time the two receptions: the same instant (one tick) means the model is right, 100 us apart means per-channel deadlines */
 static void starve_wait(TIK3UdmapEngine *e, TIK3UdmapChan *r)
 {
+    uint64_t p = e->starve_wait_ns;
+
     r->starve_until = 0;
-    if (e->now_ns && e->kick_at && e->starve_wait_ns) {
-        r->starve_until = e->now_ns(e->opaque) + e->starve_wait_ns;
+    if (e->now_ns && e->kick_at && p) {
+        uint64_t earliest = e->now_ns(e->opaque) + p;
+
+        r->starve_until = (earliest + p - 1) / p * p;
     }
 }
 
@@ -1648,6 +1671,19 @@ static TIK3PsilStatus rx_packet(TIK3UdmapEngine *e, uint32_t ri,
         qemu_log_mask(LOG_GUEST_ERROR, "ti-k3-udmap: rchan %u: packet for "
                       "a channel of type %u, dropped\n", ri, r->chan_type);
         return TI_K3_PSIL_DROPPED;
+    }
+    if (pkt->drop) {
+        /*
+         * The source's drop signal (TRM 10.2.3.2.4.1): latched for the
+         * thread until the packet's EOP, which in this model comes with
+         * the packet, so the whole packet goes and the next one is
+         * received as normal. Its free descriptors are recycled: none
+         * stays taken, nothing reaches the host's queues, no
+         * notification.
+         */
+        /* HW-VERIFY(dma): a packet the PSI-L source drops is discarded whole on a packet-mode Rx channel without popping a free descriptor (the same queues as popping and recycling them), RCHANRT PCNT is not counted and no event or completion is given; the packet after it is received normally; TI: 10.2.3.2.4.1 says the descriptors are "flushed and recycled rather than passed to the host" with "no notification to the host", whether recycled descriptors go back to the head or the tail of their free queue and whether PCNT counts the dropped packet is not said; check: CPSW port with a frame the CPSW drops after it has started on PSI-L (an RX error late in the frame), FDQ RINGRT occupancy, the order of the descriptors popped next and RCHANRT_PCNT before and after */
+        r->drops++;
+        return TI_K3_PSIL_OK;
     }
     /*
      * The Rx flow ID firewall (TRM 10.1.3.15): a packet without an
@@ -1997,10 +2033,11 @@ static bool rx_tr_parse(const uint8_t *rec, uint32_t *flags, uint16_t *cnt,
  */
 static TIK3PsilStatus rx_tr_run(TIK3UdmapEngine *e, uint32_t ri,
                                 const uint8_t *data, uint32_t len,
-                                uint32_t *taken, bool eop, bool eol)
+                                uint32_t *taken, bool eop, bool eol,
+                                bool drop)
 {
     TIK3UdmapChan *r = &e->rchan[ri];
-    bool short_run = false;
+    bool short_run = false, drop_run = false;
     /* an EOL that comes with the EOP is the packet's end (10.1.3.20.2.5) */
     bool eol_pend = eol && !eop;
 
@@ -2020,6 +2057,37 @@ static TIK3PsilStatus rx_tr_run(TIK3UdmapEngine *e, uint32_t ri,
             r->rx_discard = false;
         }
         return TI_K3_PSIL_OK;
+    }
+    if (drop) {
+        r->rx_drop = true;
+    }
+    if (r->rx_drop) {
+        /*
+         * Third-party Rx drop (TRM 10.2.3.2.5.4.2): the source's drop
+         * signal with one data phase latches it for the thread; all data
+         * up to the packet's EOP is thrown away, then the latch clears
+         * and only this packet is gone. Its TRs are flushed at the EOP:
+         * the current one and those after it up to the TR that ends the
+         * packet complete without data, each with response type 2,
+         * ABORTED_ERR (10.1.2.4.1.1.2, Table 10-93 "TR flush until EOP").
+         */
+        /* HW-VERIFY(dma): a dropped packet on a split TR rchan completes its TRs only at the packet's EOP (the TR in progress, else the first TR of the next descriptor, and the TRs after it up to the one with CSF EOP or the descriptor's last), each with a response of type 2 (ABORTED_ERR, byte 0 = 02h), with their events and the descriptor to the return queue as a normal end; data written before the drop stays; with no descriptor at the EOP the end waits for one; TI: 10.2.3.2.5.4.2 says the write unit flushes the packet and writes nothing more, and that a TR response gives the "dropped by source" code, 10.1.2.4.1.1.2 names type 2 aborted error, Table 10-93 "TR flush until EOP", when the flush happens and which TRs it ends are not said; check: CPSW port into a split TR rchan with two 2 KB TRs on one descriptor, a frame the CPSW drops after its first data phase: read both TR responses, the return queue and RCHANRT PCNT */
+        eol_pend = false;
+        if (!eop) {
+            *taken = len;
+            return TI_K3_PSIL_OK;
+        }
+        if (!r->busy && !rx_tr_desc_start(e, ri, r)) {
+            if (r->starved) {
+                return TI_K3_PSIL_NO_DESC;      /* the EOP waits */
+            }
+            r->rx_drop = false;
+            *taken = len;
+            return TI_K3_PSIL_DROPPED;
+        }
+        r->rx_drop = false;
+        *taken = len;
+        short_run = drop_run = true;
     }
     while (*taken < len || short_run || eol_pend) {
         uint8_t rec[32] = { 0 }, resp[4] = { 0 };
@@ -2188,7 +2256,7 @@ static TIK3PsilStatus rx_tr_run(TIK3UdmapEngine *e, uint32_t ri,
             }
             /* a short packet: this TR ends here */
             short_run = true;
-            resp[0] = RESP_EXC_SHORT;
+            resp[0] = drop_run ? RESP_ABORTED : RESP_EXC_SHORT;
         } else if (n_total && ((flags & TR_CSF_EOP) || r->pbv ||
                                (r->tr_idx + 1 == r->tr_count &&
                                 !r->tr_reload)) &&
@@ -2206,13 +2274,15 @@ static TIK3PsilStatus rx_tr_run(TIK3UdmapEngine *e, uint32_t ri,
             *taken = len;
             resp[0] = RESP_EXC_LONG;
         }
-        if (r->tr_err && !resp[0]) {
+        if (drop_run) {
+            resp[0] = RESP_ABORTED;
+        } else if (r->tr_err && !resp[0]) {
             resp[0] = r->tr_err;
         }
         r->tr_err = 0;
         if (short_run && ((flags & TR_CSF_EOP) ||
                           r->tr_idx + 1 == r->tr_count)) {
-            short_run = false;  /* the packet's last TR */
+            short_run = drop_run = false;  /* the packet's last TR */
         }
         /* The TR is done: its response, its event, the next TR. */
         resp[2] = (flags >> 16) & 0xff;
@@ -2242,7 +2312,7 @@ static TIK3PsilStatus rx_tr_run(TIK3UdmapEngine *e, uint32_t ri,
         if (++r->tr_idx < r->tr_count) {
             continue;
         }
-        short_run = false;
+        short_run = drop_run = false;
         if (r->tr_reload) {
             if (r->tr_reload != 0x1ff) {
                 r->tr_reload--;
@@ -2268,7 +2338,7 @@ static TIK3PsilStatus rx_tr_run(TIK3UdmapEngine *e, uint32_t ri,
  */
 static TIK3PsilStatus rx_tr(TIK3UdmapEngine *e, uint32_t ri,
                             const uint8_t *data, uint32_t len,
-                            uint32_t *taken, bool eop, bool eol)
+                            uint32_t *taken, bool eop, bool eol, bool drop)
 {
     TIK3UdmapChan *r = &e->rchan[ri];
     TIK3PsilStatus st;
@@ -2280,7 +2350,7 @@ static TIK3PsilStatus rx_tr(TIK3UdmapEngine *e, uint32_t ri,
         r->starved_ring = RING_NONE;
         return TI_K3_PSIL_NO_DESC;
     }
-    st = rx_tr_run(e, ri, data, len, taken, eop, eol);
+    st = rx_tr_run(e, ri, data, len, taken, eop, eol, drop);
     if (st == TI_K3_PSIL_OK || *taken) {
         r->rx_in_pkt = (r->ctl & TI_K3_UDMAP_CTL_EN) &&
                        !(eop && *taken == len);
@@ -2302,7 +2372,7 @@ TIK3PsilStatus ti_k3_udmap_engine_psil_send_tr(TIK3UdmapEngine *e,
                                                uint32_t src_thread,
                                                const uint8_t *data,
                                                uint32_t len, uint32_t *taken,
-                                               bool eop, bool eol)
+                                               bool eop, bool eol, bool drop)
 {
     int32_t ri = rchan_paired_with(e, src_thread);
 
@@ -2316,7 +2386,44 @@ TIK3PsilStatus ti_k3_udmap_engine_psil_send_tr(TIK3UdmapEngine *e,
                       e->rchan[ri].chan_type);
         return TI_K3_PSIL_DROPPED;
     }
-    return rx_tr(e, ri, data, len, taken, eop, eol);
+    return rx_tr(e, ri, data, len, taken, eop, eol, drop);
+}
+
+/*
+ * An EOL on a packet channel (TRM Table 10-92, "EOL Asserted Prematurely",
+ * channel type "All Packet"): severity error, the error flag set, the
+ * channel paused if RX_PAUSE_ON_ERR is set, no data transfer, the data
+ * flushed, no event output. A packet channel has no lines, so every EOL is
+ * early. A paused channel (or Rx clock stop) holds the sender, as
+ * rx_packet() does for a packet.
+ */
+/* HW-VERIFY(dma): an EOL that a PDMA source thread sends with STATIC_TR_Z EOL set to a packet-mode rchan (no EOP: Z FIFO operations end with the EOL) sets RCHANRT_CTL RX_ERROR, pauses the channel under RX_PAUSE_ON_ERR, and the open packet's data is flushed: no descriptor is taken or completed; TI: Table 10-92 "EOL Asserted Prematurely" for "All Packet" channels: error, pauses channel "Selectable", error flag set, data transfer "No", data flush "Yes", event output "No"; which data the flush covers (the whole open packet, as modelled, or only what follows the EOL) is not said; check: MCU UART or ADC through its PDMA into a packet-mode rchan (TISCI RX_CH_CFG chan type 2) with STATIC_TR_Z = EOL | 1 and a host descriptor on the free queue: after one burst RCHANRT_CTL bit 0 set, the completion ring empty and the buffer unwritten mean the model is right */
+TIK3PsilStatus ti_k3_udmap_engine_psil_eol(TIK3UdmapEngine *e,
+                                           uint32_t src_thread)
+{
+    int32_t ri = rchan_paired_with(e, src_thread);
+    TIK3UdmapChan *r;
+
+    if (ri < 0) {
+        return TI_K3_PSIL_NOT_PAIRED;
+    }
+    r = &e->rchan[ri];
+    if (!(r->ctl & TI_K3_UDMAP_CTL_EN)) {
+        return TI_K3_PSIL_NOT_PAIRED;
+    }
+    if (is_tr_rx(r)) {
+        return TI_K3_PSIL_OK;           /* an EOL is a TR channel's line end */
+    }
+    if ((r->ctl & TI_K3_UDMAP_CTL_PAUSE) || e->rx_clkstop) {
+        r->starved = true;
+        r->starved_ring = RING_NONE;
+        return TI_K3_PSIL_NO_DESC;
+    }
+    qemu_log_mask(LOG_GUEST_ERROR, "ti-k3-udmap: rchan %d: EOL on a packet "
+                  "channel (from thread 0x%04x): error, the packet's data "
+                  "flushed (TRM Table 10-92)\n", ri, src_thread);
+    chan_error(e, r);
+    return TI_K3_PSIL_DROPPED;
 }
 
 int ti_k3_udmap_engine_psil_peer_mode(TIK3UdmapEngine *e,

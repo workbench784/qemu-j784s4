@@ -28,7 +28,11 @@
 
 #define MACHINE_ARGS    "-machine j784s4-evm"
 #define UART8_PATH      "/machine/soc/main-uart[8]"
-#define B               0x02880000ULL   /* main_uart8 */
+#define B8              0x02880000ULL   /* main_uart8 */
+#define UART0_PATH      "/machine/soc/main-uart[0]"
+
+/* the instance under test: main_uart8, main_uart0 for the modem inputs */
+static uint64_t B = B8;
 
 enum {
     RHR = 0x00, THR = 0x00, DLL = 0x00, IER = 0x04, DLH = 0x04,
@@ -805,8 +809,8 @@ static void test_tx_pacing_off(void)
 static void set_in(QTestState *qts, const char *name, bool on)
 {
     QDict *r = qtest_qmp(qts, "{'execute': 'qom-set', 'arguments': "
-                         "{'path': '" UART8_PATH "', 'property': %s, "
-                         "'value': %i}}", name, on);
+                         "{'path': %s, 'property': %s, 'value': %i}}",
+                         B == B8 ? UART8_PATH : UART0_PATH, name, on);
 
     g_assert(qdict_haskey(r, "return"));
     qobject_unref(r);
@@ -817,16 +821,20 @@ static void set_in(QTestState *qts, const char *name, bool on)
  * CTS*, DSR*, RI*, DCD*, MSR[3:0] say which changed (RI only when it goes
  * inactive) and clear on the read; the modem status interrupt (IER[3],
  * Table 12-72: reset by the MSR read); MCR[3:0] in loopback; the DSR
- * interrupt (SCR[5]).
+ * interrupt (SCR[5]). TRM 5.5.33.1: full modem handshaking only on MAIN
+ * UART0, so this runs on main_uart0; main_uart8's DSR*, DCD*, RI* move
+ * nothing (/j784s4-misc-blocks-behav/uart-modem-mcu-wkup).
  */
 static void test_modem_inputs(void)
 {
     Pipes p;
 
     pipes_open(&p, "");
-    qtest_irq_intercept_out_named(p.qts, UART8_PATH, "sysbus-irq");
+    B = 0x02800000ULL;                      /* main_uart0 */
+    qtest_irq_intercept_out_named(p.qts, UART0_PATH, "sysbus-irq");
     uart_up(p.qts, false);
-    /* the EVM drives main_uart8's CTS* active (machine uart-cts) */
+    set_in(p.qts, "cts", true);             /* CTS* active, as on uart8 */
+    rb(p.qts, MSR);                         /* clear the change bit */
     g_assert_cmphex(rb(p.qts, MSR), ==, 0x10);
     set_in(p.qts, "cts", false);
     g_assert_cmphex(rb(p.qts, MSR), ==, 0x01);
@@ -874,6 +882,7 @@ static void test_modem_inputs(void)
     g_assert_cmphex(rb(p.qts, IIR) & 0x3f, ==, 0x20);
     g_assert_cmphex(rb(p.qts, IIR) & 0x3f, ==, 0x01);
     g_assert_false(qtest_get_irq(p.qts, 0));
+    B = B8;
     pipes_close(&p);
 }
 

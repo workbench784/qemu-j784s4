@@ -20,7 +20,9 @@
  *
  * The VPAC LDCs' reads (LDC0_M_MST) come here when their CBASS_AC_NONSAFE0
  * QoS map gives ATYPE 1 (ti-j784s4.c j784s4_ldc_read()), and the R5F
- * cores' accesses when theirs do (j784s4_r5_gate_rw()). No other DMA
+ * cores' accesses when theirs do (j784s4_r5_gate_rw()), and the MMCSD
+ * hosts' DMA when their CBASS_HC2_0 / CBASS_RC0 port maps do
+ * (j784s4_mmcsd_translate()). No other DMA
  * master of the model sends virtual (atype 1) transactions yet:
  * TI gives no virtID or atype source for a UDMA channel that a model
  * could follow (the channel's virtID comes from NAVSS0_DMA_VIRTID, sheets

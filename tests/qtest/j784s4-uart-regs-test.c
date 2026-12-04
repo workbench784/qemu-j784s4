@@ -412,6 +412,121 @@ static void test_wer_tx_wakeup(void)
 }
 
 /*
+ * WER[7] TX wake-up, the two cases left (TRM SPRUJ52E 12.1.6.3.5.1.2):
+ * the THR interrupt is no wake-up event while the TX DMA request is
+ * enabled ("omitted if TX DMA request is enabled"), and in IrDA and CIR
+ * modes TX_STATUS_IT, enabled and occurring, is one. Here in CIR mode
+ * (MDR1 = 6), IER_CIR[5] alone, so the THR interrupt plays no part.
+ */
+static void test_wer_tx_wakeup_dma_ir(void)
+{
+    QTestState *qts = qtest_init(MACHINE_ARGS);
+    uint64_t b = bases[2];
+
+    wr(qts, b, LCR, LCR_CONF_A);
+    wr(qts, b, DLL, 26);
+    wr(qts, b, LCR, 0x03);
+    wr(qts, b, MDR1, 0);
+
+    /* TX DMA on (SCR[2:1] = 3) and its request asserted: no edge */
+    wr(qts, b, SCR, 0x07);
+    wr(qts, b, SCR, 0x17);
+    g_assert_cmphex(rd(qts, b, SSR) & 2, ==, 0);
+    /* the THR interrupt enabled with THR empty: omitted, no wake-up */
+    wr(qts, b, IER, 0x02);
+    g_assert_cmphex(rd(qts, b, SSR) & 2, ==, 0);
+    wr(qts, b, IER, 0x00);
+    wr(qts, b, SCR, 0x00);
+
+    /* CIR: MDR1 = 7, the divisor, FIFOs on, then MDR1 = 6 */
+    wr(qts, b, MDR1, 7);
+    wr(qts, b, LCR, LCR_CONF_A);
+    wr(qts, b, DLL, 26);
+    wr(qts, b, DLH, 0);
+    wr(qts, b, LCR, 0x03);
+    wr(qts, b, FCR, 0x07);
+    wr(qts, b, MDR1, 6);
+    wr(qts, b, SCR, 0x10);
+    wr(qts, b, IER, 0x20);                          /* TX_STATUS_IT only */
+    g_assert_cmphex(rd(qts, b, SSR) & 2, ==, 0);
+    wr(qts, b, RHR, 0x55);                          /* THR: a frame */
+    qtest_clock_step(qts, 100 * 1000 * 1000);
+    g_assert_cmphex(rd(qts, b, SSR) & 2, ==, 2);    /* TX status woke */
+    g_assert_cmphex(rd(qts, b, IIR), ==, 0x20);     /* read clears */
+    wr(qts, b, SCR, 0x00);
+    g_assert_cmphex(rd(qts, b, SSR) & 2, ==, 0);
+
+    /* WER[7] = 0: the next frame's TX status does not wake */
+    wr(qts, b, WER, 0x7f);
+    wr(qts, b, SCR, 0x10);
+    wr(qts, b, RHR, 0x55);
+    qtest_clock_step(qts, 100 * 1000 * 1000);
+    g_assert_cmphex(rd(qts, b, SSR) & 2, ==, 0);
+    g_assert_cmphex(rd(qts, b, IIR), ==, 0x20);     /* it did occur */
+
+    /* WER[7] = 1 again: the one after does */
+    wr(qts, b, WER, 0xff);
+    wr(qts, b, RHR, 0x55);
+    qtest_clock_step(qts, 100 * 1000 * 1000);
+    g_assert_cmphex(rd(qts, b, SSR) & 2, ==, 2);
+    qtest_quit(qts);
+}
+
+/*
+ * WER[7] TX wake-up by the TX DMA request (TRM SPRUJ52E 12.1.6.3.5.1.2):
+ * the request occurring is the event, seen here as a real rising edge
+ * of the instance's "dma-req" 0 after a low phase. FIFO on, DMA mode 3
+ * (REQ[0] TX), MDR3[2] with TX_DMA_THRESHOLD 4: the request is up only
+ * while the TX FIFO holds fewer than 4 bytes (12.1.6.3.6.4.2). Eight
+ * bytes with the transmitter held (ECR[4] = 0) take it down, which is
+ * no wake-up; the transmitter draining the FIFO raises it again, which
+ * is one with WER[7] = 1 and none with WER[7] = 0.
+ */
+static void test_wer_tx_wakeup_dma_edge(void)
+{
+    QTestState *qts = qtest_init(MACHINE_ARGS);
+    uint64_t b = bases[2];
+
+    qtest_irq_intercept_out_named(qts, "/machine/soc/main-uart[2]",
+                                  "dma-req");
+    wr(qts, b, LCR, LCR_CONF_A);
+    wr(qts, b, DLL, 26);
+    wr(qts, b, LCR, 0x03);
+    wr(qts, b, MDR1, 0);
+    wr(qts, b, FCR, 0x01);                          /* FIFO on, TX trig 8 */
+    wr(qts, b, MDR3, 0x04);
+    wr(qts, b, TX_DMA_THRESHOLD, 4);
+    g_assert_cmphex(rd(qts, b, WER), ==, 0xff);
+
+    for (unsigned pass = 0; pass < 2; pass++) {
+        unsigned raises;
+
+        wr(qts, b, SCR, 0x07);                      /* request up: empty */
+        g_assert_true(qtest_get_irq(qts, 0));
+        wr(qts, b, SCR, 0x17);
+        g_assert_cmphex(rd(qts, b, SSR) & 2, ==, 0);    /* already up */
+        wr(qts, b, ECR, 0x08);                      /* transmitter held */
+        for (unsigned i = 0; i < 8; i++) {
+            wr(qts, b, RHR, 0x30 + i);
+        }
+        g_assert_cmpuint(rd(qts, b, TXFIFO_LVL), ==, 8);
+        g_assert_false(qtest_get_irq(qts, 0));      /* 8 >= 4: down */
+        g_assert_cmphex(rd(qts, b, SSR) & 2, ==, 0);    /* falling: none */
+        raises = qtest_get_irq_raises(qts, 0);
+        wr(qts, b, ECR, 0x18);                      /* drains: below 4 */
+        qtest_clock_step(qts, 10 * 1000 * 1000);
+        g_assert_true(qtest_get_irq(qts, 0));
+        g_assert_cmpuint(qtest_get_irq_raises(qts, 0), ==, raises + 1);
+        /* pass 0: WER[7] = 1, the edge woke; pass 1: WER[7] = 0, masked */
+        g_assert_cmphex(rd(qts, b, SSR) & 2, ==, pass ? 0 : 2);
+        wr(qts, b, SCR, 0x00);
+        g_assert_cmphex(rd(qts, b, SSR) & 2, ==, 0);
+        wr(qts, b, WER, 0x7f);
+    }
+    qtest_quit(qts);
+}
+
+/*
  * A -kernel boot skips TI's firmware: the console UART (serial_hd(0),
  * main_uart8 on the EVM) comes out of reset as TF-A/U-Boot leave it (16x
  * mode, 8N1, 115200 baud from 48 MHz: divisor 26), the others as the
@@ -488,5 +603,9 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-uart-regs/fw-console", test_fw_console);
     qtest_add_func("/j784s4-uart-regs/board-cts", test_board_cts);
     qtest_add_func("/j784s4-uart-regs/wer-tx-wakeup", test_wer_tx_wakeup);
+    qtest_add_func("/j784s4-uart-regs/wer-tx-wakeup-dma-ir",
+                   test_wer_tx_wakeup_dma_ir);
+    qtest_add_func("/j784s4-uart-regs/wer-tx-wakeup-dma-edge",
+                   test_wer_tx_wakeup_dma_edge);
     return g_test_run();
 }

@@ -47,6 +47,16 @@ OBJECT_DECLARE_SIMPLE_TYPE(TIK3PdmaState, TI_K3_PDMA)
 #define TI_K3_PDMA_RT_ENABLE_IDLE       (1U << 1)
 #define TI_K3_PDMA_RT_ENABLE_FREE       (1U << 0)
 
+/*
+ * The per-channel data FIFO, "8x128-bit word deep" for each destination
+ * and each source channel (TRM 10.3.1.1.1)
+ */
+#define TI_K3_PDMA_CHAN_FIFO    128
+/* boundaries a source thread can hold: one per byte of its FIFO, + 1 */
+#define TI_K3_PDMA_MAX_MARKS    (TI_K3_PDMA_CHAN_FIFO + 1)
+#define TI_K3_PDMA_MARK_EOP     1
+#define TI_K3_PDMA_MARK_EOL     2
+
 typedef struct TIK3PdmaThread {
     bool paired;
     uint16_t peer;              /* the UDMA channel's thread */
@@ -65,9 +75,21 @@ typedef struct TIK3PdmaThread {
     uint8_t *hold;
     bool hold_eop;              /* the held data closes the packet (Z) */
     bool hold_eol;              /* an EOL follows it (Z with STATIC_TR_Z EOL) */
-    /* source threads: the held data waits for the rchan (no new burst) */
+    /*
+     * source threads: the held data waits for the rchan; reads go on
+     * only while the Rx channel FIFO (TI_K3_PDMA_CHAN_FIFO bytes) has room
+     */
     bool hold_wait;
-    /* destination threads: elements left of the request in service */
+    /*
+     * Source threads: the packet / line boundaries inside the held data,
+     * oldest first: mark_end[n] the held bytes up to the boundary,
+     * mark_flags[n] TI_K3_PDMA_MARK_EOP or _EOL (TRM Table 10-168: Z FIFO
+     * operations end a packet, or a line with STATIC_TR_Z EOL).
+     */
+    uint8_t n_marks;
+    uint32_t mark_end[TI_K3_PDMA_MAX_MARKS];
+    uint8_t mark_flags[TI_K3_PDMA_MAX_MARKS];
+    /* elements left of the request (DMA event) in service, both ways */
     uint32_t y_left;
     /* destination threads: a tchan's data was refused (FIFO full) */
     bool tx_refused;
@@ -156,7 +178,9 @@ struct TIK3PdmaState {
     uint64_t dst_rearm_mask;
     /* "fifo-acc32": every FIFO access is 32 bits wide (the ADC's port) */
     bool fifo_acc32;
+    bool emususp;               /* emulation control input level */
     QEMUBH *bh;
+    uint32_t rr_next;           /* the Rx arbitration's next source thread */
     QEMUBH *mcan_ev_bh;         /* counts the MCAN TX events: mcan_ev_new */
 
     TIK3PdmaThread src[TI_K3_PDMA_MAX_THREADS];

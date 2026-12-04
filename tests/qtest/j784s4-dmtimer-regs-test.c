@@ -269,6 +269,38 @@ static void test_posted_discard(void)
     qtest_quit(qts);
 }
 
+/*
+ * TRM 12.9.3.3.10 CAUTION: a TCLR ST write has 2.5-3.5 functional clock
+ * cycles of latency (the model: 3, in posted mode). 19.2 MHz functional
+ * clock, PS 1: non-posted, 1 us after the start TCRR reads 19; posted,
+ * the count starts 157 ns after the write, so it reads 0 at 100 ns and
+ * 16 at 1 us.
+ */
+static void test_st_latency(void)
+{
+    QTestState *qts = qtest_init(MACHINE_ARGS);
+    uint64_t b = timer_base(5);
+
+    wr(qts, b, TCRR, 0);
+    wr(qts, b, TCLR, 1);
+    qtest_clock_step(qts, 1 * US);
+    g_assert_cmphex(rd(qts, b, TCRR), ==, 19);
+    wr(qts, b, TCLR, 0);
+
+    wr(qts, b, TSICR, 0x4);
+    wr(qts, b, TCRR, 0);
+    qtest_clock_step(qts, 1 * US);
+    wr(qts, b, TCLR, 1);
+    g_assert_cmphex(rd(qts, b, TCRR), ==, 0);
+    g_assert_cmphex(rd(qts, b, TWPS) & 1, ==, 1);
+    qtest_clock_step(qts, 100);
+    g_assert_cmphex(rd(qts, b, TCRR), ==, 0);
+    qtest_clock_step(qts, 900);
+    g_assert_cmphex(rd(qts, b, TCRR), ==, 16);
+    g_assert_cmphex(rd(qts, b, TWPS), ==, 0);
+    qtest_quit(qts);
+}
+
 static void test_soft_resets(void)
 {
     QTestState *qts = qtest_init(MACHINE_ARGS);
@@ -312,6 +344,7 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-dmtimer/regs/posted-discard",
                    test_posted_discard);
     qtest_add_func("/j784s4-dmtimer/regs/soft-resets", test_soft_resets);
+    qtest_add_func("/j784s4-dmtimer/regs/st-latency", test_st_latency);
 
     return g_test_run();
 }

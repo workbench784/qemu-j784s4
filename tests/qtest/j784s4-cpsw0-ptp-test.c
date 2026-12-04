@@ -50,6 +50,7 @@
 #define CPSW9G          0x0C000000ULL
 #define NU_CONTROL      0x20004
 #define   NU_CTL_P0_ENABLE      (1u << 2)
+#define   NU_CTL_P0_RX_PAD      (1u << 14)
 #define   NU_CTL_P0_TX_CRC_REMOVE (1u << 13)
 #define NU_STAT_PORT_EN 0x20014
 #define P0_FLOW_ID_OFFSET 0x21008
@@ -333,7 +334,8 @@ static const uint8_t ptp_mac[6] = { 0x01, 0x1b, 0x19, 0x00, 0x00, 0x00 };
 static void host_up(H *h, uint32_t ctl, uint32_t lt2)
 {
     h_start(h);
-    cwr(h, NU_CONTROL, NU_CTL_P0_ENABLE | NU_CTL_P0_TX_CRC_REMOVE);
+    cwr(h, NU_CONTROL, NU_CTL_P0_ENABLE | NU_CTL_P0_RX_PAD |
+        NU_CTL_P0_TX_CRC_REMOVE);
     cwr(h, NU_STAT_PORT_EN, 0x1ff);
     cwr(h, PN(1, PN_MAC_CONTROL), MAC_UP);
     cwr(h, ALE(ALE_CONTROL), ALE_CLEAR_TABLE);

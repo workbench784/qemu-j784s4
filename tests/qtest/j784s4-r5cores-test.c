@@ -911,6 +911,77 @@ static void test_lockstep(void)
 }
 
 /*
+ * The CCMR5 self test of MCU R5FSS0 while the cluster runs in lockstep
+ * (TRM 6.3.2.5.1.3: during the self test both CPUs keep executing
+ * normally, the compare checking nothing): core 0 counts in a loop into
+ * DDR; the self-test key 6h in CCMKEYR1 (0x400F0004) leaves the count
+ * advancing, STC1 set, and CMPE1 and the compare error (MCU_ESM0 event
+ * 97, raw status bit 1 at 0x40800460) clear; back to compare mode (key
+ * 0) the core still runs. The model's self test takes no time.
+ */
+#define MCU_CCM_SR1         0x400f0000ULL
+#define MCU_CCM_KEYR1       0x400f0004ULL
+#define MCU_ESM0_RAW3       0x40800460ULL
+
+static void count_moves(QTestState *qts)
+{
+    uint32_t a = qtest_readl(qts, DDR_OUT), b = a;
+
+    for (int i = 0; i < 500 && b == a; i++) {
+        g_usleep(10 * 1000);
+        b = qtest_readl(qts, DDR_OUT);
+    }
+    g_assert_cmphex(b, !=, a);
+}
+
+static void test_lockstep_ccm_selftest(void)
+{
+    static const uint32_t code[] = {
+        0xe59f000c,         /* ldr r0, [pc, #12]  -> 0x14 */
+        0xe3a01000,         /* mov r1, #0 */
+        0xe2811001,         /* add r1, r1, #1 */
+        0xe5801000,         /* str r1, [r0] */
+        0xeafffffc,         /* b 0x08 */
+        (uint32_t)DDR_OUT,
+    };
+    QTestState *qts = start_with(",r5-lockstep=mcu");
+    const R5 *c0 = &r5s[0], *c1 = &r5s[1];
+
+    for (int i = 0; i < 2; i++) {
+        g_assert_true(proc_msg(qts, PROC_REQUEST, r5s[i].proc));
+        g_assert_true(set_ctrl(qts, r5s[i].proc, R5_CTRL_HALT, 0));
+    }
+    g_assert_true(set_config_flags(qts, c1->proc, 0, R5_CFG, 0));
+    g_assert_true(set_config_flags(qts, c0->proc, 0, R5_CFG, 0));
+    g_assert_true(set_device(qts, c1->dev, DEV_ON));
+    g_assert_true(set_device(qts, c0->dev, DEV_ON));
+    g_assert_true(set_resets(qts, c1->dev, 0));
+    g_assert_true(set_resets(qts, c0->dev, 0));
+    for (int i = 0; i < ARRAY_SIZE(code); i++) {
+        qtest_writel(qts, c0->soc + 4 * i, code[i]);
+    }
+    g_assert_cmphex(qtest_readl(qts, MCU_CCM_SR1) & 0x10103, ==, 0);
+    g_assert_cmphex(qtest_readl(qts, MCU_ESM0_RAW3) & 0x2, ==, 0);
+    g_assert_true(set_ctrl(qts, c1->proc, 0, R5_CTRL_HALT));
+    g_assert_true(set_ctrl(qts, c0->proc, 0, R5_CTRL_HALT));
+    count_moves(qts);
+
+    qtest_writel(qts, MCU_CCM_KEYR1, 0x6);                  /* self test */
+    g_assert_cmphex(qtest_readl(qts, MCU_CCM_KEYR1), ==, 0x6);
+    count_moves(qts);
+    /* STC1 set, STE1, STET1 and CMPE1 clear; no compare error */
+    g_assert_cmphex(qtest_readl(qts, MCU_CCM_SR1) & 0x10103, ==, 0x100);
+    g_assert_cmphex(qtest_readl(qts, MCU_ESM0_RAW3) & 0x2, ==, 0);
+    count_moves(qts);
+
+    qtest_writel(qts, MCU_CCM_KEYR1, 0x0);                  /* compare */
+    count_moves(qts);
+    g_assert_cmphex(qtest_readl(qts, MCU_CCM_SR1) & 0x10003, ==, 0);
+    g_assert_cmphex(qtest_readl(qts, MCU_ESM0_RAW3) & 0x2, ==, 0);
+    qtest_quit(qts);
+}
+
+/*
  * r5-lockstep=main1: only MAIN R5FSS1 is lockstep-capable. Then the
  * default, every cluster split-only (TI's EVM and SK dtbs: cluster-mode 0),
  * on the EVM and the SK-AM69.
@@ -1483,6 +1554,94 @@ static void test_system_reset(void)
     put_counter(qts, r->soc, 0);
     g_assert_true(set_ctrl(qts, r->proc, 0, R5_CTRL_HALT));
     g_assert_true(word_moves(qts, DDR_OUT));
+    qtest_quit(qts);
+}
+
+/*
+ * TRM SPRUJ52E 5.3.7.5 step 3 and its Note: a MAIN warm reset (RESET_REQz,
+ * here SW_MAIN_WARMRST) spares a reset-isolated LPSC ("resets and clocks
+ * are not affected"; the Note's example is LPSC 93, MAIN R5FSS0 core 0).
+ * MAIN R5FSS0 core 0 put ON with MSG_FLAG_DEVICE_RESET_ISO (PSC0 MDCTL_93
+ * RESETISO, bit 12) runs its counter on through SW_MAIN_WARMRST, its LPSC
+ * still in Enable and the DMSC's state of it kept (not halted, device ON);
+ * a MAIN power-on reset (SW_MAIN_POR) stops it whatever RESETISO says, and
+ * without RESETISO the warm reset stops it too.
+ */
+#define DEV_FLAG_RESET_ISO  (1u << 9)
+#define PSC0_MDCTL_93       0x00400b74ULL
+#define PSC0_MDSTAT_93      0x00400974ULL
+#define PSC0_PDSTAT_24      0x00400260ULL
+#define MDCTL_RESETISO      (1u << 12)
+#define RESET_SRC_STAT      0x43000050ULL
+#define POR_RST_CTRL        0x43018170ULL
+#define MAIN_WARM_RST_CTRL  0x43018174ULL
+#define SRC_SW_MAIN_WARMRST (1u << 1)
+#define SRC_SW_MAIN_POR     (1u << 3)
+
+static void main_reset_wait(QTestState *qts, uint64_t reg, uint32_t src)
+{
+    qtest_writel(qts, RESET_SRC_STAT, src);         /* W1C */
+    qtest_writel(qts, reg, 0x60000);
+    for (int i = 0; i < 500; i++) {
+        if (qtest_readl(qts, RESET_SRC_STAT) & src) {
+            break;
+        }
+        g_usleep(10 * 1000);
+    }
+    g_assert_cmphex(qtest_readl(qts, RESET_SRC_STAT) & src, ==, src);
+    g_usleep(100 * 1000);
+}
+
+static void counter_start(QTestState *qts, const R5 *r, bool iso)
+{
+    prepare(qts, r, 0);
+    if (iso) {
+        Msg m = msg(SET_DEVICE);
+
+        stl_le_p(&m.b[4], AOP | DEV_FLAG_RESET_ISO);
+        stl_le_p(&m.b[8], r->dev);
+        m.b[16] = DEV_ON;
+        g_assert_true(sci_send(qts, &m, NULL));
+    }
+    put_counter(qts, r->soc, 0);
+    g_assert_true(set_ctrl(qts, r->proc, 0, R5_CTRL_HALT));
+    g_assert_true(word_moves(qts, DDR_OUT));
+    g_assert_cmphex(qtest_readl(qts, PSC0_MDCTL_93) & MDCTL_RESETISO, ==,
+                    iso ? MDCTL_RESETISO : 0);
+}
+
+static void test_main_warm_reset_iso(void)
+{
+    QTestState *qts = start_with(",ctrlmmr-lock=off");
+    const R5 *r = &r5s[2];          /* MAIN R5FSS0 core 0, LPSC 93 */
+    Msg m = msg(GET_STATUS);
+    Msg a;
+
+    /* isolated: SW_MAIN_WARMRST leaves the core running */
+    counter_start(qts, r, true);
+    main_reset_wait(qts, MAIN_WARM_RST_CTRL, SRC_SW_MAIN_WARMRST);
+    g_assert_true(word_moves(qts, DDR_OUT));
+    g_assert_cmphex(qtest_readl(qts, PSC0_MDCTL_93) & (MDCTL_RESETISO | 0x1f),
+                    ==, MDCTL_RESETISO | 3);
+    g_assert_cmphex(qtest_readl(qts, PSC0_MDSTAT_93) & 0x1f, ==, 3);
+    g_assert_cmphex(qtest_readl(qts, PSC0_PDSTAT_24) & 0x1f, ==, 1);
+    m.b[8] = r->proc;
+    g_assert_true(sci_send(qts, &m, &a));
+    g_assert_cmphex(ldl_le_p(&a.b[21]) & R5_CTRL_HALT, ==, 0);
+    g_assert_cmphex(ldl_le_p(&a.b[25]) & ST_WFI, ==, 0);
+
+    /* isolated, but SW_MAIN_POR: the core stops, the LPSC is reset */
+    main_reset_wait(qts, POR_RST_CTRL, SRC_SW_MAIN_POR);
+    g_assert_false(word_moves(qts, DDR_OUT));
+    g_assert_cmphex(qtest_readl(qts, PSC0_MDCTL_93) & (MDCTL_RESETISO | 0x1f),
+                    ==, 0);
+
+    /* not isolated: SW_MAIN_WARMRST stops it */
+    counter_start(qts, r, false);
+    main_reset_wait(qts, MAIN_WARM_RST_CTRL, SRC_SW_MAIN_WARMRST);
+    g_assert_false(word_moves(qts, DDR_OUT));
+    g_assert_cmphex(qtest_readl(qts, PSC0_MDCTL_93) & (MDCTL_RESETISO | 0x1f),
+                    ==, 0);
     qtest_quit(qts);
 }
 
@@ -2269,8 +2428,12 @@ int main(int argc, char **argv)
         qtest_add_func("/j784s4-evm/r5/secmmr-dbg-pmstat-mcu",
                        test_secmmr_dbg_pmstat_mcu);
         qtest_add_func("/j784s4-evm/r5/lockstep", test_lockstep);
+        qtest_add_func("/j784s4-evm/r5/lockstep-ccm-selftest",
+                       test_lockstep_ccm_selftest);
         qtest_add_func("/j784s4-evm/r5/lockstep-main", test_lockstep_main);
         qtest_add_func("/j784s4-evm/r5/system-reset", test_system_reset);
+        qtest_add_func("/j784s4-evm/r5/main-warm-reset-iso",
+                       test_main_warm_reset_iso);
         qtest_add_func("/j784s4-evm/r5/timer-vim", test_timer_vim);
         qtest_add_func("/j784s4-evm/r5/vic-port", test_vic_port);
         qtest_add_func("/j784s4-evm/r5/irq-set-main-r5", test_irq_main_r5);

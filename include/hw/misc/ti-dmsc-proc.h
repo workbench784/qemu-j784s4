@@ -133,6 +133,8 @@ bool ti_dmsc_r5_release(TIDmscState *s, int r5, uint8_t host);
 bool ti_dmsc_r5_handover(TIDmscState *s, int r5, uint8_t host,
                          uint8_t new_host);
 bool ti_dmsc_r5_order_ok(TIDmscState *s, uint32_t dev_id, uint8_t state);
+bool ti_dmsc_r5_lrst_order_ok(TIDmscState *s, uint32_t dev_id,
+                              uint32_t resets);
 bool ti_dmsc_r5_set_config(TIDmscState *s, int r5, uint8_t host,
                            uint64_t bootvector, uint32_t set, uint32_t clr);
 bool ti_dmsc_r5_set_ctrl(TIDmscState *s, int r5, uint8_t host,

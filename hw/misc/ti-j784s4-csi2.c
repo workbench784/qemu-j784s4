@@ -383,8 +383,8 @@ static uint64_t csi2rx_read(void *opaque, hwaddr off, unsigned size)
  * context extracts only its VC and data type) sends the frame of
  * the test pattern on its PSI-L thread 0x4940 + 0x20 * n + j (TI
  * k3-psil-j784s4.c:130-225) to the BCDMA rchan paired with it
- * (ti_bcdma_csi_frame()), re-formatted as its YUV422_MODE_CFG says
- * (csi2rx_cntx_order()); a context whose frame the DMA does not take
+ * (ti_bcdma_csi_frame()), unpacked and re-formatted as its data type
+ * and YUV422_MODE_CFG / PCK12_CFG say (csi2rx_fill()); a context whose frame the DMA does not take
  * overflows the PSI-L FIFO (csi2rx_frame_tick()).  Which of the four
  * streams feeds the shim is not looked at: any stream that outputs does.
  * Rate and size are the model's choices, the VCs and DTs property
@@ -397,9 +397,6 @@ static uint64_t csi2rx_read(void *opaque, hwaddr off, unsigned size)
 #define CSI_PSIL_THREAD(n, j)   (0x4940 + 0x20 * (n) + (j))
 #define SHIM_DMACNTX(j)         (0x20 + 0x20 * (j))
 #define SHIM_DMACNTX_EN         BIT(31)
-#define SHIM_DMACNTX_YUV422(v)  (((v) >> 26) & 3)
-#define CSI_YUV422_AS_RECEIVED  3       /* YUV422_MODE_CFG 11 */
-#define CSI_SRC_DT_YUV422_8     0x1e
 #define CSI_SRC_DT_FS           0x00
 #define CSI_SRC_DT_FE           0x01
 #define CSI_SRC_DT_RESERVED     0x38    /* inject-error DATA_ID: reserved */
@@ -900,21 +897,257 @@ static bool csi2rx_stream_error(TIJ784S4Csi2RxState *s, int n, uint32_t err,
 }
 
 /*
- * The byte order a DMA context (DMACNTX_j value @cntx) stores the
- * source's YUV422-8 lines in (TRM 12.7.1.3.1: the shim re-formats the
- * data so that it lands in memory as other IPs expect, and "the data type
- * must be programmed" for it to be right; 12.7.1.3.5 Figure 12-517:
- * YUV422_MODE_CFG 11 keeps the received U0 Y0 V0 Y1, 10, 01 and 00 swap
- * bytes).  The YUV422 re-formatting
- * applies when DATTYP_CFG is YUV422-8 (1Eh); another data type stores the
- * bytes as received (a source channel of another type, property
- * "source", is stored as sent).
+ * The shim's re-formatting (TRM 12.7.1.3.1: the data lands in memory in
+ * the organisation other IPs expect, "the data type must be programmed"
+ * for it; 12.7.1.3.5 Figures 12-517 to 12-523; sheet 74 DMACNTX_j
+ * YUV422_MODE_CFG, PCK12_CFG).  A DMA context stores the samples of its
+ * data type (DATTYP_CFG, the channel's) unpacked from the CSI-2 line
+ * (MIPI CSI-2 packing: RAW10/12/14 and YUV422-10 the 8 MSBs of each
+ * sample of a group in one byte each, then their LSBs; RAW6/7 and RGB666
+ * a little-endian bit stream; RGB as 16- or 24-bit little-endian words),
+ * LSB-aligned and zero-extended (TRM 12.7.1.3.8.14 "LSB alignment only")
+ * in a container of the figures' size: one byte for RAW6-8 and
+ * YUV422-8 (the line as received), 16 bits for RAW10-16, YUV422-10 and
+ * RGB444/555/565, 32 bits for RAW20, RGB666 and RGB888 (Figures 12-521,
+ * 12-522, 12-518).  RAW12 with PCK12_CFG is stored packed: its 12-bit
+ * samples as a little-endian bit stream, the line's last byte
+ * zero-extended (Figure 12-523).  YUV422 8- and 10-bit put each group of
+ * four samples (U0 Y0 V0 Y1 as received) in the YUV422_MODE_CFG order
+ * (Figures 12-517, 12-518).  Other data types (embedded, user defined,
+ * legacy YUV420) are stored as received.
  */
 /* HW-VERIFY(csi): the DMACNTX_j YUV422_MODE_CFG byte swap of Figure 12-517 applies only to a context whose DATTYP_CFG is a YUV422 type (1Eh for the 8-bit lines of the model's source), a context with another data type stores the bytes as received whatever YUV422_MODE_CFG holds; TI: TRM 12.7.1.3.1 says the data type must be programmed for the re-formatting to be correct, sheet 74 DMACNTX_j YUV422_MODE_CFG is named "yuv422 mode" and resets to 3h; TI's Linux j721e-csi2rx.c ti_csi2rx_setup_shim writes YUV422_MODE_CFG only for the YUV formats and leaves it 0 (the full swap of 00) for RAW, which would scramble RAW captures if it applied; check: with TI's OV5640 overlay on CSI_RX_IF2 streaming UYVY, capture once with DMACNTX0 (0x04520020) = 0x8000001E | (n << 26) for n = 0-3 and compare the byte order with Figure 12-517; then capture a RAW8 mode of a sensor with TI's Linux (DMACNTX0 YUV422_MODE_CFG 0): the bytes in the sensor's order means the model is right */
-static unsigned csi2rx_cntx_order(uint32_t cntx)
+/* HW-VERIFY(csi): the shim's memory container is set by the context's data type (Figures 12-518 to 12-523: 8 bits for RAW6-8, 16 for RAW10-16, YUV422-10 and RGB444-565, 32 for RAW20, RGB666 and RGB888), not by DMACNTX_j SIZE_CFG, which with NUM_PIXELS sets the width of the unpacking shift (Table 12-467: RAW8 dual SIZE 1, quad 2, yet Figure 12-521 keeps RAW8 a byte a pixel); a SIZE_CFG outside Table 12-467 for the data type is logged and stores as the figures; TI: sheet 74 SIZE_CFG "data size shift when unpacking, 00=8, 01=16, 10=32", Table 12-467 per format and pixel mode, TI Linux j721e-csi2rx.c sets SIZE_CFG = size + (pix_per_clk >> 1) and plans RAW8 at 8 bits a pixel, RAW10/12 at 16, RGB888 at 32; check: on an EVM capture a RAW10 sensor mode with TI's Linux (bytesperline 2 x width): each 16-bit word 0-3FFh; then RAW8 dual (SIZE_CFG 1, STREAM0_CFG NUM_PIXELS 1): one byte a pixel */
+/* HW-VERIFY(csi): the CSI-2 wire packing the shim unpacks: RAW16 two bytes a pixel low byte first, RAW20 two pixels in five bytes (P0[19:12], P0[11:4], P1[19:12], P1[11:4], then P0[3:0] | P1[3:0] << 4), RGB444 and RGB555 as RGB565 words with the colours in the fields' top bits (Figure 12-522 stores 0000RRRRGGGGBBBB and 0RRRRRGGGGGBBBBB); TI: TRM 12.7.1.1.1 names the formats (MIPI CSI-2 v1.3, partial v2.0), 12.7.1.3.5 gives only the memory side; check: on an EVM with a sensor sending a RAW16 (or RGB444/555) test pattern of known values, capture one line with TI's Linux and compare each 16-bit word with the pattern */
+#define CSI_DT_YUV422_8         0x1e
+#define CSI_DT_YUV422_10        0x1f
+#define CSI_DT_RAW12            0x2c
+#define   SHIM_DMACNTX_YUV422(v)  (((v) >> 26) & 3)
+#define   SHIM_DMACNTX_SIZE(v)    (((v) >> 20) & 3)
+#define   SHIM_DMACNTX_PCK12      BIT(18)
+
+/*
+ * Memory sample k of a group of four is the group's received sample
+ * csi_yuv422_order[mode][k] (0 U0, 1 Y0, 2 V0, 3 Y1); TRM Figure 12-517:
+ * MODE 11 Y1 V0 Y0 U0, 10 Y1 U0 Y0 V0, 01 V0 Y1 U0 Y0, 00 U0 Y1 V0 Y0
+ * (bits 31-0); Figure 12-518 the same with 16-bit samples.
+ */
+static const uint8_t csi_yuv422_order[4][4] = {
+    { 1, 2, 3, 0 },     /* 00: Y0 V0 Y1 U0 */
+    { 1, 0, 3, 2 },     /* 01: Y0 U0 Y1 V0 */
+    { 2, 1, 0, 3 },     /* 10: V0 Y0 U0 Y1 */
+    { 0, 1, 2, 3 },     /* 11: as received */
+};
+
+/*
+ * The bits of one unpacked sample of data type @dt (a YUV422 sample is
+ * one component, two a pixel) and the bytes of its memory container; 0
+ * bits: stored as received.
+ */
+static void csi_dt_sample(uint32_t dt, unsigned *bits, unsigned *cbytes)
 {
-    return SHIM_DMACNTX_DT(cntx) == CSI_SRC_DT_YUV422_8 ?
-           SHIM_DMACNTX_YUV422(cntx) : CSI_YUV422_AS_RECEIVED;
+    static const struct {
+        uint8_t dt, bits, cbytes;
+    } t[] = {
+        { 0x1f, 10, 2 },    /* YUV422 10-bit */
+        { 0x20, 12, 2 },    /* RGB444 */
+        { 0x21, 15, 2 },    /* RGB555 */
+        { 0x22, 16, 2 },    /* RGB565 */
+        { 0x23, 18, 4 },    /* RGB666 */
+        { 0x24, 24, 4 },    /* RGB888 */
+        { 0x28, 6, 1 },     /* RAW6 */
+        { 0x29, 7, 1 },     /* RAW7 */
+        { 0x2b, 10, 2 },    /* RAW10 */
+        { 0x2c, 12, 2 },    /* RAW12 */
+        { 0x2d, 14, 2 },    /* RAW14 */
+        { 0x2e, 16, 2 },    /* RAW16 */
+        { 0x2f, 20, 4 },    /* RAW20 */
+    };
+
+    for (size_t i = 0; i < ARRAY_SIZE(t); i++) {
+        if (t[i].dt == dt) {
+            *bits = t[i].bits;
+            *cbytes = t[i].cbytes;
+            return;
+        }
+    }
+    *bits = 0;
+    *cbytes = 1;
+}
+
+/*
+ * The SIZE_CFG values Table 12-467 gives a data type (bit n: SIZE_CFG n,
+ * over its pixel modes); 0: the table does not name it.
+ */
+static unsigned csi_dt_sizes(uint32_t dt)
+{
+    if (dt == CSI_DT_YUV422_8 || dt == 0x18 || dt == 0x1a) {
+        return BIT(0);                  /* YUV422-8, YUV420-8 */
+    }
+    if (dt == CSI_DT_YUV422_10 || dt == 0x19) {
+        return BIT(1);                  /* YUV422-10, YUV420-10 */
+    }
+    if (dt == 0x2a || dt == 0x28 || dt == 0x29 ||
+        (dt >= 0x30 && dt <= 0x37)) {
+        return BIT(0) | BIT(1) | BIT(2);    /* RAW6-8, user 8-bit */
+    }
+    if (dt >= 0x2b && dt <= 0x2e) {
+        return BIT(1) | BIT(2);         /* RAW10-16 */
+    }
+    return dt == 0x2f ? BIT(2) : 0;     /* RAW20 */
+}
+
+/* The frame being stored for one DMA context (csi2rx_fill()) */
+typedef struct CsiFill {
+    uint32_t frame;         /* frame number, moves the pattern */
+    uint32_t dt;            /* the context's data type */
+    unsigned bits, cbytes;  /* csi_dt_sample() */
+    unsigned order;         /* YUV422_MODE_CFG, 3 for other types */
+    bool pck12;             /* RAW12 stored packed */
+    uint32_t wire_line;     /* bytes of a line on the link */
+    uint32_t samples;       /* samples of a line */
+    uint32_t mem_line;      /* bytes of a line in memory */
+} CsiFill;
+
+/*
+ * Byte @p of a frame as the source sends it: the model's pattern (not
+ * TI's), YUV422-8 U 0x80, V 0x90 and the luma a ramp of the byte offset
+ * in the frame plus 4 a frame; a channel of another data type sends the
+ * same bytes.
+ */
+static uint8_t csi_wire_byte(uint64_t p, uint32_t frame)
+{
+    if (p & 1) {
+        return (uint8_t)((p >> 1) + frame * 4);
+    }
+    return (p & 2) ? 0x90 : 0x80;
+}
+
+/* @nbits bits from bit @bit of line @line's bytes from @base on, LE */
+static uint32_t csi_wire_bits(const CsiFill *f, uint64_t line, uint32_t base,
+                              uint32_t bit, unsigned nbits)
+{
+    uint64_t p = line * f->wire_line + base;
+    uint32_t v = 0;
+
+    for (unsigned k = 0; k < nbits; k++, bit++) {
+        if (csi_wire_byte(p + bit / 8, f->frame) & BIT(bit % 8)) {
+            v |= BIT(k);
+        }
+    }
+    return v;
+}
+
+/* Sample @i of line @line unpacked from the link's bytes (MIPI CSI-2) */
+static uint32_t csi_wire_sample(const CsiFill *f, uint64_t line, uint32_t i)
+{
+    uint64_t p = line * f->wire_line;
+    unsigned b = f->bits, g, gb;
+
+    switch (b) {
+    case 6:
+    case 7:
+    case 18:                    /* a little-endian bit stream */
+        return csi_wire_bits(f, line, 0, i * b, b);
+    case 10:
+    case 12:
+    case 14:
+        if (f->dt >= 0x20 && f->dt <= 0x22) {
+            break;              /* RGB444/555: a 16-bit word */
+        }
+        /* g samples: g MSB bytes, then their (b - 8)-bit LSBs */
+        g = b == 12 ? 2 : 4;
+        gb = g * b / 8;
+        return csi_wire_byte(p + i / g * gb + i % g, f->frame) << (b - 8) |
+               csi_wire_bits(f, line, i / g * gb + g, (i % g) * (b - 8),
+                             b - 8);
+    case 20:                    /* RAW20: 2 pixels in 5 bytes */
+        return csi_wire_byte(p + i / 2 * 5 + i % 2 * 2, f->frame) << 12 |
+               csi_wire_byte(p + i / 2 * 5 + i % 2 * 2 + 1, f->frame) << 4 |
+               csi_wire_bits(f, line, i / 2 * 5 + 4, (i % 2) * 4, 4);
+    case 24:                    /* RGB888: B G R */
+        return csi_wire_byte(p + i * 3, f->frame) |
+               csi_wire_byte(p + i * 3 + 1, f->frame) << 8 |
+               csi_wire_byte(p + i * 3 + 2, f->frame) << 16;
+    }
+    /* 16-bit little-endian words: RAW16, RGB565, RGB555, RGB444 */
+    {
+        uint32_t w = csi_wire_byte(p + i * 2, f->frame) |
+                     csi_wire_byte(p + i * 2 + 1, f->frame) << 8;
+
+        if (f->dt == 0x20) {    /* RGB444: R 15:12, G 10:7, B 4:1 */
+            return (w >> 12 & 0xf) << 8 | (w >> 7 & 0xf) << 4 |
+                   (w >> 1 & 0xf);
+        }
+        if (f->dt == 0x21) {    /* RGB555: R 15:11, G 10:6, B 4:0 */
+            return (w >> 11 & 0x1f) << 10 | (w >> 6 & 0x1f) << 5 |
+                   (w & 0x1f);
+        }
+        return w;
+    }
+}
+
+/* TIBcdmaCsiFill: the bytes the shim stores, from byte @off of the frame */
+static void csi2rx_fill(void *opaque, uint8_t *buf, size_t n, uint64_t off)
+{
+    const CsiFill *f = opaque;
+
+    for (size_t i = 0; i < n; i++, off++) {
+        uint64_t line = off / f->mem_line;
+        uint32_t b = off % f->mem_line, k;
+
+        if (f->pck12) {
+            uint32_t bit = b * 8, s = bit / 12, v = 0;
+
+            for (uint32_t j = 0; j < 2; j++) {
+                if (s + j < f->samples) {
+                    v |= csi_wire_sample(f, line, s + j) << (12 * j);
+                }
+            }
+            buf[i] = v >> (bit % 12);
+        } else if (!f->bits) {
+            /* as received; YUV422-8 in its mode's byte order */
+            k = f->order == 3 ? b :
+                (b & ~3U) | csi_yuv422_order[f->order][b & 3];
+            buf[i] = csi_wire_byte(line * f->wire_line + k, f->frame);
+        } else {
+            k = b / f->cbytes;
+            if (f->dt == CSI_DT_YUV422_10) {
+                k = (k & ~3U) | csi_yuv422_order[f->order][k & 3];
+            }
+            buf[i] = k < f->samples ?
+                     csi_wire_sample(f, line, k) >> (8 * (b % f->cbytes)) :
+                     0;
+        }
+    }
+}
+
+/*
+ * Set @f up for context value @cntx storing a line of @wire_line bytes
+ * (CSI_SRC_PIXELS pixels) of the source's frame @frame; returns the bytes
+ * of a line in memory.
+ */
+static uint32_t csi2rx_fill_init(CsiFill *f, uint32_t cntx,
+                                 uint32_t wire_line, uint32_t frame)
+{
+    uint32_t dt = SHIM_DMACNTX_DT(cntx);
+
+    memset(f, 0, sizeof(*f));
+    f->frame = frame;
+    f->dt = dt;
+    f->wire_line = wire_line;
+    csi_dt_sample(dt, &f->bits, &f->cbytes);
+    f->order = (dt == CSI_DT_YUV422_8 || dt == CSI_DT_YUV422_10) ?
+               SHIM_DMACNTX_YUV422(cntx) : 3;
+    if (!f->bits) {
+        f->mem_line = wire_line;
+        return f->mem_line;
+    }
+    f->samples = CSI_SRC_PIXELS * (dt == CSI_DT_YUV422_10 ? 2 : 1);
+    f->pck12 = dt == CSI_DT_RAW12 && (cntx & SHIM_DMACNTX_PCK12);
+    f->mem_line = f->pck12 ? DIV_ROUND_UP(f->samples * 12, 8) :
+                  f->samples * f->cbytes;
+    return f->mem_line;
 }
 
 /*
@@ -1137,11 +1370,13 @@ static void csi2rx_frame_tick(void *opaque)
         int i = csi2rx_cntx_takes(s, j, chans);
 
         if (i >= 0) {
+            CsiFill f;
+            uint32_t mem_line = csi2rx_fill_init(&f, cntx, s->src_bytes[i],
+                                                 s->frame);
             bool took = ti_bcdma_csi_frame(s->bcdma,
                                            CSI_PSIL_THREAD(s->instance, j),
-                                           s->frame, CSI_SRC_LINES,
-                                           s->src_bytes[i],
-                                           csi2rx_cntx_order(cntx));
+                                           CSI_SRC_LINES, mem_line,
+                                           csi2rx_fill, &f);
 
             sent |= took;
             overflow |= !took;
@@ -1289,6 +1524,18 @@ static void csi2rx_write(void *opaque, hwaddr off, uint64_t val,
         if (old & SHIM_VP_EN_CFG) {
             s->regs[store / 4] = (old & ~SHIM_VP_EN_CFG) |
                                  (v & SHIM_VP_EN_CFG);
+        }
+        break;
+    case SHIM_DMACNTX(0) ... SHIM_DMACNTX(31):
+        if ((off - SHIM_DMACNTX(0)) % 0x20 == 0 &&
+            csi_dt_sizes(SHIM_DMACNTX_DT(v)) &&
+            !(csi_dt_sizes(SHIM_DMACNTX_DT(v)) &
+              BIT(SHIM_DMACNTX_SIZE(v)))) {
+            qemu_log_mask(LOG_GUEST_ERROR, "ti-j784s4-csi2rx%d: DMACNTX_%d "
+                          "data type 0x%x with SIZE_CFG %u, not one TRM "
+                          "Table 12-467 gives it\n", s->instance,
+                          (int)((off - SHIM_DMACNTX(0)) / 0x20),
+                          SHIM_DMACNTX_DT(v), SHIM_DMACNTX_SIZE(v));
         }
         break;
     case CSIRX_ASF_INT_STATUS:

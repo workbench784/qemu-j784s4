@@ -39,6 +39,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(TIK3DmTimerV2State, TI_K3_DMTIMER_V2)
 #define TI_K3_DMTIMER_V2_CASCADE_CLK "cascade-clk"
 #define TI_K3_DMTIMER_V2_CASCADE_EN "cascade-en"
 #define TI_K3_DMTIMER_V2_MOD_RST    "mod-rst"
+#define TI_K3_DMTIMER_V2_SUSPEND    "suspend"
 
 struct TIK3DmTimerV2State {
     SysBusDevice parent_obj;
@@ -51,6 +52,7 @@ struct TIK3DmTimerV2State {
     QEMUTimer *timer;
     /* the end of the posted-write window (TWPS) */
     QEMUTimer *wp_timer;
+    QEMUTimer *pulse_timer;     /* end of a PT 0 pulse */
 
     /* the functional clock; unconnected: freq_hz */
     Clock *clk;
@@ -97,12 +99,15 @@ struct TIK3DmTimerV2State {
     bool pwm_ovf_seen;
     /* TRG cleared while running: modulation stops at the next overflow */
     bool pwm_stop_pending;
+    bool pulse_pending;         /* a PT 0 pulse is out */
+    bool pulse_idle;            /* the level it returns to */
     /* capture input level and captures since the edge logic was reset */
     bool cap_level;
     uint8_t cap_count;
     /* cascade: counting the previous timer's PWM edges */
     bool cascade_en;
     bool cascade_clk;
+    bool suspend;               /* PI_SUSPEND (emulation halt) */
     uint32_t presc_cnt;
     /*
      * 16-bit access (TRM 12.9.3.3.12): the upper half captured by an
@@ -117,7 +122,6 @@ struct TIK3DmTimerV2State {
 
     /* LOG_UNIMP / LOG_GUEST_ERROR given once (not migrated) */
     bool unimp_idle_logged;
-    bool unimp_emu_logged;
     bool storm_logged;
 };
 

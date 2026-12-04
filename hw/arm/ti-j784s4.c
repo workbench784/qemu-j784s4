@@ -124,7 +124,8 @@
  * - Hardware spinlock hwspinlock (0x30e00000, 256 locks): ti-k3-hwspinlock
  *   (sheet NAVSS0_SPINLOCK_0; node hwlock@30e00000 in
  *   k3-j784s4-j742s2-main-common.dtsi); MAIN PSC0 LPSC 0's module reset
- *   frees its locks (ti_j784s4_connect_spinlock_lpsc()).
+ *   frees its locks and resets the mailboxes
+ *   (ti_j784s4_connect_spinlock_lpsc()).
  * - GPMC0 (0x05390000, 1 KB, and its data window 0x20000000, 128 MB):
  *   ti-k3-gpmc (sheet 127_GPMC0; TRM 12.3.4), next to ELM0's ti-k3-elm,
  *   ti_j784s4_realize_elm_gpmc().
@@ -142,7 +143,8 @@
  *   connected.
  * - DMPAC0_DRU_0 (0x0F600000, 1 MB): ti-k3-dru as the DMPAC's UTC (sheet
  *   87_DMPAC0_DRU_0): 32 channels' configuration, enable and teardown,
- *   events into DMPAC0_INTD_0 inputs 96-192; no PSI-L TR intake.
+ *   events into DMPAC0_INTD_0 inputs 96-192; TRs from the main UDMA's
+ *   external channels over PSI-L (threads C8E0h-C8FFh).
  * - CODEC0/CODEC1 VBUSM write bandwidth limiters (0x48001000, 0x4800F000,
  *   4 KB each): ti-k3-bwlim (register workbook sheets
  *   26/27_cnm_wave521cl_main_0/1_pri_m_v), over the TRM map's
@@ -179,8 +181,9 @@
  *   GLBCE warm-up; see ti_j784s4_realize_vpac() and
  * docs/j784s4/blocks/vpac/model.md.
  *   Their UTC DRUs (ti-k3-dru: UTC0 0x03A00000 / 0x03E00000, UTC1
- *   0x03B00000 / 0x03F00000) with their events into the VPAC INTD; see
- *   ti_j784s4_realize_vpac_utc().
+ *   0x03B00000 / 0x03F00000) with their events into the VPAC INTD and
+ *   their TRs from the main UDMA's external channels over PSI-L
+ *   (threads C820h-C8DFh); see ti_j784s4_realize_vpac_utc().
  *
  * What is unimplemented
  * ---------------------
@@ -348,6 +351,7 @@
 #include "system/system.h"
 #include "system/cpus.h"
 #include "target/arm/internals.h"
+#include "target/arm/arm-powerctl.h"
 #include "system/runstate.h"
 #include "qemu/log.h"
 #include "qemu/timer.h"
@@ -1158,8 +1162,9 @@ static const struct {
  * GIC500SS_SPI_IN 792 / 793 / 921 / 953; the MAIN R5FSSn cores'
  * INTR_IN 364 / 362 / 482 / 483; MAIN2MCU_LVL_INTRTR0 IN 168 / 156 (to
  * the MCU R5s through the router) for the first two, the MCU R5FSS0
- * cores' INTR_IN 149 / 150 for the other two. The CLEC copies come with
- * the GIC lines.
+ * cores' INTR_IN 149 / 150 for the other two. The C7x CLEC copies come
+ * with the GIC lines: ti_j784s4_gic_spi_tap() gives every GIC SPI input
+ * to the CLEC input of the same number.
  */
 static const struct {
     int spi;
@@ -1358,9 +1363,15 @@ static bool ti_j784s4_realize_cbass_stubs(TIJ784S4State *s, Error **errp)
         /* the R5F cores' maps steer the cores' accesses */
         j784s4_r5_qos_connect(s, TI_K3_CBASS_QOS(dev),
                               ti_k3_cbass_qos_blocks[i].inst);
-        /* its EMMCSD4SS maps steer MMCSD1's DMA (j784s4_mmcsd1_translate) */
+        /*
+         * its EMMCSD4SS maps steer MMCSD1's DMA, CBASS_HC2_0's EMMC8SS
+         * maps MMCSD0's (j784s4_mmcsd_translate)
+         */
         if (!strcmp(ti_k3_cbass_qos_blocks[i].inst, "CBASS_RC0")) {
             s->cbass_qos_rc = dev;
+        }
+        if (!strcmp(ti_k3_cbass_qos_blocks[i].inst, "CBASS_HC2_0")) {
+            s->cbass_qos_hc2 = dev;
         }
         memory_region_add_subregion(get_system_memory(),
                                     ti_k3_cbass_qos_blocks[i].base,
@@ -1906,7 +1917,15 @@ static void ti_j784s4_r5_bootvec(void *opaque, int i, uint64_t bootvector)
  *
  * HW-VERIFY(cbass-qos): PBDG_RMST0/WMST0 are the maps of core 0's VBUSM peripheral port and RMST1/WMST1 core 1's; TI: sheets 21 and 229 name them per R5FSS without a core, appendix 008-route-id lists them as RMST0, WMST0, RMST1, WMST1 at +0x000/0x400/0x800/0xC00 as the CPU0/CPU1 maps of the memory CBASS; check: on an EVM give R5FSS1's PBDG_RMST1_MAP0 (0x45DCA900) ATYPE 1 with PVU1 enabled and no TLB entry, read 0x02800014 (UART0 LSR) from R5FSS1 core 1: an abort and a fault in PVU1's EXCEPTION_LOGGING_HEADER0 (0x30F81124) mean core 1's, none from core 0 the same read
  * HW-VERIFY(cbass-qos): an R5F core's intermediate-address (ATYPE 1) transaction reaches PVU0 for ORDERID 10-15 and PVU1 for 0-9 straight from its map; TI: Table 5-85 gives each PVU an OrderID range, sheets 6, 21, 226, 228, 229 have no GRP_MAP for these masters, the path to the PVUs is silent; check: on an EVM, both PVUs enabled with no TLB entries, R5FSS1 core 0 RMST_MAP0 (0x45DA8100) ATYPE 1 ORDERID Ah: a DDR read faults in PVU0's HEADER0 (0x30F80124), with ORDERID 0 in PVU1's
- * HW-VERIFY(cbass-qos): the R5F's ATYPE 1 access reaches the PVU with the core's own priv bit (supervisor 1, user 0), secure 0 and its default Priv ID; TI: 3.2.3 places the ISC at the initiator, 8.3.2.13 checks priv and secure; check: on an EVM, a PVU1 TLB entry with supervisor read only (PPERM SR): R5FSS1 core 0's read in SVC mode passes, in USR mode faults with code 3 and DATA2 bit 9 clear
+ * An ATYPE 1 access reaches the PVU as it leaves the core's ISC (TRM
+ * 3.2.3: the ISC sits where the initiator enters the interconnect; the
+ * port's Route ID picks it, hw/misc/ti-k3-cbass-isc.c): Priv-ID, secure
+ * and priv after its region for the address, the secure bit entering it
+ * the one the firewalls, null-error loggers and the CLEC take
+ * (ti_j784s4_who_issued_secure(): MCU R5F cores secure, MAIN ones
+ * non-secure). The PVU matches it against an entry's PSECURE (8.3.2.13,
+ * sheet 198 VIRT_TLB_ENTRY2 bit 21) and logs it in DATA2 bit 8.
+ * HW-VERIFY(cbass-qos): the R5F's ATYPE 1 access reaches the PVU with the core's own priv bit (supervisor 1, user 0), the secure bit of ti_j784s4_who_issued_secure() (MCU R5F 1, MAIN R5F 0) and its default Priv ID, each as the port's ISC region leaves it; TI: 3.2.3 places the ISC at the initiator, 8.3.2.13 checks priv and secure, the R5FSS chapter (6.3) is silent on the secure bit a core drives; check: on an EVM, a PVU1 TLB entry with supervisor read only (PPERM SR): R5FSS1 core 0's read in SVC mode passes, in USR mode faults with code 3 and DATA2 bit 9 clear; from the MCU R5F (CCS at TI's R5 SPL prompt) MCU_CBASS0 CPU0_RMST MAP0 (0x45D10100) ATYPE 1 ORDERID 0, PVU1 enabled with one PSECURE 0 entry for the page: the read faults with code 0 and DATA2 bit 8 set; with PSECURE 1 it translates
  */
 typedef struct J784S4R5Qos {
     const char *mem, *pbdg;         /* QoS blocks (instances); pbdg NULL */
@@ -1954,6 +1973,9 @@ static MemTxResult j784s4_r5_gate_rw(TIJ784S4R5Core *c, hwaddr addr,
     unsigned oid;
     bool mcu = !q->pbdg;
     TIK3PvuTxn t;
+    TIJ784S4Who w;
+    TIK3CbassIscAttrs ia;
+    uint16_t route;
 
     if (blk && (addr < J784S4_R5_VBUSP(mcu) ||
                 addr - J784S4_R5_VBUSP(mcu) >= J784S4_R5_VBUSP_SIZE(mcu))) {
@@ -1965,6 +1987,15 @@ static MemTxResult j784s4_r5_gate_rw(TIJ784S4R5Core *c, hwaddr addr,
                                 write);
     }
     oid = extract32(map, 4, 4);
+    route = pbdg ? (write ? q->route_pbdg_w : q->route_pbdg_r)
+                 : (write ? q->route_mem_w : q->route_mem_r);
+    ti_j784s4_who(attrs, write, &w);
+    ia = (TIK3CbassIscAttrs) {
+        .privid = q->priv_id,
+        .secure = ti_j784s4_who_issued_secure(&w, attrs),
+        .priv = !attrs.user,
+    };
+    ti_k3_cbass_isc_apply(ti_j784s4_unmodelled_isc(), route, addr, &ia);
     t = (TIK3PvuTxn) {
         .addr = addr,
         .len = len,
@@ -1972,11 +2003,10 @@ static MemTxResult j784s4_r5_gate_rw(TIJ784S4R5Core *c, hwaddr addr,
         .chan_class = 0,
         .atype = 1,
         .write = write,
-        .priv = !attrs.user,
-        .secure = attrs.secure,
-        .priv_id = q->priv_id,
-        .route_id = pbdg ? (write ? q->route_pbdg_w : q->route_pbdg_r)
-                         : (write ? q->route_mem_w : q->route_mem_r),
+        .priv = ia.priv,
+        .secure = ia.secure,
+        .priv_id = ia.privid,
+        .route_id = route,
     };
     return ti_k3_pvu_dma_rw(TI_K3_PVU(s->pvu[oid >= 10 ? 0 : 1]), &t, buf,
                             attrs);
@@ -2642,12 +2672,14 @@ static bool ti_j784s4_realize_uart(TIJ784S4State *s, AM64Uart *uart,
                          J784S4_MCU_UART_BAUDBASE : J784S4_UART_BAUDBASE);
     qdev_prop_set_chr(dev, "chardev", serial_hd(serial_index));
     /*
-     * TRM 12.1.6.1.1: the extended modem signals (DCD, RI, DTR, DSR) exist
-     * only on the MAIN domain instances; MCU_UART0 and WKUP_UART0 have CTS
-     * and RTS only.
+     * TRM 5.5.33.1: full modem handshaking is not supported "except for
+     * Main Domain UART0"; the data sheet's signal list gives UART0_DCDn,
+     * UART0_DSRn, UART0_DTRn and UART0_RIn and only CTSn/RTSn on UART1-9,
+     * MCU_UART0 and WKUP_UART0. So the extended modem signals (DCD, RI,
+     * DTR, DSR) exist on main_uart0 alone.
      */
-    qdev_prop_set_bit(dev, "modem-full",
-                      uart != &s->mcu_uart0 && uart != &s->wkup_uart0);
+    /* HW-VERIFY(uart): DSR*, DCD*, RI* read inactive in MSR and DTR* has no pin on main_uart1-9; TI: 5.5.33.1 and the data sheet pin list name them for MAIN UART0 only, 12.1.6.1.1 says "only module instance in MAIN domain"; check: on an EVM, MCR loopback off, read MSR[7:5] of main_uart2 with nothing attached (expect 0) */
+    qdev_prop_set_bit(dev, "modem-full", uart == &s->main_uart[0]);
     /*
      * -kernel skips TI's boot firmware (TF-A, U-Boot), which leaves the
      * console UART in 16x mode at 115200 8N1; the UART resets to MDR1 = 7
@@ -3392,6 +3424,9 @@ static bool ti_j784s4_realize_dru(TIJ784S4State *s, Error **errp)
     TIJ784S4DruGate *g = g_new0(TIJ784S4DruGate, 1);
 
     qdev_prop_set_string(DEVICE(&s->dru0), "name", "dru0");
+    /* its data accesses cross its initiator firewall 284 (ti-j784s4-fwl.c) */
+    qdev_prop_set_uint16(DEVICE(&s->dru0), "initiator-tag",
+                         TI_K3_INITIATOR_DRU0);
     /*
      * The main UDMAP's external channels reach DRU0's channels over PSI-L
      * (TRM Table 5-71: MSMC 0x4800-0x481F, destination 0xC800 + n)
@@ -3474,12 +3509,17 @@ static bool ti_j784s4_event_fabric(TIJ784S4State *s, Error **errp)
     ti_k3_ringacc_set_target_check(TI_K3_RINGACC(s->ringacc),
                                    ti_j784s4_fwl_access, &s->fwl,
                                    0x38000000);
+    /* ring memory accesses keep the pusher's credentials (10.2.4.2.2.4) */
+    ti_k3_ringacc_set_creds(TI_K3_RINGACC(s->ringacc), ti_j784s4_fwl_creds,
+                            &s->fwl);
     if (s->mcu_ringacc) {
         ti_k3_ringacc_set_route(TI_K3_RINGACC(s->mcu_ringacc),
                                 ti_j784s4_ring_route, s);
         ti_k3_ringacc_set_target_check(TI_K3_RINGACC(s->mcu_ringacc),
                                        ti_j784s4_fwl_access, &s->fwl,
                                        0x2b000000);
+        ti_k3_ringacc_set_creds(TI_K3_RINGACC(s->mcu_ringacc),
+                                ti_j784s4_fwl_creds, &s->fwl);
     }
     if (s->mcu_udmap) {
         ti_k3_udmap_set_etl(s->mcu_udmap, ti_j784s4_udmap_etl, s);
@@ -3797,6 +3837,9 @@ static bool ti_j784s4_realize_navss(TIJ784S4State *s, Error **errp)
 
     s->inta = DEVICE(ia);
     s->ringacc = DEVICE(ra);
+    /* the main proxy's target bursts reach its FIFOS (TRM 10.2.6.2.1.1) */
+    ti_sec_proxy_set_target_ring(&s->sec_proxy, TI_K3_RINGACC(ra),
+                                 0x38000000);
     /*
      * The path /machine/soc/main-ringacc reaches its properties; the
      * device itself is the SoC child "navss-ringacc" (added below), in
@@ -3915,6 +3958,51 @@ static void ti_j784s4_navss_virt_alias(TIJ784S4State *s, MemoryRegion *mr,
                                             0x10000000ULL * n +
                                             (base - 0x30000000), a, 1);
     }
+}
+
+/*
+ * MAIN NAVSS0's MODSS (the two timer managers, the CPTS, the two MODSS
+ * INTAs), VirtSS (PVU0/1) and NBSS are on MAIN PSC0 LPSC 0,
+ * LPSC_main_alwayson, whose module reset is that of all of MAIN NAVSS
+ * (TRM SPRUJ52E 5.3.2 Table 5-28, psc_mod_mnlp_main_alwayson_rst:
+ * MAIN_NAVSS_0 modss_rst / nbss_rst / virtss_rst mod_g_rst_n; 10.2.1.1
+ * lists the members of each subsystem). The PSC's "lpsc-rst" pulse of
+ * LPSC 0 (a GO into SwRstDisable or SyncReset) resets these blocks as the
+ * SoC reset does. The proxies and the interrupt router are not reset by
+ * it (not modelled).
+ */
+/* HW-VERIFY(power): a GO that takes MAIN PSC0 LPSC 0 (LPSC_main_alwayson) to SwRstDisable resets NAVSS0's timer managers, CPTS, MODSS INTAs, PVUs and north bridges; TI: TRM SPRUJ52E Table 5-28 (LPSC 0 drives MAIN_NAVSS_0 modss, nbss and virtss mod_g_rst_n), 10.2.1.1 (the members of MODSS, VirtSS, NBSS), silent on which registers each reset reaches; check: with JTAG on an MCU R5F only, write SETUP_0_0 (0x32200000) = 100, CPTS INT_ENABLE (0x310D0028) = 1, PVU0 DESTINATION_ID (0x30F80104) = 0x5A, then MDCTL_0 0x00400A00 = 0, PTCMD 0x00400120 = 1, MDCTL_0 = 3, PTCMD = 1: all three reading 0 again means the model is right */
+#define J784S4_NAVSS_MODSS_LPSC 0
+
+static void ti_j784s4_modss_lpsc_rst(void *opaque, int line, int level)
+{
+    TIJ784S4State *s = opaque;
+
+    if (!level) {
+        return;
+    }
+    for (int i = 0; i < 2; i++) {
+        device_cold_reset(DEVICE(&s->timermgr[i]));
+        if (s->pvu[i]) {
+            device_cold_reset(s->pvu[i]);
+        }
+        if (s->etl_inta[2 + i]) {
+            device_cold_reset(s->etl_inta[2 + i]);
+        }
+    }
+    if (s->main_cpts) {
+        device_cold_reset(s->main_cpts);
+    }
+    device_cold_reset(DEVICE(&s->nbss));
+}
+
+static bool ti_j784s4_connect_modss_lpsc(TIJ784S4State *s, Error **errp)
+{
+    return ti_j784s4_irq_add_sink(s, DEVICE(&s->main_psc), "lpsc-rst",
+                                  J784S4_NAVSS_MODSS_LPSC,
+                                  qemu_allocate_irq(ti_j784s4_modss_lpsc_rst,
+                                                    s, 0),
+                                  "modss-lpsc", errp);
 }
 
 /*
@@ -4165,6 +4253,9 @@ static bool ti_j784s4_realize_mcu_navss(TIJ784S4State *s, Error **errp)
         sysbus_mmio_map(SYS_BUS_DEVICE(ra), i, ra_base[i]);
     }
     s->mcu_ringacc = ra;
+    /* the MCU proxy's target bursts reach its FIFOS (TRM 10.2.6.2.1.1) */
+    ti_sec_proxy_set_target_ring(&s->sec_proxy_mcu, TI_K3_RINGACC(ra),
+                                 0x2b000000);
 
     object_property_add_child(OBJECT(s), "mcu-udmap", OBJECT(ud));
     qdev_prop_set_uint32(ud, "tisci-dev-id", 329);
@@ -4533,6 +4624,7 @@ static void ti_j784s4_sec_proxy_aliases(TIJ784S4State *s)
 }
 
 static uint32_t ti_j784s4_hfosc0_hz(uint32_t mcu_bootmode);
+static void j784s4_pll_pm_bcfg(void *opaque);
 
 static bool ti_j784s4_realize_tisci(TIJ784S4State *s, Error **errp)
 {
@@ -4760,6 +4852,13 @@ static void j784s4_clk_changed(void *opaque);
  * s->timer[0-19], mcu_timer0-9 s->timer[20-29]; pin index: TIMERIO0-7
  * 0-7, MCU_TIMERIO0-9 8-17.
  *
+ * The selected timer drives the pin only while its TCLR GPO_CFG is 0
+ * (timer_gpocfg, the pad direction: TRM 12.9.3.4.1.3.2 Table 12-500
+ * GPO_CFG 1 "capture input at device pins", 12.9.3.4.1.4.1 Table 12-502
+ * GPO_CFG 0 for PWM); with GPO_CFG 1 the pin is an input, the capture
+ * path still sees it, and timer-io-out reads low.
+ *
+ * HW-VERIFY(dmtimer): a pin whose timer has GPO_CFG 1 is not driven (timer-io-out low); TI: Tables 12-500/12-502 give GPO_CFG as the capture/PWM pin choice and sheet 241 says it "drives directly the timer_gpocfg port", the pad's level then silent; check: TIMER2 on TIMER_IO0 with SCPWM 1 stopped, set GPO_CFG, measure the pin (pull or float).
  * HW-VERIFY(dmtimer): MAIN TIMERIOn_CTRL OUT_SEL values 20-31 drive the pin low; TI: sheet 76 TIMERIOn_CTRL OUT_SEL lists 0-19, the rest reserved (the MCU sheet gives 0xA-0xF as low/high); check: OUT_SEL 20 with the pad muxed to TIMER_IO0, measure the pin.
  * HW-VERIFY(dmtimer): MCU_TIMERn_CTRL CAP_SEL values 10-15 give the capture input a low level; TI: sheet 76 MCU_TIMERn_CTRL CAP_SEL lists 0-9, the rest reserved; check: CAP_SEL 10, TCM 3, toggle every MCU_TIMER_IO pin, read TCAR_IT_FLAG.
  * HW-VERIFY(dmtimer): the cascade input and the TIMESYNC_INTRTR0 inputs take the timer's PWM line as a level (TRG, PT and SCPWM as programmed); TI: 5.5.8.3 and appendix sheet 1 (TIMER14-19_TIMER_PWM_OUT_0), Table 12-490 "TIMER_TIMER_PWM_0 ... Level"; a pulse's width at the router silent; check: route TIMER14's PWM through TIMESYNC_INTRTR0 to a CPTS hardware push input and compare the timestamps with the timer's period.
@@ -4790,7 +4889,9 @@ static void j784s4_timerio_update(TIJ784S4State *s, bool mcu)
     for (int p = 0; p < npins; p++) {
         uint32_t sel = j784s4_timer_cmmr(s, mcu, J784S4_TIMERIO_CTRL + 4 * p) &
                        (mcu ? 0xf : 0x1f);
-        bool level = sel < ntimers ? s->timer_pwm[tbase + sel] :
+        bool level = sel < ntimers ?
+                     (s->timer_pwm[tbase + sel] &&
+                      !s->timer_gpocfg[tbase + sel]) :
                      mcu ? (sel & 1) : false;
 
         qemu_set_irq(s->timerio_out[pbase + p], level);
@@ -4841,21 +4942,53 @@ static int j784s4_timer_genf_of(TIJ784S4State *s, int i)
         return (v & 0x7) == 6 ? 4 : -1;
     }
     if (local >= 16 && (v & J784S4_TIMER_CLKSEL_AFS_SRC_EN)) {
-        return -1;      /* McASP frame sync (not modelled, logged) */
+        return -1;      /* a McASP frame sync: j784s4_timer_afs_of() */
     }
     return (v & 0xf) >= 12 ? (int)(v & 0xf) - 12 : -1;
 }
 
-/* Timer @i's edge clock: the cascade, else a GENF CLK_SEL, else none. */
+/*
+ * TIMER16-19_CLKSEL AFS_SRC_EN (sheet 76): the timer counts the rising
+ * edges of the McASP frame sync pin AFS_SRC_SEL picks (19:16: 2m
+ * McASPm_AFSR, 2m + 1 McASPm_AFSX, 10-15 "0"), through its prescaler,
+ * by the cascade's edge input; CASCADE_EN of TIMER17/19 overrides it
+ * (the sheet's note). Returns the AFS_SRC_SEL value, or -1 when off.
+ *
+ * HW-VERIFY(dmtimer): with AFS_SRC_EN the timer counts the frame sync pin's rising edges, the level being the pad's (the McASP's GPIO drive or a level from outside), and a McASP frame sync generated in McASP function is not seen (the model's frame sync generator drives no pin level); TI: sheet 76 TIMERn_CLKSEL "Use AFS input selected by afs_src_sel value" as the timer clock, which edge silent; check: McASP1 AFSX as GPIO output (PFUNC 0x02B10010 bit 28, PDIR 0x02B10014 bit 28), TIMER16_CLKSEL 0x00108140 = 0x00830000, TIMER16 TCLR 0x02500038 = 3, set and clear PDOUT 0x02B10018 bit 28 ten times: TCRR 0x0250003C = 10 (rising edges only).
+ */
+static bool j784s4_mcasp_fs(TIJ784S4State *s, unsigned src);
+
+static int j784s4_timer_afs_of(TIJ784S4State *s, int i)
+{
+    uint32_t v;
+
+    if (i < 16 || i >= 20) {
+        return -1;
+    }
+    v = j784s4_timer_cmmr(s, false, J784S4_TIMER_CLKSEL + 4 * i);
+    return v & J784S4_TIMER_CLKSEL_AFS_SRC_EN ? (int)extract32(v, 16, 4) :
+           -1;
+}
+
+/* edge source 2 + 5 (after the five GENF lines): a McASP frame sync */
+#define J784S4_TIMER_EDGE_AFS       (2 + TI_J784S4_TIMER_GENF_NUM)
+
+/*
+ * Timer @i's edge clock: the cascade, else a McASP frame sync, else a
+ * GENF CLK_SEL, else none.
+ */
 static void j784s4_timer_edge_update(TIJ784S4State *s, int i)
 {
     bool mcu = i >= 20;
     int local = mcu ? i - 20 : i;
     uint32_t v = j784s4_timer_cmmr(s, mcu, J784S4_TIMER_CTRL + 4 * local);
     int g = j784s4_timer_genf_of(s, i);
+    int afs = j784s4_timer_afs_of(s, i);
     uint8_t src = (local & 1) && (v & J784S4_TIMER_CTRL_CASCADE_EN) ? 1 :
+                  afs >= 0 ? J784S4_TIMER_EDGE_AFS :
                   g >= 0 ? 2 + g : 0;
     bool level = src == 1 ? s->timer_pwm[i - 1] :
+                 src == J784S4_TIMER_EDGE_AFS ? j784s4_mcasp_fs(s, afs) :
                  src >= 2 ? s->timer_genf[src - 2] : false;
     qemu_irq clk, en;
 
@@ -4920,6 +5053,15 @@ static void j784s4_timer_pwm(void *opaque, int i, int level)
     if (!(local & 1) && s->timer_edge_src[i + 1] == 1) {
         j784s4_timer_edge_update(s, i + 1);
     }
+}
+
+/* A timer's timer_gpocfg (TCLR GPO_CFG): the direction of its pad. */
+static void j784s4_timer_gpocfg(void *opaque, int i, int level)
+{
+    TIJ784S4State *s = opaque;
+
+    s->timer_gpocfg[i] = level;
+    j784s4_timerio_update(s, i >= 20);
 }
 
 static void j784s4_timerio_in(TIJ784S4State *s, bool mcu, int pin, int level)
@@ -5076,6 +5218,20 @@ static bool ti_j784s4_realize_stog(TIJ784S4State *s, Error **errp)
         sysbus_connect_irq(sbd, 0,
                            qdev_get_gpio_in(s->esm[j784s4_stog[i].esm],
                                             j784s4_stog[i].event));
+        /*
+         * The flush input from the unprotected side's reset (TRM SPRUJ52E
+         * 3.2.7.3): ipphy_to_rti_gpu_stog8's one target, RTI15, is on MAIN
+         * PSC0 LPSC 86 (LPSC_gpucom, Table 5-11), whose module reset level
+         * ("lpsc-mrst") drives the gasket's "ext-flush".
+         */
+        /* HW-VERIFY(bus): ipphy_to_rti_gpu_stog8's flush input is RTI15's module reset (MAIN PSC0 LPSC 86 in SwRstDisable or SyncReset entered from Disable or Enable), so while that LPSC holds RTI15 in reset the gasket is in hardware flush (FLUSH.EXT_FL 1, accesses to RTI15 end in a bus error); out of a machine reset the input is low (FLUSH reads 0, the sheet's reset) although the LPSC starts in SwRstDisable; TI: TRM 3.2.7.3 "the flush input [is shared] with the reset of the unprotected side", Table 5-11 puts RTI15 on LPSC_gpucom, the gasket's name and its Table 5-197 self-test target (RTI15_CFG 0x022F0000) give RTI15 as its target; silent on which reset line reaches each gasket and on EXT_FL out of PORz; check: on the EVM with PSC0 power domain 20 on, set MDCTL86 (0x00400B58) = 3 and PTCMD (0x00400120) = 1 << 20, then MDCTL86 = 0 and GO again, read 0x02616010: the model is right if it reads 0x80000000, and a read of 0x022F0000 aborts */
+        if (!strcmp(j784s4_stog[i].name, "ipphy-to-rti-gpu-stog8") &&
+            !ti_j784s4_irq_add_sink(s, DEVICE(&s->main_psc), "lpsc-mrst",
+                                    86, qdev_get_gpio_in_named(dev,
+                                                               "ext-flush", 0),
+                                    "stog8-ext-flush", errp)) {
+            return false;
+        }
     }
     return true;
 }
@@ -5286,6 +5442,12 @@ static void j784s4_mcasp_axr_update(TIJ784S4State *s)
     if (!s->main_ctrlmmr) {
         return;
     }
+    /* TIMER16-19 clocked by a frame sync pin (AFS_SRC_EN) */
+    for (int i = 16; i < 20; i++) {
+        if (s->timer_edge_src[i] == J784S4_TIMER_EDGE_AFS) {
+            j784s4_timer_edge_update(s, i);
+        }
+    }
     for (int n = 1; n < TI_J784S4_MCASP_NUM; n++) {
         uint32_t v = 0;
 
@@ -5304,6 +5466,7 @@ static void j784s4_mcasp_axr_update(TIJ784S4State *s)
 static void j784s4_epwm_ctrl_written(TIJ784S4State *s, hwaddr offset,
                                      uint32_t value);
 static void j784s4_atl_ws_written(TIJ784S4State *s, hwaddr offset);
+static void j784s4_dphy_tx_ctrl_written(TIJ784S4State *s, hwaddr offset);
 static void j784s4_atl_ws_update(TIJ784S4State *s);
 static bool j784s4_fanout(TIJ784S4State *s, const char *name,
                           DeviceState *src, const char *gpio, int idx,
@@ -5380,6 +5543,7 @@ static void j784s4_main_clksel(void *opaque, hwaddr offset, uint32_t value)
         j784s4_mcasp_axr_update(s);                     /* MCASPn_CTRL */
     }
     j784s4_atl_ws_written(s, offset);   /* ATL_xWSn_SEL, AUDIO_REFCLKn */
+    j784s4_dphy_tx_ctrl_written(s, offset);     /* DPHY_TXn_CTRL */
     if (offset == J784S4_DDR_CFG_LOAD && (value >> 28) == 0x6) {
         uint32_t cfg0 = 4, cfg1 = 1;
 
@@ -5489,7 +5653,7 @@ static const uint32_t j784s4_mcu_ctrl_sel_regs[][3] = {
  */
 /* HW-VERIFY(clk): OBSCLK1_CTRL CLK_SEL (C7x / A72 cluster observation clocks), CLKOUT_CTRL, PCIE_REFCLKn_CLKSEL (ACSPCIE pad mux, OUT_CLK_EN), DPI0_CLK_CTRL (EXT_CLKSEL, data/sync edges), EDP0_CLK_CTRL, EFUSE_CLKSEL and MCU_EFUSE_CLKSEL, SPI3_CLKSEL and MCU_SPI1_CLKSEL MSTR_LB_CLKSEL only store their R/W fields: no modelled device reads them, and TISCI's BOARD0 OBSCLK1_IN (157/280) lists OBSCLK0's 32 sources, not OBSCLK1_CTRL's four, so it is left unlinked; TI: sheet 76 per register (field lists), TISCI clocks.html (157/280 parents 281-312); check: none needed for software (pins and controllers QEMU has no model of); for OBSCLK1, SET_CLOCK_PARENT 157/280 to parent 282 and read 0x00108004 and 0x00108000 */
 /* HW-VERIFY(clk): WKUP_USART_CLKSEL (WKUP_UART0 FCLK before WKUP_PER_CLKSEL: MCU PLL1 HSDIV3 or MAIN PLL1 HSDIV5) and WKUP_GPIO_CLKSEL (MCU_SYSCLK0 / 8, CLK_32K, CLK_12M_RC) are stored only: TISCI gives WKUP_UART0 parent 1 WKUP_USART_CLKSEL_OUT0 a fixed 96 MHz and WKUP_GPIO0/1 no mux, and the UART and GPIO models take no rate from them; TI: sheet 76 WKUP_USART_CLKSEL, WKUP_GPIO_CLKSEL; TRM SPRUJ52E Table 5-35 (WKUP_UART_0 FCLK, WKUP_GPIO_0 VBUS_CLK); check: write WKUP_USART_CLKSEL 0x43008064 = 1 and GET_FREQ (0x010e) 397/1: 96000000 unchanged means TISCI does not follow it either */
-/* HW-VERIFY(clk): MAIN_SYSCLK_CTRL SYSCLK0_GATE / SYSCLK1_GATE, HFOSC1_CTRL PD_C / BP_C and the six *_CLKGATE_CTRL NOGATE overrides only store: a gated MAIN_SYSCLK0 would stop every MAIN bus (no model of a hung SoC), HFOSC1 has no rate in the model whether powered or not, and auto clock gating is invisible to software; the NOGATE resets are the sheet's (fields marked "X, efuse" read as the sheet's whole-register reset); TI: sheet 76 MAIN_SYSCLK_CTRL, HFOSC1_CTRL (reset 80h), WKUP/MCU/MAIN_CLKGATE_CTRLn; check: on an EVM read 0x43018280-0x43018294 after power-on and compare with 33h, 3h, 1A0010A0h, 8h, 0, 0 */
+/* HW-VERIFY(clk): MAIN_SYSCLK_CTRL SYSCLK0_GATE / SYSCLK1_GATE, and the six *_CLKGATE_CTRL NOGATE overrides only store: a gated MAIN_SYSCLK0 would stop every MAIN bus (no model of a hung SoC), and auto clock gating is invisible to software; the NOGATE resets are the sheet's (fields marked "X, efuse" read as the sheet's whole-register reset); TI: sheet 76 MAIN_SYSCLK_CTRL, WKUP/MCU/MAIN_CLKGATE_CTRLn; check: on an EVM read 0x43018280-0x43018294 after power-on and compare with 33h, 3h, 1A0010A0h, 8h, 0, 0 */
 #include "ti-j784s4-clk-regs.c.inc"
 
 /*
@@ -5724,6 +5888,52 @@ static void j784s4_hfosc0_clkloss_event(TIJ784S4State *s)
         qemu_set_irq(qdev_get_gpio_in(s->esm[TI_J784S4_ESM_WKUP],
                                       J784S4_WKUP_ESM_HFOSC0_CLKLOSS),
                      s->dmsc.hfosc0_stopped);
+    }
+}
+
+/*
+ * "hfosc1-hz" (uint32, settable at run time): the crystal or clock the
+ * board puts on OSC1_XI/XO, 0 (the default) for none. TRM SPRUJ52E Table
+ * 5-36 and 5.4.1: 19.2, 20, 24, 25, 26 or 27 MHz, or 22.5792 / 24.576 MHz
+ * for audio; any other rate is refused. It runs only while HFOSC1_CTRL
+ * says so (ti_dmsc_hfosc1_rate()) and feeds the MAIN PLLs whose CLKSEL
+ * picks it and the DCCs' HFOSC1 input.
+ */
+static const uint32_t j784s4_hfosc1_rates[] = {
+    19200000, 20000000, 24000000, 25000000, 26000000, 27000000,
+    22579200, 24576000,
+};
+
+static void j784s4_get_hfosc1_hz(Object *obj, Visitor *v, const char *name,
+                                 void *opaque, Error **errp)
+{
+    uint32_t hz = TI_J784S4(obj)->dmsc.hfosc1_hz;
+
+    visit_type_uint32(v, name, &hz, errp);
+}
+
+static void j784s4_set_hfosc1_hz(Object *obj, Visitor *v, const char *name,
+                                 void *opaque, Error **errp)
+{
+    TIJ784S4State *s = TI_J784S4(obj);
+    uint32_t hz;
+    bool ok = false;
+
+    if (!visit_type_uint32(v, name, &hz, errp)) {
+        return;
+    }
+    for (size_t i = 0; i < ARRAY_SIZE(j784s4_hfosc1_rates); i++) {
+        ok |= hz == j784s4_hfosc1_rates[i];
+    }
+    if (hz && !ok) {
+        error_setg(errp, "hfosc1-hz %u: not an HFOSC1 rate of TRM Table "
+                   "5-36 (19.2, 20, 24, 25, 26, 27, 22.5792 or 24.576 MHz)",
+                   hz);
+        return;
+    }
+    s->dmsc.hfosc1_hz = hz;
+    if (DEVICE(s)->realized) {
+        j784s4_clk_changed(s);
     }
 }
 
@@ -6174,6 +6384,24 @@ static void j784s4_pll_warm_reset(TIJ784S4State *s, bool mcu, bool next)
     }
 }
 
+/*
+ * A MAIN R5F core (entry @i, 2-7: R5FSS0-2 cores 0 and 1) whose LPSC
+ * (PSC0 93/94, 96/97, 122/123, TRM SPRUJ52E Table 5-11) has MDCTL.RESETISO
+ * set: a MAIN warm reset leaves it running, with its VIM and RAT (TRM
+ * SPRUJ52E 5.3.7.5 step 3 and its Note: with LPSC 93 and 94 isolated
+ * "resets and clocks are not affected by the RESET_REQz signal"); the PSC
+ * keeps the LPSC (ti_k3_psc_next_reset_warm()), the DMSC the core's state
+ * (ti_dmsc_r5_main_reset()). A MAIN power-on reset takes it as before.
+ */
+/* HW-VERIFY(r5f): a MAIN R5F core whose PSC0 LPSC has MDCTL.RESETISO set runs on through a MAIN warm reset (RESET_REQz, SW_MAIN_WARMRST) without losing its registers, its VIM or its RAT, and its TISCI device stays ON; TI: TRM SPRUJ52E 5.3.7.5 step 3 and its Note (isolated LPSCs 93 and 94: "resets and clocks are not affected"), 12.9.2.2.4 ("the R5FSS and the RTI are not reset"); whether the core's cluster-level logic (its SEC_MMR CLSTR config, the interconnect it fetches through in the MAIN domain) also stays up is not said; check: on the EVM, TI's SDK with MAIN R5FSS0 core 0 running a firmware that toggles a GPIO or counts in its TCM, with its device requested with MSG_FLAG_DEVICE_RESET_ISO (MDCTL_93 0x00400B74 bit 12 set), trigger SW_MAIN_WARMRST from the MCU R5 (unlock WKUP partition 6: 0x43019008 = 0x68ef3490, 0x4301900c = 0xd172bc5a; 0x43018174 = 0x00060000): the model is right if the core's counter keeps rising across the reset */
+static bool j784s4_main_r5_reset_isolated(TIJ784S4State *s, int i)
+{
+    static const uint8_t lpsc[] = { 93, 94, 96, 97, 122, 123 };
+
+    return i >= 2 && (size_t)(i - 2) < ARRAY_SIZE(lpsc) &&
+           ti_k3_psc_module_reset_iso(&s->main_psc, lpsc[i - 2]);
+}
+
 static void j784s4_main_reset_bh(void *opaque)
 {
     TIJ784S4State *s = opaque;
@@ -6199,25 +6427,29 @@ static void j784s4_main_reset_bh(void *opaque)
     for (int i = 0; i < s->a72_num; i++) {
         j784s4_cpu_hold(&s->a72[i]);
     }
+    warm = (src & (TI_J784S4_RST_SRC_SW_MAIN_WARMRST |
+                   TI_J784S4_RST_SRC_RESET_REQZ_PIN)) &&
+           !(src & (TI_J784S4_RST_SRC_PORZ_PIN |
+                    TI_J784S4_RST_SRC_SW_MAIN_POR));
     for (int i = 2; i < TI_J784S4_R5F_NUM; i++) {
         if (object_dynamic_cast(OBJECT(&s->r5[i].cpu), TYPE_ARM_CPU) &&
-            DEVICE(&s->r5[i].cpu)->realized) {
+            DEVICE(&s->r5[i].cpu)->realized &&
+            !(warm && j784s4_main_r5_reset_isolated(s, i))) {
             j784s4_cpu_hold(&s->r5[i].cpu);
             device_cold_reset(DEVICE(&s->r5[i].vim));
             device_cold_reset(DEVICE(&s->r5[i].rat));
         }
     }
-    warm = (src & (TI_J784S4_RST_SRC_SW_MAIN_WARMRST |
-                   TI_J784S4_RST_SRC_RESET_REQZ_PIN)) &&
-           !(src & (TI_J784S4_RST_SRC_PORZ_PIN |
-                    TI_J784S4_RST_SRC_SW_MAIN_POR));
     if (warm) {
         /* a MAIN warm reset: ESM0 sees ESM_RST (INFO.LAST_RESET 1) */
         ti_k3_esm_next_reset_warm(TI_K3_ESM(s->esm[TI_J784S4_ESM_MAIN]));
         j784s4_pll_warm_reset(s, false, false);
+        /* reset-isolated LPSCs and their domains are spared */
+        ti_k3_psc_next_reset_warm(&s->main_psc);
     }
     j784s4_main_reset_devices(s, warm);
     j784s4_usart_div_resync(s, false);
+    s->main_psc.warm_next = false;
     j784s4_mtog_reset(s, false);
     j784s4_timerio_resync(s);
     j784s4_mcasp_axr_update(s);     /* MCASPn_CTRL back to 0 */
@@ -6846,11 +7078,14 @@ static void j784s4_wkup_ctrlmmr_write(void *opaque, hwaddr offset,
          */
         ti_j784s4_warm_reset_request(s, TI_J784S4_RST_SRC_SW_MCU_WARMRST);
     } else if (offset >= 0x8080 && offset <= 0x80f0 && (value & 1)) {
-        /* MAIN_PLLn_CLKSEL CLK_SEL 1: HFOSC1, a board input of no rate */
-        qemu_log_mask(LOG_UNIMP, "j784s4: MAIN_PLL%u_CLKSEL selects "
-                      "HFOSC1, a board clock the model has no rate for: "
-                      "the PLL's outputs read 0 Hz\n",
-                      (unsigned)(offset - 0x8080) / 4);
+        /* MAIN_PLLn_CLKSEL CLK_SEL 1: HFOSC1, off or not fitted: 0 Hz */
+        if (!ti_dmsc_hfosc1_rate(&s->dmsc)) {
+            qemu_log_mask(LOG_GUEST_ERROR, "j784s4: MAIN_PLL%u_CLKSEL "
+                          "selects HFOSC1, which is not running (no "
+                          "board crystal, hfosc1-hz, or HFOSC1_CTRL PD_C "
+                          "set): the PLL's outputs read 0 Hz\n",
+                          (unsigned)(offset - 0x8080) / 4);
+        }
     } else if (offset >= 0x1c000 && offset < 0x1c000 + 4 * 101) {
         /*
          * WKUP PADCONFIGn: a WKUP_EVT kept over the power-on out of
@@ -6929,7 +7164,7 @@ const char *const ti_j784s4_sec_fuse_names[TI_J784S4_SEC_FUSE_NUM] = {
     "bmpkh", "smek", "bmek", "kek", "soc-uid",
 };
 /* HW-VERIFY(efuse): DEVICE_FEATURE0-7 read every feature-enabled bit as 1, MAIN_FEATURE_STAT1 every _EN bit 1 (0x000db000), MAIN_FEATURE_STAT0 every _DIS bit 0, and MCU MSMC_CFG MEM_SIZE 0110b (8 MB, register 0x00000600); TI: workbook sheet 76 gives these fields reset X (efuse); the fused values of a real TDA4VH part are not listed; check: U-Boot: md.l 0x43000060 8 (DEVICE_FEATURE0-7), md.l 0x00100040 2 (MAIN_FEATURE_STAT0/1), md.l 0x40f04030 1 (MSMC_CFG): compare with the model's defaults (qtest /j784s4-efuse/defaults; DEVICE_FEATURE0 0x000000ff, 0x00000000 0x000db000, 0x00000600) and put the board's values into the machine's efuse= file */
-/* HW-VERIFY(efuse): every other fuse-loaded field reads 0: the POK trims (POK_TRIM and OVER_VOLT_DET, bits 7:0 of the POK control registers) and the other trims, the *_LBIST_SIG signatures, the UFS PHY calibration values, FUSE_CRC_STAT and WKUP_FUSE_CRC_STAT (no CRC error), MAIN_POR_TO_CTRL TIMEOUT_PER; TI: workbook sheet 76 marks these fields reset X (efuse); no value is given; check: U-Boot before anything writes them: md.l 0x43018110 0xe (POK controls, bits 7:0), md.l 0x0010c280 0x10 (LBIST_SIG), md.l 0x0010c320 1 and md.l 0x4300c320 1 (CRC status), md.l 0x43018104 1: a real chip shows its own trims and signatures (record them for efuse=); the model is right for the CRC status if both read 0 */
+/* HW-VERIFY(efuse): every other fuse-loaded field reads 0: the POK trims (POK_TRIM and OVER_VOLT_DET, bits 7:0 of the POK control registers) and the other trims, the UFS PHY calibration values, FUSE_CRC_STAT and WKUP_FUSE_CRC_STAT (no CRC error), MAIN_POR_TO_CTRL TIMEOUT_PER; TI: workbook sheet 76 marks these fields reset X (efuse); no value is given; check: U-Boot before anything writes them: md.l 0x43018110 0xe (POK controls, bits 7:0), md.l 0x0010c320 1 and md.l 0x4300c320 1 (CRC status), md.l 0x43018104 1: a real chip shows its own trims (record them for efuse=); the model is right for the CRC status if both read 0 */
 #include "ti-j784s4-efuse.c.inc"
 
 #define J784S4_EFUSE_KEY(inst, off) \
@@ -7037,6 +7272,13 @@ static uint32_t j784s4_efuse_get(TIJ784S4State *s, int inst, uint32_t offset)
     return e->reset & e->fuse;
 }
 
+void ti_j784s4_efuse_mac(TIJ784S4State *s, uint8_t mac[6])
+{
+    stw_be_p(mac, j784s4_efuse_get(s, J784S4_CMMR_MCU, J784S4_MCU_MAC_ID1));
+    stl_be_p(mac + 2, j784s4_efuse_get(s, J784S4_CMMR_MCU,
+                                       J784S4_MCU_MAC_ID0));
+}
+
 /* @reset with the fuse bits of register @offset of @inst from the fuses */
 static uint32_t j784s4_efuse_reset(TIJ784S4State *s, int inst,
                                    uint32_t offset, uint32_t reset)
@@ -7055,6 +7297,45 @@ static void j784s4_efuse_set(TIJ784S4State *s, int inst, uint32_t offset,
     g_hash_table_insert(s->efuse_ovr, J784S4_EFUSE_KEY(inst, offset),
                         GUINT_TO_POINTER(val));
 }
+
+/* MAIN LBIST instances in CTRL_MMR0 (0x00100000 + sheet 76 offset) */
+/*
+ * The 20 MAIN *_LBIST_* register blocks (CTRL_MMR0 offsets C000h-C1BFh
+ * and C500h-C5FFh) are CTRL_MMR0 partition 3 registers like any other:
+ * writes need partition 3's LOCK3_KICK0/1 unlock (TRM SPRUJ52E 5.1.2.3)
+ * and each register has a Proxy1 copy at +2000h (5.1.2.4; sheet 76 lists
+ * them, e.g. DMPAC_LBIST_SEED0_PROXY at E048h). The model serves them
+ * through the CTRL_MMR (j784s4_lbist_one(), ti_k3_ctrlmmr_add_overlay()),
+ * so the lock, the proxy addresses, claims and fault capture apply.
+ */
+/* HW-VERIFY(safety): an LBIST run (BIST_RUN, *_LBIST_CTRL bits 27:24, written Fh: sheet 76 starts LBIST only "if all bits are 1", so 1h-Eh start nothing) runs for the ti-k3-lbist "lbist-run-ns" (10 us, hw/misc/ti-k3-safety.c lbist_ctrl_written) with *_LBIST_STAT BIST_RUNNING (bit 15) 1, then BIST_DONE (bit 31) 1, and *_LBIST_MISR reads the TRM's expected MISR of the instance whatever pattern counts and seeds were programmed; TI: TRM 5.5.21.1.1.3-22 give the expected MISR per instance for TI's programming, 12.10.4.2.4.2 the sequence; no run time, and nothing on the MISR of another programming (U-Boot k3_bist.c polls BIST_DONE); check: run TI's LBIST (U-Boot k3_bist or the SDL LBIST example) on a block that is off, e.g. DMPAC (CTRL_MMR0 0x0010C040: STAT 0x0010C058, MISR 0x0010C05C; partition 3 unlocked by 0x0010D008 = 68EF3490, 0x0010D00C = D172BC5A): the time from BIST_RUN to BIST_DONE is the run time the model takes as 10 us, and MISR = 53E1EF7B; repeat with one pattern count changed: a different MISR shows the limit of the model */
+static const struct {
+    const char *name;
+    hwaddr off;
+    uint32_t misr;
+    hwaddr sig;     /* its *_LBIST_SIG (sheet 76), the expected MISR */
+} j784s4_lbist[] = {
+    { "main_r5fss0_lbist", 0xc000, 0x71d66f87, 0xc280 },
+    { "main_r5fss1_lbist", 0xc020, 0x71d66f87, 0xc284 },
+    { "dmpac_lbist", 0xc040, 0x53e1ef7b, 0xc288 },
+    { "vpac0_lbist", 0xc060, 0x5c43b468, 0xc28c },
+    { "c7x0_lbist", 0xc080, 0x57b0478f, 0xc290 },
+    { "c7x1_lbist", 0xc0a0, 0x57b0478f, 0xc294 },
+    { "c7x2_lbist", 0xc0c0, 0x57b0478f, 0xc298 },
+    { "c7x3_lbist", 0xc0e0, 0x57b0478f, 0xc29c },
+    { "a72ss0_lbist", 0xc100, 0x14df0200, 0xc2a0 },
+    { "a72ss1_lbist", 0xc120, 0x14df0200, 0xc2a4 },
+    { "vpac1_lbist", 0xc180, 0xec6abe22, 0xc2b0 },
+    { "main_r5fss2_lbist", 0xc1a0, 0x71d66f87, 0xc2c0 },
+    { "a72ss0_core0_lbist", 0xc500, 0x87da5a92, 0xc600 },
+    { "a72ss0_core1_lbist", 0xc520, 0x87da5a92, 0xc620 },
+    { "a72ss0_core2_lbist", 0xc540, 0x87da5a92, 0xc640 },
+    { "a72ss0_core3_lbist", 0xc560, 0x87da5a92, 0xc660 },
+    { "a72ss1_core0_lbist", 0xc580, 0x87da5a92, 0xc680 },
+    { "a72ss1_core1_lbist", 0xc5a0, 0x87da5a92, 0xc6a0 },
+    { "a72ss1_core2_lbist", 0xc5c0, 0x87da5a92, 0xc6c0 },
+    { "a72ss1_core3_lbist", 0xc5e0, 0x87da5a92, 0xc6e0 },
+};
 
 /*
  * The machine's fuse values: MCU MAC_ID0/1 from the MCU CPSW's NIC (its
@@ -7094,6 +7375,19 @@ static void j784s4_efuse_seed(TIJ784S4State *s)
                          ldl_le_p("QEMU-J784S4-EVM0" + 4 * i));
     }
     /* the SoC variant's part (J742S2: PKG 7), or the jtag-user-id property */
+    /*
+     * The MAIN *_LBIST_SIG registers (sheet 76: "Contains expected MISR
+     * output value", MISR_SIG reset X, efuse): each instance's expected
+     * MISR, the value its *_LBIST_MISR gives after TI's run (TRM
+     * 5.5.21.1.1.3-22, j784s4_lbist[]), so software comparing the two
+     * (TRM 12.10.4.2: the system processor checks the MISR against the
+     * expected signature) sees a passing run.
+     * HW-VERIFY(safety): the 20 MAIN *_LBIST_SIG registers (CTRL_MMR0 C280h-C2C0h, C600h-C6E0h) read the expected MISR of TRM 5.5.21.1.1 for their instance (DMPAC_LBIST_SIG 0x0010C288 = 53E1EF7Bh), MCU_LBIST_SIG and SMS_LBIST_SIG read 0; TI: sheet 76 gives MISR_SIG reset X (efuse), "Contains expected MISR output value", no value; the TRM's expected MISRs are for TI's programming of 5.5.21.1.1; check: U-Boot md.l 0x0010c280 18 and md.l 0x0010c600 8 (every 20h) on the EVM and compare with 5.5.21.1.1's values
+     */
+    for (int i = 0; i < ARRAY_SIZE(j784s4_lbist); i++) {
+        j784s4_efuse_set(s, J784S4_CMMR_MAIN, j784s4_lbist[i].sig,
+                         j784s4_lbist[i].misr);
+    }
     j784s4_efuse_set(s, J784S4_CMMR_WKUP, J784S4_WKUP_JTAG_USER_ID,
                      s->jtag_user_id);
     if (s->variant == TI_J784S4_VARIANT_TDA4XP) {
@@ -7586,7 +7880,8 @@ static bool j784s4_ctrlmmr_stub_modelled(int inst, uint32_t off)
                off == J784S4_WKUP_SMS_WFI_STATUS ||
                off == J784S4_WKUP_IO_VOLTAGE_STAT ||
                off == 0x4020 ||         /* WKUP_GPIO_CTRL */
-               off == 0x4030;           /* WKUP_I2C0_CTRL */
+               off == 0x4030 ||         /* WKUP_I2C0_CTRL */
+               off == 0x8014;           /* HFOSC1_CTRL (ti_dmsc_hfosc1_rate) */
     }
     return false;
 }
@@ -8134,6 +8429,7 @@ static bool ti_j784s4_realize_ctrlmmr(TIJ784S4State *s, Error **errp)
         ti_dmsc_set_clksel_reflect(&s->dmsc, j784s4_clksel_reflect, s);
         ti_dmsc_set_clk_regs(&s->dmsc, j784s4_clk_reg_read,
                              j784s4_clk_reg_write, s);
+        ti_dmsc_set_pm_bcfg_hook(&s->dmsc, j784s4_pll_pm_bcfg, s);
     }
 
     return true;
@@ -9121,6 +9417,89 @@ static bool ti_j784s4_mcspi_resets(TIJ784S4State *s, Error **errp)
 }
 
 /*
+ * The MAIN UARTs' module resets (TRM SPRUJ52E 5.3.2 Table 5-28: MAIN_PSC_0
+ * psc_mod_mnlp_main_mcanss_9/10/11 drive MAIN_UART_0-1 / 2-3 / 4-9
+ * usart_mod_g_rst_n, "Module Reset"; 5.2.2 Table 5-11: those are LPSC 43
+ * UART0-1, 44 UART2-3, 45 UART4-9, PD_mcanss). The PSC's "lpsc-rst" pulse
+ * (a GO into SwRstDisable or SyncReset) resets every UART of that LPSC as
+ * a system reset does; a GO into Disable keeps them. MCU_UART0 (LPSC 0)
+ * and WKUP_UART0 (LPSC 3) are on WKUP_PSC0 always-on LPSCs software cannot
+ * take into reset (Table 5-13): nothing wired there.
+ */
+/* HW-VERIFY(uart): a GO that takes MAIN PSC0 LPSC 43/44/45 to SwRstDisable resets every register of UART0-1/2-3/4-9 to its reset value (MDR1 7, LCR 0, SCR 0, the divisor 0); TI: TRM SPRUJ52E Table 5-28 names psc_mod_mnlp_main_mcanss_9/10/11 as the usart_mod_g_rst_n source, Table 5-11 puts UART0-9 under LPSC 43-45, silent on which registers the module reset reaches; check: on the EVM (UART8 the console, so use UART2 at 0x02820000) with LPSC 44 in Enable write SCR 0x02820040 = 0x5A, then MDCTL44 0x00400AB0 NEXT = 0, PTCMD 0x00400120 = 2, NEXT = 3, PTCMD = 2, read SCR: 0 means the model is right */
+#define J784S4_UART_LPSC_FIRST  43
+
+static void ti_j784s4_uart_lpsc_rst(void *opaque, int n, int level)
+{
+    TIJ784S4State *s = opaque;
+    static const uint8_t first[3] = { 0, 2, 4 }, num[3] = { 2, 2, 6 };
+
+    if (!level) {
+        return;
+    }
+    for (int i = first[n]; i < first[n] + num[n] &&
+                           i < TI_J784S4_MAIN_UART_NUM; i++) {
+        am64_uart_module_reset(&s->main_uart[i]);
+    }
+}
+
+static bool ti_j784s4_uart_lpsc(TIJ784S4State *s, Error **errp)
+{
+    for (int k = 0; k < 3; k++) {
+        if (!ti_j784s4_irq_add_sink(s, DEVICE(&s->main_psc), "lpsc-rst",
+                                    J784S4_UART_LPSC_FIRST + k,
+                                    qemu_allocate_irq(ti_j784s4_uart_lpsc_rst,
+                                                      s, k),
+                                    "uart-lpsc-rst", errp)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/*
+ * The MCU ADCs' module resets (TRM SPRUJ52E 5.3.2 Table 5-28: WKUP_PSC_0
+ * psc_mod_wklp_mcu_adc_0/1 drive MCU_ADC_0/1 rst_mod_g_rst_n, "ADC0/1
+ * Reset"; 5.2.2 Table 5-13: LPSC_mcu_adc_0 15, LPSC_mcu_adc_1 16, PD 0).
+ * The PSC's "lpsc-rst" pulse (a GO into SwRstDisable or SyncReset) resets
+ * that ADC as a system reset does; a GO into Disable keeps it. TRIG_SEL
+ * and GPI_MODE_EN live in MCU_CTRL_MMR0's MCU_ADCn_CTRL, which the module
+ * reset does not reach: the ADC is told them again from the register.
+ */
+/* HW-VERIFY(adc): a GO that takes WKUP PSC0 LPSC 15/16 to SwRstDisable resets every ADC12 register of MCU_ADC0/1 (CLKDIV 0, STEPCONFIGn 40000h, IDLECONFIG 0) and leaves MCU_CTRL_MMR0 MCU_ADCn_CTRL as it was; TI: TRM SPRUJ52E Table 5-28 names psc_mod_wklp_mcu_adc_0/1 as the source of MCU_ADC_0/1 rst_mod_g_rst_n, silent on which registers it reaches; check: on the EVM with LPSC 15 in Enable write 0x4020004C (CLKDIV) = 7, then MDCTL15 0x42000A3C NEXT = 0, PTCMD 0x42000120 = 1, NEXT = 3, PTCMD = 1, read CLKDIV: 0 means the model is right */
+#define J784S4_ADC_LPSC_FIRST   15
+
+static void ti_j784s4_adc_lpsc_rst(void *opaque, int n, int level)
+{
+    TIJ784S4State *s = opaque;
+    uint32_t ctrl;
+
+    if (!level || !s->adc[n]) {
+        return;
+    }
+    device_cold_reset(s->adc[n]);
+    ctrl = address_space_ldl_le(&address_space_memory,
+                                J784S4_MCU_CTRL_MMR0 + J784S4_MCU_ADC0_CTRL +
+                                4 * n, MEMTXATTRS_UNSPECIFIED, NULL);
+    ti_k3_adc_set_trig_sel(TI_K3_ADC(s->adc[n]), extract32(ctrl, 0, 5));
+    ti_k3_adc_set_gpi_mode(TI_K3_ADC(s->adc[n]), extract32(ctrl, 16, 1));
+}
+
+static bool ti_j784s4_adc_lpsc(TIJ784S4State *s, Error **errp)
+{
+    for (int n = 0; n < TI_J784S4_ADC_NUM; n++) {
+        if (!ti_j784s4_irq_add_sink(s, DEVICE(&s->wkup_psc), "lpsc-rst",
+                                    J784S4_ADC_LPSC_FIRST + n,
+                                    qemu_allocate_irq(ti_j784s4_adc_lpsc_rst,
+                                                      s, n),
+                                    "adc-lpsc-rst", errp)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/*
  * The clock stop handshake of MAIN PSC0's PD_mcanss LPSCs (TRM SPRUJ52E
  * 5.2.2 Table 5-11): LPSC 34-37 MCAN0-3, 38 MCAN4-9, 39 MCAN10-17, 41
  * MCSPI0-3, 42 MCSPI4-7. A GO that cuts the clock of one of these LPSCs
@@ -9132,11 +9511,12 @@ static bool ti_j784s4_mcspi_resets(TIJ784S4State *s, Error **errp)
  * resets, ti_j784s4_i2c_lpsc_rst()). MCU_MCAN0/1, MCU_SPI0-2 and the
  * MCU/WKUP UARTs and I2Cs are on WKUP_PSC0 LPSCs software cannot switch
  * off (Table 5-13), I2C0 on PSC0 LPSC 7 with other modules: no handshake
- * wired there.
+ * wired there. LPSC 3 MCASP0-4 (PWRIDLESYSCONFIG.IDLEMODE, 12.5.2.3.9).
  */
 #define J784S4_MCAN0_LPSC       34
 #define J784S4_UART0_LPSC       43
 #define J784S4_I2C1_LPSC        46
+#define J784S4_MCASP_LPSC       3       /* LPSC_per_audio: MCASP0-4 */
 
 static void ti_j784s4_clkstop_wire(TIJ784S4State *s, unsigned lpsc,
                                    DeviceState *dev)
@@ -9212,6 +9592,9 @@ static void ti_j784s4_clkstop(TIJ784S4State *s)
         ti_j784s4_clkstop_wire(s, J784S4_I2C1_LPSC + (i - 1) / 3,
                                s->i2c[i]);
     }
+    for (int i = 0; i < TI_J784S4_MCASP_NUM; i++) {
+        ti_j784s4_clkstop_wire(s, J784S4_MCASP_LPSC, DEVICE(&s->mcasp[i]));
+    }
 }
 
 /*
@@ -9236,6 +9619,12 @@ static const hwaddr j784s4_codec_bwlim_base[4] = {
 #define J784S4_DMPAC_SDE_BASE       0x0f500000ULL
 #define J784S4_DMPAC_SDE_RAM_BASE   0x0f540000ULL
 #define J784S4_DMPAC_DRU_BASE       0x0f600000ULL
+/*
+ * First PSI-L destination thread of the VPAC / DMPAC UTCs (TRM Table
+ * 5-71: VPAC/DMPAC 4820h-48FFh; csl_psilcfg_thread_map.h
+ * CSL_PSILCFG_NAVSS_MAIN_VPAC_DMPAC_PSILD_THREAD_OFFSET)
+ */
+#define J784S4_PSIL_VPAC_DMPAC      0xc820
 
 static bool ti_j784s4_realize_mailbox(TIMailboxState *mb, unsigned id,
                                       hwaddr base, Error **errp)
@@ -9618,8 +10007,8 @@ static bool ti_j784s4_realize_ipc(TIJ784S4State *s, Error **errp)
      * 0x0F540000 (TRM 2.1), over the register stub. Its "intr" outputs
      * (BLK_DONE, FRAME_DONE, READ_ERROR, WRITE_ERROR) go to DMPAC0_INTD_0
      * IP_INTR_IN_16..19 (wired in ti_j784s4_realize_dmpac_intd()) and
-     * its "hts-init" / "hts-tstart" inputs come from the HTS, whose
-     * model has no init/tstart outputs: not connected.
+     * its "hts-init" / "hts-tstart" inputs come from the HTS through
+     * the DMPAC top block (ti_j784s4_realize_dmpac_foco()).
      */
     if (!sysbus_realize(SYS_BUS_DEVICE(&s->dmpac_sde), errp)) {
         return false;
@@ -9639,10 +10028,12 @@ static bool ti_j784s4_realize_ipc(TIJ784S4State *s, Error **errp)
      * at DRU0's offsets; no MMU and no CHCORE region). Its COMPLETE,
      * ERROR, LOCAL_OUT events and PROT_ERR go to DMPAC0_INTD_0 (wired in
      * ti_j784s4_realize_dmpac_intd()); a channel's CHOES0 global event
-     * takes DRU0's route. Its TRs come from the UDMA over PSI-L
-     * (CHAN_TYPE_OWNER 1), which the DRU model does not take: channels
-     * are configured, enabled and torn down, the SET registers raise
-     * their events, but no TR runs.
+     * takes DRU0's route. Its TRs come from the main UDMA's external
+     * channels over PSI-L (CHAN_TYPE_OWNER 1): its channel n is PSI-L
+     * destination thread C8E0h + n (TRM Table 5-71 gives VPAC/DMPAC
+     * 4820h-48FFh; TI's PDK csl_psilcfg_thread_map.h the split:
+     * DMPAC_TC0_CC 48E0h, 32 threads), so echan k reaches it when GCFG
+     * UTC_CTRL + k lands there.
      * HW-VERIFY(dmpac): DMPAC0_DRU_0 has no PRI_MASK0 (+40h), MMU (+A000h) or CHCORE submission sets (+A0000h): they read 0 and a write is dropped; its CHATOMIC_DEBUG ATOMIC_SUBMIT_CURR_TR words (+80000h + 100h c) read the channel's head TR and a write there is dropped too, no address error; TI: sheet 87 and the TRM map list none of the first three, sheet 87 gives the CURR_TR fields as R and Table 10-236 no atomic direct submission for the DMPAC DRU, silent on what a write there does; check: on a board read 0x0F600040 and 0x0F6A0000, then write 0x0F600040 = 1 and read it again, and write 0x0F680000 = 1 (0 read back, no fault, means the model is right)
      * HW-VERIFY(dmpac): DMPAC0_DRU_0 has 32 channels at DRU0's 0x100 stride (CHNRT 0x0F640000 + 0x100 c, CHRT 0x0F660000 + 0x100 c); TI: the register sheet gives no count or stride, the appendix gives COMPLETE/ERROR/LOCAL_OUT_EVENT_OUT_0-31 into DMPAC0_INTD_0 and the TRM map regions of DRU0's layout; check: on a board with DMPAC0's LPSC on, write 0x80000 (CHAN_TYPE_OWNER) to 0x0F641F00 (CHNRT CFG of channel 31), read it back (0x80000), and read 0x0F642000 (channel 32: 0 and the write ignored or faulting)
      */
@@ -9653,6 +10044,10 @@ static bool ti_j784s4_realize_ipc(TIJ784S4State *s, Error **errp)
     qdev_prop_set_uint32(DEVICE(&s->dmpac_dru), "num-queues", 5);
     qdev_prop_set_bit(DEVICE(&s->dmpac_dru), "cpu-submit", false);
     qdev_prop_set_bit(DEVICE(&s->dmpac_dru), "forced-teardown", false);
+    object_property_set_link(OBJECT(&s->dmpac_dru), "udmap",
+                             OBJECT(&s->main_udmap), &error_abort);
+    qdev_prop_set_uint32(DEVICE(&s->dmpac_dru), "psil-thread",
+                         J784S4_PSIL_VPAC_DMPAC + 0xc0);
     if (!sysbus_realize(SYS_BUS_DEVICE(&s->dmpac_dru), errp)) {
         return false;
     }
@@ -10010,8 +10405,63 @@ static void j784s4_pll_init_values(TIK3PllState *pll, bool mcu,
     qdev_prop_set_array(DEVICE(pll), "init-values", vals);
 }
 
+/*
+ * BOARD_CONFIG_PM received (the DMSC's hook): TI's firmware sets every PLL
+ * to its "PLL Defaults" for the board's HFOSC0, except what the "PLL No
+ * Reinit Defaults" table excludes "from reinitializing when PM board
+ * configuration is received" (TISCI 12.02.03 5_soc_doc/j784s4/pll_data):
+ * MAIN_0 HSDIV6, and MAIN_8, 9, 12, 26-28 "CLKOUT and HSDIV0", taken here
+ * as the whole PLL (CTRL, M, FRAC, M2) and its HSDIV0. A guest's earlier
+ * change to any other output is overwritten.
+ */
+/* HW-VERIFY(clk): on BOARD_CONFIG_PM TI's firmware re-writes CTRL, FREQ_CTRL0/1, DIV_CTRL and HSDIV_CTRLn of every PLL in its PLL Defaults table, except MAIN PLL0 HSDIV6 and, of MAIN PLL8, 9, 12, 26, 27, 28, CTRL, FREQ_CTRL0/1, DIV_CTRL and HSDIV0 (left as they were); TI: TISCI 12.02.03 5_soc_doc/j784s4/pll_data "PLL No Reinit Defaults" lists those outputs as "excluded from reinitializing when PM board configuration is received" and says no more (whether the excluded PLLs' M/FRAC/M2 are rewritten is read from "CLKOUT" being excluded); check: from a CCS-attached MCU R5F before the SPL sends its board configuration, unlock and change MAIN PLL1 HSDIV_CTRL0 (0x00681080), MAIN PLL0 HSDIV_CTRL6 (0x00680098) and MAIN PLL8 FREQ_CTRL0 (0x00688030), run the SPL to its prompt and read them: TI's default back in 0x00681080, the changed values kept in the other two mean the model is right */
+static void j784s4_pll_pm_bcfg(void *opaque)
+{
+    TIJ784S4State *s = opaque;
+    unsigned num;
+    const J784S4PllDefault *d = j784s4_pll_default_table(s->mcu_bootmode,
+                                                         &num);
+
+    for (unsigned i = 0; i < num; i++) {
+        TIK3PllState *pll = d[i].mcu ? &s->mcu_pll : &s->main_pll;
+        unsigned n = d[i].slot;
+
+        if (!(d[i].no_reinit & BIT(0))) {   /* CLKOUT reinitialised */
+            ti_k3_pll_set_reg(pll, n, 0x30, d[i].m, UINT32_MAX);
+            ti_k3_pll_set_reg(pll, n, 0x34, d[i].frac, UINT32_MAX);
+            ti_k3_pll_set_reg(pll, n, 0x38, 0x01000001 | (d[i].m2 << 16),
+                              UINT32_MAX);
+            ti_k3_pll_set_reg(pll, n, 0x20,
+                              d[i].frac ? 0x00018013 : 0x00018010,
+                              UINT32_MAX);
+        }
+        for (unsigned h = 0; h < 10; h++) {
+            if (d[i].hsdiv[h] && !(d[i].no_reinit & BIT(h))) {
+                ti_k3_pll_set_reg(pll, n, 0x80 + 4 * h,
+                                  0x8000 | (d[i].hsdiv[h] - 1), UINT32_MAX);
+            }
+        }
+    }
+    ti_dmsc_clk_regs_changed(&s->dmsc);
+}
+
+/*
+ * No boot (TRM SPRUJ52E 4.3.3 Table 4-12: MCU Only 0, primary B 1,
+ * A 111, BOOTMODE[4] = 1): both ROMs are bypassed with minimal setup and
+ * no PLL locked, so no firmware leaves its PLL values either: every PLL
+ * keeps its workbook reset (CTRL 80010011h: bypassed, off, STAT.LOCK 0).
+ * Dev boot (BOOTMODE[4] = 0) runs the SMS ROM as after a primary image.
+ */
+/* HW-VERIFY(clk): with No boot (MCU_BOOTMODE[6] 0, [5:3] 111, BOOTMODE[0] 1, BOOTMODE[4] 1) every MCU and MAIN PLL reads its workbook reset (CTRL 80010011h, FREQ_CTRL0 10h, DIV_CTRL 01020001h, HSDIV_CTRLn 0, STAT 0) when a debugger first attaches; TI: TRM SPRUJ52E 4.3.3 Table 4-12 says only "minimal setup", "no PLLs locked" and that both ROMs are bypassed; check: EVM with those pins, attach CCS to MCU R5FSS0 core 0 (or the DMSC's debug port) after power-on and read 0x40D00020, 0x40D00024, 0x00680020, 0x00680024 and 0x00680098 (MAIN PLL0 HSDIV6): 80010011h, 0, 80010011h, 0, 0 mean the model is right */
+static bool j784s4_no_boot(uint32_t mcu_bootmode, uint32_t main_bootmode)
+{
+    return !(mcu_bootmode & BIT(6)) && ((mcu_bootmode >> 3) & 7) == 7 &&
+           (main_bootmode & BIT(0)) && (main_bootmode & BIT(4));
+}
+
 static bool j784s4_pll(TIK3PllState *pll, const uint32_t *cfg, unsigned n,
-                       hwaddr base, uint32_t bootmode, Error **errp)
+                       hwaddr base, uint32_t bootmode, bool rom_ran,
+                       Error **errp)
 {
     QList *list = qlist_new();
 
@@ -10022,7 +10472,9 @@ static bool j784s4_pll(TIK3PllState *pll, const uint32_t *cfg, unsigned n,
     /* the reference for the lock time: HFOSC0 by the boot pins */
     qdev_prop_set_uint32(DEVICE(pll), "fref-hz",
                          ti_j784s4_hfosc0_hz(bootmode));
-    j784s4_pll_init_values(pll, base == J784S4_MCU_PLL_BASE, bootmode);
+    if (rom_ran) {
+        j784s4_pll_init_values(pll, base == J784S4_MCU_PLL_BASE, bootmode);
+    }
     if (!sysbus_realize(SYS_BUS_DEVICE(pll), errp)) {
         return false;
     }
@@ -10431,6 +10883,21 @@ static void j784s4_psc_direct_boot(TIJ784S4State *s)
     }
 }
 
+/* PLLSTAT.LOCK of WKUP_PLLCTRL0 and PLLCTRL0: MCU PLL0's and PLL0's lock */
+static bool j784s4_wkup_pllctrl_locked(void *opaque)
+{
+    TIJ784S4State *s = opaque;
+
+    return ti_k3_pll_get_reg(&s->mcu_pll, 0, 0x24) & 1;
+}
+
+static bool j784s4_main_pllctrl_locked(void *opaque)
+{
+    TIJ784S4State *s = opaque;
+
+    return ti_k3_pll_get_reg(&s->main_pll, 0, 0x24) & 1;
+}
+
 static bool ti_j784s4_realize_pll_psc(TIJ784S4State *s, Error **errp)
 {
     /*
@@ -10495,10 +10962,14 @@ static bool ti_j784s4_realize_pll_psc(TIJ784S4State *s, Error **errp)
     }
     if (!(j784s4_pll(&s->mcu_pll, j784s4_mcu_pll_cfg,
                       ARRAY_SIZE(j784s4_mcu_pll_cfg), J784S4_MCU_PLL_BASE,
-                      s->mcu_bootmode, errp) &&
+                      s->mcu_bootmode,
+                      !j784s4_no_boot(s->mcu_bootmode, s->main_bootmode),
+                      errp) &&
            j784s4_pll(&s->main_pll, j784s4_main_pll_cfg,
                       ARRAY_SIZE(j784s4_main_pll_cfg), J784S4_MAIN_PLL_BASE,
-                      s->mcu_bootmode, errp) &&
+                      s->mcu_bootmode,
+                      !j784s4_no_boot(s->mcu_bootmode, s->main_bootmode),
+                      errp) &&
            j784s4_psc(&s->wkup_psc, 2, 22, j784s4_wkup_lpsc_pd,
                       ARRAY_SIZE(j784s4_wkup_lpsc_pd), J784S4_WKUP_PSC_BASE,
                       errp) &&
@@ -10523,6 +10994,9 @@ static bool ti_j784s4_realize_pll_psc(TIJ784S4State *s, Error **errp)
             sysbus_mmio_get_region(SYS_BUS_DEVICE(&s->pllctrl[i]), 0));
         /* a GOSET or PLLCTL change: SYSCLK0's TISCI rates follow */
         ti_k3_pllctrl_set_notify(&s->pllctrl[i], j784s4_clk_changed, s);
+        ti_k3_pllctrl_set_lock_source(&s->pllctrl[i],
+                                      i ? j784s4_main_pllctrl_locked :
+                                          j784s4_wkup_pllctrl_locked, s);
     }
     /*
      * TISCI SET_DEVICE and SET_DEVICE_RESETS drive the devices' LPSCs, and
@@ -10579,16 +11053,16 @@ static bool ti_j784s4_realize_pll_psc(TIJ784S4State *s, Error **errp)
 #define J784S4_CC_CFG_BASE          0x4d21000000ULL
 
 /*
- * The CLEC's MRR.S check (TRM 9.2.2.2.3) on a non-secure access: QEMU's
- * Cortex-R5F has no security state (its accesses are non-secure), so an
- * R5F core's access enters its ISC as secure, the secure bit TI's R5 SPL
- * relies on, and leaves it as the ISC region for the address says (TRM
- * 3.2.3.1: an ISC can "Assert, De-assert or pass-through secure bit";
+ * The CLEC's MRR.S check (TRM 9.2.2.2.3) on a non-secure access: an R5F
+ * core's access enters its ISC with the secure bit
+ * ti_j784s4_who_issued_secure() gives it, the reading the firewalls and
+ * null-error loggers share (its HW-VERIFY there: MCU cores secure, as TI's
+ * R5 SPL needs for MRR_512/513, S = 1 at reset; MAIN cores non-secure),
+ * and leaves it as the ISC region for the address says (TRM 3.2.3.1;
  * hw/misc/ti-k3-cbass-isc.c, the core's CPUn_RMST/WMST ports): its
- * default region passes it through at reset, so the R5F cores are secure
- * until their ISC is set to clear the bit. The A72s never get here (the
- * gate below); qtest and the stand-ins are secure in the CLEC itself.
- * HW-VERIFY(c7x): the R5F cores' accesses reach the CLEC as secure (TI's tiboot3 R5 SPL writes MRR_512/513, S = 1 at reset, in program_mpu_clec_events() and boots); TI: TRM 3.2.3.1 gives each initiator an ISC that can "Assert, De-assert or pass-through secure bit", configured by DMSC only (the appendix ISC sheet: MCU_R5FSS0 4 regions per ISC), and TISCI's firewalls.txt names separate secure and non-secure R5F hosts (main_0_r5_0_secure / main_0_r5_0_nonsecure, MCU_0_R5_0 non-secure and MCU_0_R5_1 secure), so the bit is set per transaction by the ISC region, not by the core's mode; silent only on the default ISC setting on a GP part and on the secure bit an R5F core issues; check: from the MCU R5F (CCS) write 0x4102C100 to 0x7A001000 (MRR_512) and read it back: no data abort and 0x4102C100; then set the core's CPU0_RMST ISC DEF_CONTROL NONSEC (0x45810080 |= 0x100000) and read 0x78011000 (MRR_1, S = 1): a data abort
+ * default region passes it through at reset. The A72s never get here
+ * (the gate below); qtest and the stand-ins are secure in the CLEC
+ * itself.
  */
 static bool ti_j784s4_clec_secure(MemTxAttrs attrs, hwaddr addr, bool write)
 {
@@ -10600,7 +11074,8 @@ static bool ti_j784s4_clec_secure(MemTxAttrs attrs, hwaddr addr, bool write)
         return false;
     }
     ia = (TIK3CbassIscAttrs) {
-        .privid = w.privid, .secure = true, .priv = !attrs.user,
+        .privid = w.privid, .secure = ti_j784s4_who_issued_secure(&w, attrs),
+        .priv = !attrs.user,
     };
     addr += J784S4_CLEC_BASE;
     ti_k3_cbass_isc_apply(ti_j784s4_unmodelled_isc(),
@@ -10632,6 +11107,22 @@ static bool ti_j784s4_realize_clec(TIJ784S4State *s, Error **errp)
         !sysbus_realize(SYS_BUS_DEVICE(&s->cc_cfg), errp)) {
         g_free(g);
         return false;
+    }
+    /*
+     * The CLEC's C7x outputs to the cores present (appendix sheet 2:
+     * C7X_COREPAC(4 + k)_EVENT_OUT_OUT_0..5 to C71SSk_CORE0
+     * MSMC_C7X_EVT_IN_0..5); a part without C71SSk leaves them open
+     */
+    for (int k = 0; k < ti_j784s4_c7x_num(s); k++) {
+        DeviceState *c7x = DEVICE(&s->c7x[k]);
+
+        for (int e = 0; e < TI_J784S4_C7X_CLEC_EVTS; e++) {
+            qemu_irq in = qdev_get_gpio_in_named(c7x, TI_J784S4_C7X_CLEC_EVT,
+                                                 e);
+
+            qdev_connect_gpio_out_named(DEVICE(&s->clec), TI_K3_CLEC_C7X_EVT,
+                                        k * TI_K3_CLEC_C7X_EVTS + e, in);
+        }
     }
     g->s = s;
     g->dru = sysbus_mmio_get_region(SYS_BUS_DEVICE(&s->clec), 0);
@@ -11303,6 +11794,39 @@ static bool ti_j784s4_navss_dma_aliases(TIJ784S4State *s, Error **errp)
 }
 
 /*
+ * MAIN NAVSS0's UDMASS (the main UDMA, the ring accelerator and the
+ * UDMASS INTA) is on MAIN PSC0 LPSC 0, LPSC_main_alwayson (TRM SPRUJ52E
+ * 5.2.2 Table 5-11), whose module reset is that of all of MAIN NAVSS
+ * (5.3.2 Table 5-28, psc_mod_mnlp_main_alwayson_rst, MAIN_NAVSS_0
+ * udmass_rst_mod_g_rst_n). The PSC's "lpsc-rst" pulse of LPSC 0 (a GO
+ * into SwRstDisable or SyncReset) resets the three blocks as the SoC
+ * reset does: every ring's configuration and occupancy, the UDMA's
+ * global and channel registers, the INTA's maps and status.
+ */
+/* HW-VERIFY(power): a GO that takes MAIN PSC0 LPSC 0 (LPSC_main_alwayson) to SwRstDisable resets the main UDMA, ring accelerator and UDMASS INTA; TI: TRM SPRUJ52E Table 5-28 (LPSC 0 drives MAIN_NAVSS_0 udmass mod_g_rst_n), Table 5-11 (PD 0 cannot be disabled, silent on LPSC 0 itself); check: with JTAG on an MCU R5F only, write RING_BA_LO of ring 10 (0x31080A40) = 0x80001000 and UTC_CTRL (0x3115001C) = 0xC800, then MDCTL_0 0x00400A00 = 0, PTCMD 0x00400120 = 1, MDCTL_0 = 3, PTCMD = 1: both reading 0 again means the model is right */
+#define J784S4_UDMASS_LPSC      0
+
+static void ti_j784s4_udmass_lpsc_rst(void *opaque, int line, int level)
+{
+    TIJ784S4State *s = opaque;
+
+    if (level) {
+        device_cold_reset(DEVICE(&s->main_udmap));
+        device_cold_reset(s->ringacc);
+        device_cold_reset(s->inta);
+    }
+}
+
+static bool ti_j784s4_connect_udmass_lpsc(TIJ784S4State *s, Error **errp)
+{
+    return ti_j784s4_irq_add_sink(s, DEVICE(&s->main_psc), "lpsc-rst",
+                                  J784S4_UDMASS_LPSC,
+                                  qemu_allocate_irq(ti_j784s4_udmass_lpsc_rst,
+                                                    s, 0),
+                                  "udmass-lpsc", errp);
+}
+
+/*
  * main_udmap (TISCI 319), its gcfg, rchanrt and tchanrt at TI's dtb
  * addresses (k3-j784s4-evm.dtb, SDK 11.02.02.05), and the tchan, rchan
  * and rflow configuration regions (firmware-only on the SoC) at TRM
@@ -11674,6 +12198,8 @@ static bool ti_j784s4_realize_timers(TIJ784S4State *s, Error **errp)
 
     qdev_init_gpio_in_named(soc, j784s4_timer_pwm, "timer-pwm",
                             TI_J784S4_TIMER_NUM);
+    qdev_init_gpio_in_named(soc, j784s4_timer_gpocfg, "timer-gpocfg",
+                            TI_J784S4_TIMER_NUM);
     qdev_init_gpio_in_named(soc, j784s4_timer_genf, "timer-genf",
                             TI_J784S4_TIMER_GENF_NUM);
     qdev_init_gpio_in_named(soc, j784s4_main_timerio_in, "timer-io",
@@ -11695,6 +12221,10 @@ static bool ti_j784s4_realize_timers(TIJ784S4State *s, Error **errp)
         /* TIMER_PWM_OUT -> the pin muxes and the cascade (5.5.8.3) */
         qdev_connect_gpio_out_named(s->timer[i], TI_K3_DMTIMER_V2_PWM, 0,
                                     qdev_get_gpio_in_named(soc, "timer-pwm",
+                                                           i));
+        qdev_connect_gpio_out_named(s->timer[i], TI_K3_DMTIMER_V2_GPOCFG, 0,
+                                    qdev_get_gpio_in_named(soc,
+                                                           "timer-gpocfg",
                                                            i));
     }
     /*
@@ -12091,7 +12621,9 @@ static void ti_j784s4_csi_lpsc_rst(void *opaque, int line, int level)
  * IN 254 + 3n; CSI_ERR_IRQ to SPI_IN 185 + 4n, ESM0 196 + n, INTR_IN
  * 78 + 3n, IN 255 + 3n; CSI_LEVEL to SPI_IN 186 + 4n, INTR_IN 80 + 3n,
  * IN 256 + 3n; CSI_FATAL / CSI_NONFATAL to ESM0 200 + 2n / 201 + 2n. The
- * C7x CLEC copies are not wired (as for the other blocks).
+ * C7x CLEC's SOC_EVENTS_IN copies (184 + 4n to 186 + 4n) come through the
+ * GIC SPI tap (ti_j784s4_gic_spi_tap(): every GIC SPI input is also the
+ * CLEC input of the same number).
  */
 static bool ti_j784s4_csi2_irqs(TIJ784S4State *s, DeviceState *d, int n,
                                 Error **errp)
@@ -12333,6 +12865,43 @@ static void ti_j784s4_dphy_lpsc_rst(void *opaque, int line, int level)
 static void j784s4_module_reset_connect(TIK3PscState *psc, unsigned lpsc,
                                         DeviceState **devs, unsigned n);
 
+/* CTRL_MMR0 DPHY_TX0_CTRL / DPHY_TX1_CTRL (sheet 76, partition 1) */
+#define J784S4_DPHY_TX_CTRL(n)      (0x4300 + 4 * (n))
+
+typedef struct J784S4DphyPpi {
+    TIJ784S4State *s;
+    int n;
+} J784S4DphyPpi;
+
+/* LANE_FUNC_SEL of DPHY_TXn_CTRL: whose PPI drives DPHY_TXn */
+static uint32_t ti_j784s4_dphy_ppi_sel(void *opaque)
+{
+    J784S4DphyPpi *p = opaque;
+    uint32_t v = 0;
+
+    if (p->s->main_ctrlmmr) {
+        ti_k3_ctrlmmr_rw_get(TI_K3_CTRLMMR(p->s->main_ctrlmmr),
+                             J784S4_DPHY_TX_CTRL(p->n), &v);
+    }
+    return v & 3;
+}
+
+static void j784s4_dphy_tx_ctrl_written(TIJ784S4State *s, hwaddr offset)
+{
+    for (int n = 0; n < 2; n++) {
+        g_autofree char *pn = g_strdup_printf("dphy-tx%d", n);
+        Object *o;
+
+        if (offset != J784S4_DPHY_TX_CTRL(n)) {
+            continue;
+        }
+        o = object_resolve_path_component(OBJECT(s), pn);
+        if (o) {
+            ti_j784s4_dphy_tx_ppi_changed(TI_J784S4_DPHY_TX(o));
+        }
+    }
+}
+
 static bool ti_j784s4_realize_dsi(TIJ784S4State *s, Error **errp)
 {
     static const int esm_fatal[2] = { 245, 248 };
@@ -12356,6 +12925,14 @@ static bool ti_j784s4_realize_dsi(TIJ784S4State *s, Error **errp)
         object_property_set_link(OBJECT(d), "dphy", OBJECT(p), &error_abort);
         if (!sysbus_realize_and_unref(SYS_BUS_DEVICE(d), errp)) {
             return false;
+        }
+        {
+            J784S4DphyPpi *pp = g_new0(J784S4DphyPpi, 1);  /* as the SoC */
+
+            pp->s = s;
+            pp->n = n;
+            TI_J784S4_DPHY_TX(p)->ppi_sel = ti_j784s4_dphy_ppi_sel;
+            TI_J784S4_DPHY_TX(p)->ppi_sel_opaque = pp;
         }
         sysbus_mmio_map(SYS_BUS_DEVICE(p), 0, 0x04480000ULL + n * 0x1000);
         sysbus_mmio_map(SYS_BUS_DEVICE(d), 0, 0x04800000ULL + n * 0x100000);
@@ -12825,9 +13402,14 @@ static bool ti_j784s4_connect_audio_lpsc(TIJ784S4State *s, Error **errp)
  * psc_mod_mnlp_main_alwayson_rst, MAIN_NAVSS_0 *_rst_mod_g_rst_n). TRM
  * 7.2.2.2: powering the spinlock module off loses its locks. The PSC's
  * "lpsc-rst" pulse of LPSC 0 (a GO into SwRstDisable or SyncReset) frees
- * every lock, as SYSCONFIG.SOFT_RESET does; the other NAVSS blocks on
- * that LPSC are not reset by it (not modelled).
+ * every lock, as SYSCONFIG.SOFT_RESET does. The same pulse resets the 24
+ * NAVSS0 mailbox clusters (NAVSS0_MAILBOX_0 / MAILBOX1_0, TISCI devices
+ * 284 on, also on LPSC 0): their message FIFOs empty and their user
+ * interrupt enables and raw events clear, as at power-on (TRM 7.1.2.1
+ * Table 7-3: MAILBOX0_RST is MODSS_RST, source LPSC). The other NAVSS
+ * blocks on that LPSC are not reset by it (not modelled).
  */
+/* HW-VERIFY(power): the module reset of LPSC 0 empties the NAVSS0 mailbox FIFOs; TI: TRM SPRUJ52E Table 5-28 gives psc_mod_mnlp_main_alwayson_rst to MAIN_NAVSS_0 (modss_rst_mod_g_rst_n, "Main NAVSS Reset"), silent on which NAVSS registers it reaches; check: with JTAG on an MCU R5F only, write 0x1234 to MESSAGE_0 0x31F80040, read MSG_STATUS_0 0x31F800C0 (1), take MDCTL_0 0x00400A00 to 0 then 3 with PTCMD 0x00400120 = 1 each time, read MSG_STATUS_0 again: 0 means the model is right */
 /* HW-VERIFY(power): a GO that takes MAIN PSC0 LPSC 0 (LPSC_main_alwayson) to SwRstDisable is carried out and frees every NAVSS0_SPINLOCK_0 lock; TI: TRM SPRUJ52E 7.2.2.2 (powering the module off loses the locks), Table 5-11 (PD 0 "PD can be disabled: No", silent on whether LPSC 0 itself can be), Table 5-28 (LPSC 0 drives the MAIN NAVSS module resets); check: with JTAG on an MCU R5F only (MAIN NAVSS, MSMC and the A72 go down with it): read LOCK_REG_0 0x30E00800 (0, now taken), write MDCTL_0 0x00400A00 = 0, PTCMD 0x00400120 = 1, then MDCTL_0 = 3, PTCMD = 1, read SYSTATUS 0x30E00014: IN_USE0 (bit 0) clear and LOCK_REG_0 reading 0 again mean the model is right */
 #define J784S4_SPINLOCK_LPSC    0
 
@@ -12837,6 +13419,10 @@ static void ti_j784s4_spinlock_lpsc_rst(void *opaque, int line, int level)
 
     if (level) {
         device_cold_reset(DEVICE(&s->hwspinlock));
+        for (int k = 0; k < TI_J784S4_MBOX_CLUSTERS; k++) {
+            device_cold_reset(DEVICE(&s->mailbox0[k]));
+            device_cold_reset(DEVICE(&s->mailbox1[k]));
+        }
     }
 }
 
@@ -12859,10 +13445,12 @@ static bool ti_j784s4_connect_spinlock_lpsc(TIJ784S4State *s, Error **errp)
  * 20250628, 002-interrupts-outputs.csv l.8114-8167 for VPAC0, the VPAC1
  * rows the same way): GIC SPI_IN 200 + k / 654 + k (SPI 168 + k /
  * 622 + k), MAIN2MCU_LVL_INTRTR0 IN 270 + k / 40 + k, R5FSS0-2 CORE0/1
- * INTR_IN 34 + k / 330 + k. The C7x CLEC copies are not wired (as for the
- * other blocks). Module reset: MAIN PSC0 LPSC 106 / 112 (TISCI devices
- * 399 / 400, ti-dmsc-j784s4-psc.c), whose "lpsc-rst" pulse resets the
- * device. The same LPSC's clock stop request and acknowledge are the NF's
+ * INTR_IN 34 + k / 330 + k, and the C7x CLEC's SOC_EVENTS_IN 200 + k /
+ * 654 + k through the GIC SPI tap (ti_j784s4_gic_spi_tap(): every GIC
+ * SPI input is also the CLEC input of the same number; qtest
+ * /j784s4-clec-ipc-behav/c7x/vpac-level-out). Module reset: MAIN PSC0
+ * LPSC 106 / 112 (TISCI devices 399 / 400, ti-dmsc-j784s4-psc.c), whose
+ * "lpsc-rst" pulse resets the device. The same LPSC's clock stop request and acknowledge are the NF's
  * nf_clkstop_req / nf_clkstop_ack (6.7.6.6.5; ti-j784s4-vpac-nf.c.inc).
  * Each VPAC's SL2 (TRM Table 2-1 VPACn_VPAC_TOP_PAC_BASE_MEM_SLV_
  * CBASS_STRIPE_MSRAM_SLV, 512 KB at 0x4F00000000 / 0x4F00400000; TRM
@@ -12890,9 +13478,12 @@ static void ti_j784s4_vpac_lpsc_rst(void *opaque, int line, int level)
  * COMPLETE[31:0] to group 4, UTC1 COMPLETE[63:0] to groups 5 and 6;
  * Table 6-126, group 7: bit 0 UTC0_ERR, 1 UTC1_ERR, 2 UTC0_PROT_ERR,
  * 3 UTC1_PROT_ERR). MAIN_RST, the VPAC's LPSC reset, resets them too
- * (6.7.2.3). Their TRs come only over PSI-L from the UDMA, which the
- * model does not route to them: a channel is configured, enabled and
- * torn down, it runs no TR.
+ * (6.7.2.3). Their TRs come only over PSI-L from the main UDMA's
+ * external channels: UTC k of VPAC i has PSI-L destination threads
+ * C820h + 60h i + 20h k on (TRM Table 5-71: VPAC/DMPAC 4820h-48FFh; TI's
+ * PDK csl_psilcfg_thread_map.h: VPAC_TC0_CC 4820h 32, VPAC_TC1_CC 4840h
+ * 64, VPAC1_TC0_CC 4880h 32, VPAC1_TC1_CC 48A0h 64, its
+ * CSL_PSIL_VPAC_TC_TX_CH() the same sum).
  * HW-VERIFY(vpac): UTC0_ERR / UTC1_ERR is one pulse per channel error event of that UTC (the OR of its ERROR_EVENT[n] lines, ERR_EVT_SET0 bit n too); TI: Table 6-126 gives one "UTC0 error" event per UTC, not which DRU outputs make it; check: on the EVM enable INTD ENABLE_REG_LEVEL_VPAC_OUT_0_7 bit 0 (0x0380411C = 1), write 1 to VPAC0 UTC0 ERR_EVT_SET0 (0x03A04080) and read STATUS_REG_LEVEL_VPAC_OUT_0_7 (0x0380451C) bit 0
  * A UTC channel's LOCALOUT event (end of a TR) goes to the VPAC's HTS as
  * the task done of the DMA scheduler with that channel_number (6.7.2.6:
@@ -12926,6 +13517,10 @@ static bool ti_j784s4_realize_vpac_utc(TIJ784S4State *s, DeviceState *vpac,
         qdev_prop_set_uint32(d, "num-queues", 5);
         qdev_prop_set_bit(d, "cpu-submit", false);
         qdev_prop_set_bit(d, "pri-mask0", true);
+        object_property_set_link(OBJECT(d), "udmap", OBJECT(&s->main_udmap),
+                                 &error_abort);
+        qdev_prop_set_uint32(d, "psil-thread",
+                             J784S4_PSIL_VPAC_DMPAC + 0x60 * i + 0x20 * k);
         if (!sysbus_realize_and_unref(SYS_BUS_DEVICE(d), errp)) {
             return false;
         }
@@ -13345,43 +13940,6 @@ static const struct {
     { "c7x_3_msmc_pbist", 0x4d100c0000ull },
 };
 
-/* MAIN LBIST instances in CTRL_MMR0 (0x00100000 + sheet 76 offset) */
-/*
- * The 20 MAIN *_LBIST_* register blocks (CTRL_MMR0 offsets C000h-C1BFh
- * and C500h-C5FFh) are CTRL_MMR0 partition 3 registers like any other:
- * writes need partition 3's LOCK3_KICK0/1 unlock (TRM SPRUJ52E 5.1.2.3)
- * and each register has a Proxy1 copy at +2000h (5.1.2.4; sheet 76 lists
- * them, e.g. DMPAC_LBIST_SEED0_PROXY at E048h). The model serves them
- * through the CTRL_MMR (j784s4_lbist_one(), ti_k3_ctrlmmr_add_overlay()),
- * so the lock, the proxy addresses, claims and fault capture apply.
- */
-/* HW-VERIFY(safety): an LBIST run (BIST_RUN, *_LBIST_CTRL bits 27:24, written Fh: sheet 76 starts LBIST only "if all bits are 1", so 1h-Eh start nothing) runs for the ti-k3-lbist "lbist-run-ns" (10 us, hw/misc/ti-k3-safety.c lbist_ctrl_written) with *_LBIST_STAT BIST_RUNNING (bit 15) 1, then BIST_DONE (bit 31) 1, and *_LBIST_MISR reads the TRM's expected MISR of the instance whatever pattern counts and seeds were programmed; TI: TRM 5.5.21.1.1.3-22 give the expected MISR per instance for TI's programming, 12.10.4.2.4.2 the sequence; no run time, and nothing on the MISR of another programming (U-Boot k3_bist.c polls BIST_DONE); check: run TI's LBIST (U-Boot k3_bist or the SDL LBIST example) on a block that is off, e.g. DMPAC (CTRL_MMR0 0x0010C040: STAT 0x0010C058, MISR 0x0010C05C; partition 3 unlocked by 0x0010D008 = 68EF3490, 0x0010D00C = D172BC5A): the time from BIST_RUN to BIST_DONE is the run time the model takes as 10 us, and MISR = 53E1EF7B; repeat with one pattern count changed: a different MISR shows the limit of the model */
-static const struct {
-    const char *name;
-    hwaddr off;
-    uint32_t misr;
-} j784s4_lbist[] = {
-    { "main_r5fss0_lbist", 0xc000, 0x71d66f87 },
-    { "main_r5fss1_lbist", 0xc020, 0x71d66f87 },
-    { "dmpac_lbist", 0xc040, 0x53e1ef7b },
-    { "vpac0_lbist", 0xc060, 0x5c43b468 },
-    { "c7x0_lbist", 0xc080, 0x57b0478f },
-    { "c7x1_lbist", 0xc0a0, 0x57b0478f },
-    { "c7x2_lbist", 0xc0c0, 0x57b0478f },
-    { "c7x3_lbist", 0xc0e0, 0x57b0478f },
-    { "a72ss0_lbist", 0xc100, 0x14df0200 },
-    { "a72ss1_lbist", 0xc120, 0x14df0200 },
-    { "vpac1_lbist", 0xc180, 0xec6abe22 },
-    { "main_r5fss2_lbist", 0xc1a0, 0x71d66f87 },
-    { "a72ss0_core0_lbist", 0xc500, 0x87da5a92 },
-    { "a72ss0_core1_lbist", 0xc520, 0x87da5a92 },
-    { "a72ss0_core2_lbist", 0xc540, 0x87da5a92 },
-    { "a72ss0_core3_lbist", 0xc560, 0x87da5a92 },
-    { "a72ss1_core0_lbist", 0xc580, 0x87da5a92 },
-    { "a72ss1_core1_lbist", 0xc5a0, 0x87da5a92 },
-    { "a72ss1_core2_lbist", 0xc5c0, 0x87da5a92 },
-    { "a72ss1_core3_lbist", 0xc5e0, 0x87da5a92 },
-};
 
 /*
  * ev: the ESM event of the aggregator's corrected output, the uncorrected
@@ -13528,6 +14086,7 @@ typedef struct J784S4R5EccCtx {
     TIJ784S4State *s;
     int core;
     DeviceState *evntbus;
+    TIK3SafetyState *aggr;
 } J784S4R5EccCtx;
 
 #define J784S4_R5_RAM_VIM       27
@@ -13582,6 +14141,23 @@ static void j784s4_r5_ecc_inject(void *opaque, unsigned ram, uint32_t ctrl,
     for (int k = 0; k < n; k++) {
         qemu_irq_pulse(qdev_get_gpio_in_named(x->evntbus, "event", ev[k]));
     }
+}
+
+/*
+ * A vector load of the core's VIM met the error forced in the VIM RAM
+ * (RAM ID 27): TRM 6.3.2.6.6, "Control and reporting are done by the
+ * R5FSS ECC aggregator", and a double-bit error generates a DED interrupt
+ * that "something external (for example, the ESM)" responds to. The
+ * aggregator logs it as a full ECC wrapper does (ECC_ERR_STAT1 SEC/DED
+ * count, ECC_ERR_STAT2 the row, its SEC/DED status and level or pulse to
+ * the ESM) and ERROR_ONCE uses the wrapper's force up.
+ * HW-VERIFY(r5f): a VIM vector load that meets a forced VIM RAM error (aggregator RAM ID 27) is logged by the core's ECC aggregator as a wrapper read of row = the interrupt number: FORCE_DED counts ECC_DED in ECC_ERR_STAT1, sets DED_STATUS_REG0 bit 27 and, enabled, the uncorrected output to the ESM (MCU core 0: MCU_ESM0 event 33); FORCE_SEC the same on the corrected side (event 32); nothing is logged at the injection itself; TI: TRM 6.3.2.6.6 says only that control and reporting are done by the R5FSS ECC aggregator and that a double-bit error makes a DED interrupt the ESM can respond to, silent on when it is logged, on the row reported and on the single-bit case; check: on the MCU R5 core 0, aggregator 0x40080000: DED_ENABLE_SET_REG0 (0x180) = 08000000h, ECC_VECTOR (0x08) = 27, ECC_ERR_CTRL1 (0x18) = 10, read DED_STATUS_REG0 (0x140) after ECC_CTRL (0x14) = 17h (0 expected), raise VIM interrupt 10 and read IRQVEC 0x40F80018, then read 0x140 (bit 27 expected), ECC_VECTOR = 27 and the wrapper's ECC_ERR_STAT1 (0x20, ECC_DED bits 3:2 = 1 expected) and ECC_ERR_STAT2 (0x24, 10 expected), and MCU_ESM0 RAW (0x40800420 bit 1, event 33)
+ */
+static void j784s4_r5_vim_ecc_report(void *opaque, uint32_t row)
+{
+    J784S4R5EccCtx *x = opaque;
+
+    ti_k3_ecc_aggr_wrap_error(x->aggr, J784S4_R5_RAM_VIM, row, -1, true);
 }
 
 /*
@@ -13801,8 +14377,9 @@ static bool ti_j784s4_vtm_ecc(TIJ784S4State *s, Error **errp)
  * rate now of the source a DCC_CLKSRC0/1 value selects, from the PLL and
  * PLL controller registers (the DMSC model's clock engine), the board's
  * HFOSC0 and the fixed oscillators. A clock that comes from a pin or from
- * a peripheral the model does not clock (DCC_SRC_EXT) and HFOSC1 are not
- * present: 0 Hz, which the DCC reports as an error (TRM 12.10.1.2.1).
+ * a peripheral the model does not clock (DCC_SRC_EXT) is not present
+ * (HFOSC1: its rate when on, ti_dmsc_hfosc1_rate()): 0 Hz, which the
+ * DCC reports as an error (TRM 12.10.1.2.1).
  */
 enum {
     DCC_SRC_NONE, DCC_SRC_FIXED, DCC_SRC_HFOSC0, DCC_SRC_HFOSC1,
@@ -13827,10 +14404,16 @@ typedef struct J784S4DccCtx {
     int inst;       /* 0-9 DCC0-9, 10-12 MCU_DCC0-2 */
 } J784S4DccCtx;
 
-static uint64_t j784s4_dcc_src_hz(TIJ784S4State *s, const J784S4DccSrc *c)
+/*
+ * The rate of DCC source @c; with @dev, *@dev the cycles it gives over
+ * [@ta, @tb] beyond that rate's (a spread PLL's triangle, ti-k3-pll.c).
+ */
+static uint64_t j784s4_dcc_src(TIJ784S4State *s, const J784S4DccSrc *c,
+                               int64_t ta, int64_t tb, double *dev)
 {
     TIDmscClkNode n = { 0 };
     uint64_t hz = 0;
+    double d = 0;
 
     switch (c->kind) {
     case DCC_SRC_FIXED:
@@ -13839,6 +14422,9 @@ static uint64_t j784s4_dcc_src_hz(TIJ784S4State *s, const J784S4DccSrc *c)
     case DCC_SRC_HFOSC0:
         hz = ti_dmsc_hfosc0_rate(&s->dmsc);
         break;
+    case DCC_SRC_HFOSC1:
+        hz = ti_dmsc_hfosc1_rate(&s->dmsc);
+        break;
     case DCC_SRC_MAIN_PLL:
     case DCC_SRC_MCU_PLL:
         n.pll_dom = c->kind == DCC_SRC_MAIN_PLL ? TI_DMSC_REG_MAIN_PLL
@@ -13846,7 +14432,12 @@ static uint64_t j784s4_dcc_src_hz(TIJ784S4State *s, const J784S4DccSrc *c)
         n.pll = c->pll;
         n.hsdiv = c->hsdiv;
         hz = ti_dmsc_clk_node_rate(&s->dmsc, &n);
-        /* the mean rate under spread spectrum (ti-k3-pll.c) */
+        /* the mean rate under spread spectrum (ti-k3-pll.c), its triangle */
+        if (dev) {
+            d = ti_k3_pll_ss_dev_cycles(c->kind == DCC_SRC_MAIN_PLL ?
+                                        &s->main_pll : &s->mcu_pll,
+                                        c->pll, hz, ta, tb);
+        }
         hz = ti_k3_pll_ss_hz(c->kind == DCC_SRC_MAIN_PLL ? &s->main_pll
                                                           : &s->mcu_pll,
                              c->pll, hz);
@@ -13863,6 +14454,11 @@ static uint64_t j784s4_dcc_src_hz(TIJ784S4State *s, const J784S4DccSrc *c)
         /* PLL0 / MCU_PLL0 when the controller selects it, not its bypass */
         if (ti_k3_pllctrl_pll_selected(&s->pllctrl[c->kind ==
                                                    DCC_SRC_MAIN_SYS])) {
+            if (dev) {
+                d = ti_k3_pll_ss_dev_cycles(c->kind == DCC_SRC_MAIN_SYS ?
+                                            &s->main_pll : &s->mcu_pll,
+                                            0, hz, ta, tb);
+            }
             hz = ti_k3_pll_ss_hz(c->kind == DCC_SRC_MAIN_SYS ? &s->main_pll
                                                               : &s->mcu_pll,
                                  0, hz);
@@ -13873,12 +14469,21 @@ static uint64_t j784s4_dcc_src_hz(TIJ784S4State *s, const J784S4DccSrc *c)
         uint32_t v = 0;
 
         ti_k3_ctrlmmr_rw_get(TI_K3_CTRLMMR(s->mcu_ctrlmmr), 0x8050, &v);
-        return j784s4_dcc_src_hz(s, &j784s4_mcu_dcc1_mux[(v >> 8) & 0xf]);
+        return j784s4_dcc_src(s, &j784s4_mcu_dcc1_mux[(v >> 8) & 0xf],
+                              ta, tb, dev);
     }
     default:
         return 0;
     }
+    if (dev) {
+        *dev = d / MAX(c->div, 1);
+    }
     return hz / MAX(c->div, 1);
+}
+
+static uint64_t j784s4_dcc_src_hz(TIJ784S4State *s, const J784S4DccSrc *c)
+{
+    return j784s4_dcc_src(s, c, 0, 0, NULL);
 }
 
 static uint64_t j784s4_dcc_clk_hz(void *opaque, unsigned input, unsigned src)
@@ -13893,16 +14498,30 @@ static uint64_t j784s4_dcc_clk_hz(void *opaque, unsigned input, unsigned src)
     return j784s4_dcc_src_hz(x->s, &c->in1[MIN(src, 9)]);
 }
 
+static double j784s4_dcc_clk_dev(void *opaque, unsigned input, unsigned src,
+                                 int64_t ta, int64_t tb)
+{
+    J784S4DccCtx *x = opaque;
+    const J784S4DccClk *c = &j784s4_dcc_clk[x->inst];
+    double dev = 0;
+
+    j784s4_dcc_src(x->s, input == 0 ? (src < 3 ? &c->in0[src] : &c->in1[9])
+                                    : &c->in1[MIN(src, 9)], ta, tb, &dev);
+    return dev;
+}
+
 static void j784s4_dcc_clk_connect(TIJ784S4State *s, const char *name,
                                    int inst)
 {
     J784S4DccCtx *x = g_new0(J784S4DccCtx, 1);  /* lives as long as the SoC */
 
+    TIK3SafetyState *dcc = TI_K3_SAFETY(object_resolve_path_component(OBJECT(s),
+                                                                      name));
+
     x->s = s;
     x->inst = inst;
-    ti_k3_dcc_set_clk(TI_K3_SAFETY(object_resolve_path_component(OBJECT(s),
-                                                                 name)),
-                      j784s4_dcc_clk_hz, x);
+    ti_k3_dcc_set_clk(dcc, j784s4_dcc_clk_hz, x);
+    ti_k3_dcc_set_clk_dev(dcc, j784s4_dcc_clk_dev);
 }
 
 /*
@@ -14360,6 +14979,133 @@ static void ti_j784s4_vpac_ecc_link(TIJ784S4State *s, const char *name,
     }
 }
 
+/*
+ * The A72SS ECC aggregators while their cores sleep (TRM SPRUJ52E 6.2.2.9.1):
+ * a core's CPU ECC aggregator (COMPUTE_CLUSTER0_A72SSn_COREc_ECC_AGGR) cannot
+ * be reached while that core is in WFI or WFE, the cluster's L2 one
+ * (A72SSn_COMMON_ECC_AGGR) while the L2 is in WFI; an access then ends in an
+ * error response (reads return 0, writes are dropped). The board maps a gate
+ * in front of each, asking the cores' state at each access as DMSC_BOOT
+ * PM_STATUS does (ti-j7-cc-boot.c): a powered-off core counts as WFI.
+ * HW-VERIFY(a72): the core aggregator answers normally while its core is powered off or held in reset, and the L2 aggregator while all four cores of the cluster are off; the L2 is in WFI while at least one core is on and every core is off or halted in WFI (a core in WFE keeps it awake, as PM_STATUS STANDBY_WFI_L2); TI: 6.2.2.9.1 says only that the CPU ECC aggregator MMRs are not accessible while the core is in WFI/WFE and the L2 one while the L2 is in WFI, and answer with an error; silent on powered-off cores and on WFE for the L2; check: from the MCU R5 (CCS) read 0x4D20010400 (A72SS0 CORE0 ECC_REV) and 0x4D20010000 (COMMON) with Linux idle on all four A72SS0 cores (expect a bus error / data abort), with cores 1-3 offline and core 0 busy (0x66A03A01 from CORE0 and COMMON), and before the A72s are started (0x66A03A01 from both)
+ */
+typedef struct J784S4A72EccGate {
+    MemoryRegion mr;
+    MemoryRegion *aggr;
+    TIJ784S4State *soc;
+    unsigned cluster;
+    int core;               /* 0-3: a core's aggregator; -1: the L2's */
+} J784S4A72EccGate;
+
+/*
+ * 0: off or not there; 1: running; 2: halted in WFI; 3: halted in WFE.
+ * The A72 itself, not arm_get_cpu_by_id(): the R5 cores' MPIDRs (0x000,
+ * 0x001, 0x100, 0x101) equal A72 affinities.
+ */
+static int j784s4_a72_core_state(TIJ784S4State *soc, unsigned cluster,
+                                 unsigned core)
+{
+    unsigned i = cluster * TI_J784S4_A72_PER_CLUSTER + core;
+    CPUState *cs = i < soc->a72_num ? CPU(&soc->a72[i]) : NULL;
+
+    if (!cs || ARM_CPU(cs)->power_state == PSCI_OFF) {
+        return 0;
+    }
+    if (!qatomic_read(&cs->halted)) {
+        return 1;
+    }
+    return qatomic_read(&ARM_CPU(cs)->env.halt_reason) == HALT_WFE ? 3 : 2;
+}
+
+static bool j784s4_a72_ecc_gate_closed(J784S4A72EccGate *g)
+{
+    bool on = false;
+
+    if (g->core >= 0) {
+        return j784s4_a72_core_state(g->soc, g->cluster, g->core) >= 2;
+    }
+    for (unsigned c = 0; c < 4; c++) {
+        int st = j784s4_a72_core_state(g->soc, g->cluster, c);
+
+        if (st == 1 || st == 3) {
+            return false;
+        }
+        on |= st == 2;
+    }
+    return on;
+}
+
+static MemTxResult j784s4_a72_ecc_gate_read(void *opaque, hwaddr addr,
+                                            uint64_t *data, unsigned size,
+                                            MemTxAttrs attrs)
+{
+    J784S4A72EccGate *g = opaque;
+
+    if (j784s4_a72_ecc_gate_closed(g)) {
+        *data = 0;
+        return MEMTX_ERROR;
+    }
+    return memory_region_dispatch_read(g->aggr, addr, data,
+                                       size_memop(size) | MO_LE, attrs);
+}
+
+static MemTxResult j784s4_a72_ecc_gate_write(void *opaque, hwaddr addr,
+                                             uint64_t data, unsigned size,
+                                             MemTxAttrs attrs)
+{
+    J784S4A72EccGate *g = opaque;
+
+    if (j784s4_a72_ecc_gate_closed(g)) {
+        return MEMTX_ERROR;
+    }
+    return memory_region_dispatch_write(g->aggr, addr, data,
+                                        size_memop(size) | MO_LE, attrs);
+}
+
+static const MemoryRegionOps j784s4_a72_ecc_gate_ops = {
+    .read_with_attrs = j784s4_a72_ecc_gate_read,
+    .write_with_attrs = j784s4_a72_ecc_gate_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 8,
+    .impl.min_access_size = 1,
+    .impl.max_access_size = 8,
+};
+
+/* the aggregator's region, behind a gate if it is an A72SS one */
+static MemoryRegion *j784s4_a72_ecc_gate(TIJ784S4State *s, DeviceState *d,
+                                         const char *name)
+{
+    MemoryRegion *aggr = sysbus_mmio_get_region(SYS_BUS_DEVICE(d), 0);
+    J784S4A72EccGate *g;
+    unsigned cl, c;
+    char kind[8];
+
+    if (sscanf(name, "compute_cluster0_a72ss%u_%7[a-z]", &cl, kind) != 2) {
+        return aggr;
+    }
+    g = g_new0(J784S4A72EccGate, 1);
+    g->aggr = aggr;
+    g->soc = s;
+    g->cluster = cl;
+    if (!strcmp(kind, "common")) {
+        g->core = -1;
+    } else if (sscanf(name, "compute_cluster0_a72ss%*u_core%u", &c) == 1 &&
+               c < 4) {
+        g->core = c;
+    } else {
+        g_free(g);
+        return aggr;
+    }
+    /*
+     * owned by the SoC, not the aggregator: QEMU's re-entrancy guard is per
+     * device, and the gate dispatches into the aggregator's own region
+     */
+    memory_region_init_io(&g->mr, OBJECT(s), &j784s4_a72_ecc_gate_ops, g,
+                          "a72-ecc-gate", memory_region_size(aggr));
+    return &g->mr;
+}
+
 static bool ti_j784s4_periph_ecc(TIJ784S4State *s, Error **errp)
 {
     static const struct {
@@ -14391,8 +15137,8 @@ static bool ti_j784s4_periph_ecc(TIJ784S4State *s, Error **errp)
         }
         /* above placeholders (PCIE1_CORE_ECC_AGGR0 is inside pcie1_rc's) */
         memory_region_add_subregion_overlap(get_system_memory(), p->info.addr,
-                                            sysbus_mmio_get_region(
-                                                SYS_BUS_DEVICE(d), 0), 1);
+                                            j784s4_a72_ecc_gate(s, d,
+                                                p->info.name), 1);
         if (g_str_has_prefix(p->info.name, "vpac")) {
             ti_j784s4_vpac_ecc_link(s, p->info.name, TI_K3_SAFETY(d));
         }
@@ -14653,6 +15399,11 @@ static bool ti_j784s4_realize_safety(TIJ784S4State *s, Error **errp)
         x->core = core;
         x->evntbus = DEVICE(eb);
         ti_k3_ecc_aggr_set_inject(TI_K3_SAFETY(agg), j784s4_r5_ecc_inject, x);
+        x->aggr = TI_K3_SAFETY(agg);
+        if (core < s->r5f_num) {
+            ti_k3_vim_set_ecc_report(&s->r5[core].vim,
+                                     j784s4_r5_vim_ecc_report, x);
+        }
     }
     /*
      * CSI_RX_IF0-2_ECC_AGGR_CFG (TRM Table 2-1: 0x02A30000 + n * 0x1000,
@@ -15690,6 +16441,14 @@ static bool ti_j784s4_realize_elm_gpmc(TIJ784S4State *s, Error **errp)
 }
 
 /*
+ * MMCSD0 (IEMMC8SS_16FFC_MAIN_0, the EVM's eMMC) through CBASS_HC2_0
+ * (workbook sheet 17 region CBASS_HC2_QOS, "the initiator MMCSD0 Read /
+ * Write Port"): its DMA reads take EMMCSS_RD_MAP0 (0x45D9B900), its writes
+ * EMMCSS_WR_MAP0 (0x45D9B500), the link group map
+ * SLV_LINKGRP_0_GRP_MAP1/2 (RD 0x45D9B800/804, WR 0x45D9B400/404; the
+ * only group map of these ports), Route IDs EMMCSS_RD 257 and _WR 256;
+ * otherwise as MMCSD1 below, by the same translate.
+ *
  * MMCSD1 (IEMMCSD4SS_MAIN_0, the EVM's SD slot) through CBASS_RC0 (TRM
  * SPRUJ52E 3.2.1; workbook sheet 22 region CBASS_RC_QOS): its DMA reads
  * take EMMCSDSS_RD_MAP0 (0x45D82900), its writes EMMCSDSS_WR_MAP0
@@ -15708,19 +16467,36 @@ static bool ti_j784s4_realize_elm_gpmc(TIJ784S4State *s, Error **errp)
 
  *
  * HW-VERIFY(cbass-qos): an intermediate-address DMA of MMCSD1 reaches PVU0 or PVU1 by its final order ID through SLV_LINKGRP_0_GRP_MAP1/2 of CBASS_RC0 (10-15 PVU0, 0-9 PVU1); TI: Table 5-85 gives each PVU an OrderID range and 3.2.1 the group maps, which group (SLV_GRP_0, SLV_GRP_1 or SLV_LINKGRP_0) carries the path to the PVUs and whether MMCSD1's path passes a PVU at all is silent; check: on an EVM, both PVUs enabled with no TLB entries, EMMCSDSS_RD_MAP0 (0x45D82900) ATYPE 1 ORDERID 2 and SLV_LINKGRP_0_GRP_MAP1 (0x45D82808) ORDERID2 = Ah: an SD block read's fault lands in PVU0's HEADER0 (0x30F80124), with ORDERID2 = 0 in PVU1's (0x30F81124)
+ * HW-VERIFY(cbass-qos): an intermediate-address DMA of MMCSD0 reaches a NAVSS0 PVU, PVU0 or PVU1 by its final order ID through SLV_LINKGRP_0_GRP_MAP1/2 of CBASS_HC2_0 (10-15 PVU0, 0-9 PVU1), as MMCSD1's; TI: sheet 17 gives the EMMCSS ports MAP0 with ATYPE and one link group map, Table 5-85 the PVUs' OrderID ranges, whether the HC2 path passes a PVU is silent; check: on an EVM, both PVUs enabled with no TLB entries, EMMCSS_WR_MAP0 (0x45D9B500) ATYPE 1 ORDERID 2 and SLV_LINKGRP_0_GRP_MAP1 (0x45D9B400) ORDERID2 = Ah: an eMMC block read's fault lands in PVU0's HEADER0 (0x30F80124), with ORDERID2 = 0 in PVU1's (0x30F81124)
  * HW-VERIFY(cbass-qos): the PVU sees MMCSD1's DMA with its own priv and secure bits (QEMU: privileged, non-secure) and a translated access goes out with the attributes it came with (SEC_DEM's secure output not applied); TI: 8.3.2.13 checks priv and secure, 8.3.2.15 the output attributes, silent on the SD host's own bits; check: on an EVM with a PVU1 TLB entry giving supervisor read only (PPERM SR), an SD block write (DMA read of memory) works, with user read only it faults with code 3
  */
-/* offsets in the CBASS_RC_QOS block at 0x45D82000 (ti-k3-cbass-qos.c.inc) */
-#define J784S4_RC_MMCSD1_MAP(w)  ((w) ? 0xd00 : 0x900)
-#define J784S4_RC_MMCSD1_LGRP(w) ((w) ? 0xc08 : 0x808)
+/*
+ * Each host's port maps: offsets in its QoS block (CBASS_HC2_0's at
+ * 0x45D98000, CBASS_RC0's at 0x45D82000; ti-k3-cbass-qos.c.inc), Route IDs
+ */
+typedef struct J784S4MmcsdQos {
+    uint32_t rd_map, wr_map;    /* MAP0 */
+    uint32_t rd_lgrp, wr_lgrp;  /* SLV_LINKGRP_0_GRP_MAP1 */
+    uint16_t route_rd, route_wr;
+} J784S4MmcsdQos;
+
+static const J784S4MmcsdQos j784s4_mmcsd_qos[TI_J784S4_SDHCI_NUM] = {
+    { 0x3900, 0x3500, 0x3800, 0x3400, 257, 256 },  /* MMCSD0: HC2 EMMCSS */
+    { 0x900, 0xd00, 0x808, 0xc08, 259, 258 },      /* MMCSD1: RC EMMCSDSS */
+};
+
 #define TYPE_J784S4_QOS_IOMMU    "ti-j784s4-qos-iommu-memory-region"
 
-static IOMMUTLBEntry j784s4_mmcsd1_translate(IOMMUMemoryRegion *iommu,
-                                             hwaddr addr,
-                                             IOMMUAccessFlags flag,
-                                             int iommu_idx)
+static IOMMUTLBEntry j784s4_mmcsd_translate(IOMMUMemoryRegion *iommu,
+                                            hwaddr addr,
+                                            IOMMUAccessFlags flag,
+                                            int iommu_idx)
 {
-    TIJ784S4State *s = container_of(iommu, TIJ784S4State, mmcsd1_dma);
+    TIJ784S4State *s =
+        TI_J784S4(memory_region_owner(MEMORY_REGION(iommu)));
+    int n = iommu == &s->mmcsd_dma[0] ? 0 : 1;
+    const J784S4MmcsdQos *q = &j784s4_mmcsd_qos[n];
+    DeviceState *blk = n ? s->cbass_qos_rc : s->cbass_qos_hc2;
     bool write = flag == IOMMU_WO;
     IOMMUTLBEntry e = {
         .target_as = &address_space_memory,
@@ -15735,16 +16511,16 @@ static IOMMUTLBEntry j784s4_mmcsd1_translate(IOMMUMemoryRegion *iommu,
     TIK3PvuTxn t;
     TIK3PvuResult r;
 
-    if (!s->cbass_qos_rc || !s->pvu[0] || !s->pvu[1]) {
+    if (!blk || !s->pvu[0] || !s->pvu[1]) {
         return e;
     }
-    qos = TI_K3_CBASS_QOS(s->cbass_qos_rc);
-    map = ti_k3_cbass_qos_reg(qos, J784S4_RC_MMCSD1_MAP(write));
+    qos = TI_K3_CBASS_QOS(blk);
+    map = ti_k3_cbass_qos_reg(qos, write ? q->wr_map : q->rd_map);
     if (extract32(map, 28, 2) != 1) {
         return e;
     }
     oid = extract32(map, 4, 4);
-    grp = ti_k3_cbass_qos_reg(qos, J784S4_RC_MMCSD1_LGRP(write) +
+    grp = ti_k3_cbass_qos_reg(qos, (write ? q->wr_lgrp : q->rd_lgrp) +
                                    (oid / 8) * 4);
     oid = extract32(grp, (oid % 8) * 4, 4);
     t = (TIK3PvuTxn) {
@@ -15756,7 +16532,7 @@ static IOMMUTLBEntry j784s4_mmcsd1_translate(IOMMUMemoryRegion *iommu,
         .write = write,
         .priv = !(iommu_idx & 1),
         .secure = iommu_idx & 2,
-        .route_id = write ? 258 : 259,      /* EMMCSDSS_WR / _RD */
+        .route_id = write ? q->route_wr : q->route_rd,
     };
     ti_k3_pvu_translate(&TI_K3_PVU(s->pvu[oid >= 10 ? 0 : 1])->core, &t,
                         &r);
@@ -15768,13 +16544,13 @@ static IOMMUTLBEntry j784s4_mmcsd1_translate(IOMMUMemoryRegion *iommu,
     return e;
 }
 
-static int j784s4_mmcsd1_attrs_to_index(IOMMUMemoryRegion *iommu,
+static int j784s4_mmcsd_attrs_to_index(IOMMUMemoryRegion *iommu,
                                         MemTxAttrs attrs)
 {
     return (attrs.user ? 1 : 0) | (attrs.secure ? 2 : 0);
 }
 
-static int j784s4_mmcsd1_num_indexes(IOMMUMemoryRegion *iommu)
+static int j784s4_mmcsd_num_indexes(IOMMUMemoryRegion *iommu)
 {
     return 4;
 }
@@ -15783,9 +16559,9 @@ static void j784s4_qos_iommu_class_init(ObjectClass *klass, const void *data)
 {
     IOMMUMemoryRegionClass *imrc = IOMMU_MEMORY_REGION_CLASS(klass);
 
-    imrc->translate = j784s4_mmcsd1_translate;
-    imrc->attrs_to_index = j784s4_mmcsd1_attrs_to_index;
-    imrc->num_indexes = j784s4_mmcsd1_num_indexes;
+    imrc->translate = j784s4_mmcsd_translate;
+    imrc->attrs_to_index = j784s4_mmcsd_attrs_to_index;
+    imrc->num_indexes = j784s4_mmcsd_num_indexes;
 }
 
 static bool ti_j784s4_realize_sdhci(TIJ784S4State *s, Error **errp)
@@ -15845,13 +16621,19 @@ static bool ti_j784s4_realize_sdhci(TIJ784S4State *s, Error **errp)
                              ti_k3_routeid_requester(256 + 2 * i));
         qdev_prop_set_string(d, "dma-master", i ? "MMCSD1 (route 258/259)" :
                              "MMCSD0 (route 256/257)");
-        if (i == 1) {
-            /* its DMA through CBASS_RC0's QoS maps (ATYPE 1: a PVU) */
-            memory_region_init_iommu(&s->mmcsd1_dma, sizeof(s->mmcsd1_dma),
+        {
+            /*
+             * its DMA through its QoS maps (ATYPE 1: a PVU): MMCSD0's in
+             * CBASS_HC2_0, MMCSD1's in CBASS_RC0
+             */
+            g_autofree char *dn = g_strdup_printf("mmcsd%d-qos-dma", i);
+
+            memory_region_init_iommu(&s->mmcsd_dma[i],
+                                     sizeof(s->mmcsd_dma[i]),
                                      TYPE_J784S4_QOS_IOMMU, OBJECT(s),
-                                     "mmcsd1-qos-dma", UINT64_MAX);
+                                     dn, UINT64_MAX);
             object_property_set_link(OBJECT(d), "dma",
-                                     OBJECT(&s->mmcsd1_dma), &error_abort);
+                                     OBJECT(&s->mmcsd_dma[i]), &error_abort);
         }
         object_property_add_child(OBJECT(s), ti_j784s4_sdhci[i].name,
                                   OBJECT(d));
@@ -16525,6 +17307,36 @@ static bool j784s4_cpsw9g_serdes_lock(void *opaque, unsigned port)
     return false;
 }
 
+/*
+ * A CPSW2G's port 1 interface (TRM SPRUJ52E 12.2.1.2.2.1: "selected by
+ * configuring ... MODE_SEL in the CTRLMMR_MCU_ENET_CTRL register"): RGMII
+ * while MCU_CTRL_MMR0 MCU_ENET_CTRL (MCU_CPSW0, reset 1h RMII) or CTRL_MMR0
+ * CPSW2_ENET1_CTRL (CPSW1, reset 2h RGMII) bits 1:0 read 2 (sheet 76: 1
+ * RMII, 2 RGMII, 0 and 3 not supported).
+ */
+static bool j784s4_cpsw2g_rgmii_sel(TIJ784S4State *s, bool mcu)
+{
+    DeviceState *d = mcu ? s->mcu_ctrlmmr : s->main_ctrlmmr;
+    uint32_t sel = 0;
+
+    if (!d) {
+        return true;
+    }
+    ti_k3_ctrlmmr_rw_get(TI_K3_CTRLMMR(d), mcu ? J784S4_MCU_ENET_CTRL :
+                         J784S4_CPSW2_ENET1_CTRL, &sel);
+    return (sel & 3) == 2;
+}
+
+static bool j784s4_mcu_cpsw_rgmii_sel(void *opaque, unsigned port)
+{
+    return j784s4_cpsw2g_rgmii_sel(opaque, true);
+}
+
+static bool j784s4_cpsw1_rgmii_sel(void *opaque, unsigned port)
+{
+    return j784s4_cpsw2g_rgmii_sel(opaque, false);
+}
+
 static bool ti_j784s4_realize_cpsw(TIJ784S4State *s, Error **errp)
 {
     Object *mcu = object_resolve_path_component(OBJECT(s), "mcu-udmap");
@@ -16593,12 +17405,20 @@ static bool ti_j784s4_realize_cpsw(TIJ784S4State *s, Error **errp)
             qdev_connect_clock_in(d, "cpts-rclk",
                                   qdev_get_clock_out(DEVICE(&s->dmsc), out));
         }
+        if (j784s4_cpsw[i].base == 0x46000000) {
+            /* MCU_CPSW0: TRM 12.2.1.1.1 "Maximum frame size of 2024 bytes" */
+            qdev_prop_set_uint32(d, "max-frame", 2024);
+        }
         if (j784s4_cpsw[i].cppi_hz) {
             qdev_prop_set_uint64(d, "ale-clock-hz", j784s4_cpsw[i].cppi_hz);
         }
         ti_j784s4_set_cpsw_phys(d, s->cpsw_phy[i], j784s4_cpsw[i].num_ports);
         if (i == TI_J784S4_CPSW_9G) {
             ti_k3_cpsw_set_serdes_lock(d, j784s4_cpsw9g_serdes_lock, s);
+        } else {
+            ti_k3_cpsw_set_rgmii_sel(d, i == TI_J784S4_CPSW_MCU ?
+                                     j784s4_mcu_cpsw_rgmii_sel :
+                                     j784s4_cpsw1_rgmii_sel, s);
         }
         object_property_set_link(OBJECT(d), "udmap", udmap[i], &error_abort);
         /* -nic in order: MCU port 1, CPSW1 port 1, CPSW9G ports 1-8 */
@@ -16947,8 +17767,9 @@ static bool ti_j784s4_realize_dmpac_foco(TIJ784S4State *s, Error **errp)
      * DMPAC_REGS_CFG_IP_MMRS, 1 KB at 0x0F400000, over the register
      * stub): PID, ENABLE and CG_ENABLE_OVERRIDE, reset source
      * mod_g_rst_n, so in LPSC 103's group. ENABLE gates the DOF's and the
-     * SDE's HTS lines, which pass through it ("hts" in, "engine" out); the
-     * HTS model drives no "hts" input yet (it issues no engine starts).
+     * SDE's HTS lines, which pass through it ("hts" in, "engine" out),
+     * driven by the HTS's "engine" outputs (DOF start, SDE init and task
+     * starts).
      */
     d[8] = qdev_new(TYPE_TI_J784S4_DMPAC_TOP);
     object_property_add_child(OBJECT(s), "dmpac-top", OBJECT(d[8]));
@@ -16970,6 +17791,10 @@ static bool ti_j784s4_realize_dmpac_foco(TIJ784S4State *s, Error **errp)
     qdev_connect_gpio_out_named(d[8], "engine",
                                 TI_J784S4_DMPAC_TOP_SDE_TSTART,
                                 qdev_get_gpio_in_named(d[5], "hts-tstart", 0));
+    for (int k = 0; k < TI_J784S4_DMPAC_HTS_NENGINE; k++) {
+        qdev_connect_gpio_out_named(d[2], "engine", k,
+                                    qdev_get_gpio_in_named(d[8], "hts", k));
+    }
     j784s4_module_reset_connect(&s->main_psc, J784S4_LPSC_DMPAC0, d, 9);
     /*
      * The ISCs of DMPAC0's SL2 masters (ti-j784s4-dmpac-isc; sheet 84
@@ -17107,6 +17932,9 @@ static void ti_j784s4_realize_soc(DeviceState *dev, Error **errp)
      */
     /* HW-VERIFY(ctrl): COMPUTE_CLUSTERHP0_DMSC_PRIVID and the debug configuration block keep their values through a MAIN-domain reset (the 0x40000000-0x47200000 window, as DMSC_BOOT); TI: TRM Table 2-1 lists both in the MAIN map, their reset domain is silent; check: JTAG on the MCU R5 with WKUP partition 6 unlocked: write 0x45830008 = 2 (CC_COREPAC0_CORE1_CPU_PRIVID), write 0x43018170 = 0x00060000 (SW_MAIN_POR), read 0x45830008: 2 means the model is right, 1 means the block is MAIN */
     qdev_prop_set_uint8(DEVICE(&s->cc_privid), "a72-sysfw-privid", 1);
+    for (unsigned i = 0; i < s->a72_num; i++) {
+        s->cc_privid.a72_cpu[i] = CPU(&s->a72[i]);
+    }
     if (!sysbus_realize(SYS_BUS_DEVICE(&s->cc_privid), errp)) {
         return;
     }
@@ -17275,9 +18103,13 @@ static void ti_j784s4_realize_soc(DeviceState *dev, Error **errp)
         !ti_j784s4_connect_motor_lpsc(s, errp) ||
         !ti_j784s4_connect_audio_lpsc(s, errp) ||
         !ti_j784s4_connect_spinlock_lpsc(s, errp) ||
+        !ti_j784s4_connect_udmass_lpsc(s, errp) ||
+        !ti_j784s4_uart_lpsc(s, errp) ||
+        !ti_j784s4_adc_lpsc(s, errp) ||
         !ti_j784s4_realize_vpac(s, errp) ||
         !ti_j784s4_realize_safety(s, errp) ||
         !ti_j784s4_realize_sa2ul(s, errp) ||
+        !ti_j784s4_connect_modss_lpsc(s, errp) ||
         !ti_j784s4_ctrlmmr_irqs(s, errp) ||
         !ti_j784s4_realize_ospi(s, errp) ||
         !ti_j784s4_realize_sdhci(s, errp) ||
@@ -17516,6 +18348,29 @@ static const VMStateDescription vmstate_ti_j784s4_gldtc = {
     },
 };
 
+static bool ti_j784s4_timer_gpocfg_needed(void *opaque)
+{
+    TIJ784S4State *s = opaque;
+
+    for (int i = 0; i < TI_J784S4_TIMER_NUM; i++) {
+        if (s->timer_gpocfg[i]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static const VMStateDescription vmstate_ti_j784s4_timer_gpocfg = {
+    .name = "ti-j784s4/timer-gpocfg",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ti_j784s4_timer_gpocfg_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL_ARRAY(timer_gpocfg, TIJ784S4State, TI_J784S4_TIMER_NUM),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static bool ti_j784s4_atl_ws_needed(void *opaque)
 {
     TIJ784S4State *s = opaque;
@@ -17676,6 +18531,7 @@ static const VMStateDescription vmstate_ti_j784s4 = {
         &vmstate_ti_j784s4_pok,
         &vmstate_ti_j784s4_pgd,
         &vmstate_ti_j784s4_gldtc,
+        &vmstate_ti_j784s4_timer_gpocfg,
         &vmstate_ti_j784s4_atl_ws,
         &vmstate_ti_j784s4_pmic_wake1,
         &vmstate_ti_j784s4_adc_trig,
@@ -17698,6 +18554,9 @@ static void ti_j784s4_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_bool(oc, "hfosc0-stopped",
                                    j784s4_get_hfosc0_stopped,
                                    j784s4_set_hfosc0_stopped);
+    object_class_property_add(oc, "hfosc1-hz", "uint32", NULL,
+                              j784s4_get_hfosc1_hz, j784s4_set_hfosc1_hz,
+                              NULL, NULL);
     device_class_set_props(dc, ti_j784s4_properties);
     object_class_property_add_str(oc, "domain-map", j784s4_get_domain_map,
                                   NULL);

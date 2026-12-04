@@ -243,6 +243,9 @@ static void test_uart_i2310(void)
 #define SET_DEVICE          0x0200
 #define PROC_REQUEST        0xc000
 #define PROC_SET_CONFIG     0xc100
+#define PROC_SET_CTRL       0xc101
+#define SET_DEVICE_RESETS   0x0202
+#define CTRL_CORE_HALT      0x00000001U
 #define PROC_GET_STATUS     0xc400
 #define DEV_AUTO_OFF        0
 #define DEV_ON              2
@@ -259,6 +262,25 @@ static bool set_device(QTestState *qts, uint32_t dev, uint8_t state)
 
     stl_le_p(&m.b[8], dev);
     m.b[16] = state;
+    return tisci(qts, &m);
+}
+
+static bool set_resets(QTestState *qts, uint32_t dev, uint32_t resets)
+{
+    Msg m = msg(SET_DEVICE_RESETS);
+
+    stl_le_p(&m.b[8], dev);
+    stl_le_p(&m.b[12], resets);
+    return tisci(qts, &m);
+}
+
+static bool set_ctrl(QTestState *qts, uint8_t id, uint32_t set, uint32_t clr)
+{
+    Msg m = msg(PROC_SET_CTRL);
+
+    m.b[8] = id;
+    stl_le_p(&m.b[9], set);
+    stl_le_p(&m.b[13], clr);
     return tisci(qts, &m);
 }
 
@@ -356,6 +378,56 @@ static void test_r5_split_core_order(void)
     /* Other clusters alike; the boot cluster's core 1 may go first */
     g_assert_false(set_device(qts, 344, DEV_ON));
     g_assert_true(set_device(qts, 347, DEV_ON));
+    g_assert_true(set_device(qts, 347, DEV_AUTO_OFF));
+    stop_log(qts, &l);
+}
+
+/*
+ * TRM SPRUJ52E 6.3.2.2 / 6.3.2.4.1: "CPU1 cannot be out of reset if CPU0 is
+ * not", for the local resets (TISCI SET_DEVICE_RESETS bit 0) too: core 1's
+ * reset is not released, nor core 1 powered with its reset released, while
+ * core 0 is in reset; core 0 is not put in reset while core 1 is out of reset
+ * and released to run (CORE_HALT clear). A halted core 1 may stay out of
+ * reset (TI's SBL). The MCU cluster's core 0 is the boot core: its core 1 is
+ * free.
+ */
+static void test_r5_split_reset_order(void)
+{
+    Log l;
+    QTestState *qts = start_log(&l, NULL);
+
+    g_assert_true(set_device(qts, 339, DEV_ON));
+    g_assert_true(set_resets(qts, 339, 1));         /* core 0 in reset */
+    g_assert_true(set_resets(qts, 340, 1));         /* core 1 off: free */
+    g_assert_true(set_device(qts, 340, DEV_ON));    /* its reset held */
+    g_assert_false(set_resets(qts, 340, 0));
+    g_assert_cmpint(log_count(&l, "releases R5 core 1 (device 340)"), ==, 1);
+    g_assert_true(set_resets(qts, 339, 0));
+    g_assert_true(set_resets(qts, 340, 0));         /* now in order */
+
+    /* core 1 out of reset but halted: core 0 may go into reset */
+    g_assert_true(set_resets(qts, 339, 1));
+    g_assert_true(set_resets(qts, 339, 0));
+    g_assert_true(proc_request(qts, 0x07));
+    g_assert_true(set_ctrl(qts, 0x07, 0, CTRL_CORE_HALT));
+    g_assert_false(set_resets(qts, 339, 1));        /* core 1 released */
+    g_assert_cmpint(log_count(&l, "puts R5 core 0 (device 339)"), ==, 1);
+    g_assert_true(set_ctrl(qts, 0x07, CTRL_CORE_HALT, 0));
+    g_assert_true(set_resets(qts, 339, 1));
+    g_assert_true(set_resets(qts, 339, 0));
+
+    /* powering core 1 with its reset released while core 0 is in reset */
+    g_assert_true(set_device(qts, 340, DEV_AUTO_OFF));
+    g_assert_true(set_resets(qts, 339, 1));
+    g_assert_false(set_device(qts, 340, DEV_ON));
+    g_assert_cmpint(log_count(&l, "local reset released"), ==, 1);
+    g_assert_true(set_resets(qts, 339, 0));
+    g_assert_true(set_device(qts, 340, DEV_ON));
+
+    /* MCU R5FSS0: core 0 is the boot core, core 1 is not held by it */
+    g_assert_true(set_resets(qts, 347, 1));
+    g_assert_true(set_device(qts, 347, DEV_ON));
+    g_assert_true(set_resets(qts, 347, 0));
     g_assert_true(set_device(qts, 347, DEV_AUTO_OFF));
     stop_log(qts, &l);
 }
@@ -762,6 +834,8 @@ int main(int argc, char **argv)
                        test_r5_lockstep_config);
         qtest_add_func("/j784s4-errata/r5-split-core-order",
                        test_r5_split_core_order);
+        qtest_add_func("/j784s4-errata/r5-split-reset-order",
+                       test_r5_split_reset_order);
         qtest_add_func("/j784s4-errata/udma-i2234", test_udma_i2234);
         qtest_add_func("/j784s4-errata/udma-i2146", test_udma_i2146);
         qtest_add_func("/j784s4-errata/udma-i2320", test_udma_i2320);

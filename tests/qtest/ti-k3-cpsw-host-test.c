@@ -35,6 +35,7 @@
 #define NU_CONTROL      0x20004
 #define   NU_CTL_VLAN_AWARE     (1u << 1)
 #define   NU_CTL_P0_ENABLE      (1u << 2)
+#define   NU_CTL_P0_RX_PAD      (1u << 14)
 #define   NU_CTL_P0_TX_CRC_REMOVE (1u << 13)
 #define NU_STAT_PORT_EN 0x20014
 #define P0(off)         (0x21000 + (off))
@@ -304,7 +305,8 @@ static bool psil_pair(H *h, uint32_t src, uint32_t dst)
 static void host_up(H *h, const Inst *in, uint32_t nuctl, uint32_t alectl)
 {
     h_start(h, in);
-    cwr(h, NU_CONTROL, NU_CTL_P0_ENABLE | NU_CTL_P0_TX_CRC_REMOVE | nuctl);
+    cwr(h, NU_CONTROL, NU_CTL_P0_ENABLE | NU_CTL_P0_RX_PAD |
+        NU_CTL_P0_TX_CRC_REMOVE | nuctl);
     cwr(h, NU_STAT_PORT_EN, 0x1ff);
     for (unsigned p = 1; p <= in->nports; p++) {
         cwr(h, PN(p, PN_MAC_CONTROL), MAC_UP);
@@ -693,7 +695,8 @@ static void test_p0_vlan_unaware_egress(gconstpointer data)
     cwr(&h, P0(P0_RX_PRI_MAP), 0x76516210);    /* 3 -> 6, 4 -> 1 */
 
     for (int aware = 0; aware < 2; aware++) {
-        cwr(&h, NU_CONTROL, NU_CTL_P0_ENABLE | NU_CTL_P0_TX_CRC_REMOVE |
+        cwr(&h, NU_CONTROL, NU_CTL_P0_ENABLE | NU_CTL_P0_RX_PAD |
+            NU_CTL_P0_TX_CRC_REMOVE |
             (aware ? NU_CTL_VLAN_AWARE : 0));
         frame(f, bcast, 2, 0x88b5, 60);
         host_send(&h, f, 60, 0);

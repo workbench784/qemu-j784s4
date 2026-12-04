@@ -40,7 +40,7 @@
  *   and RINFO select; it fails only on a RAM group given a fault through
  *   the "test-fault-groups" test input.
  * - LBIST (12.10.4, in a CTRL_MMR): BIST_DONE once BIST_RUN is Fh with
- *   BIST_RESET 1 (the macro out of reset),
+ *   BIST_RESET 1 (the macro out of reset) and RUNBIST_MODE Fh,
  *   the expected MISR of the instance (TRM 5.5.21.1.1, the "misr"
  *   property), the test completion output. No logic is tested.
  * - ECC aggregator (12.10.6): the serial access to the endpoints by
@@ -126,6 +126,7 @@ const unsigned ti_k3_ecc_aggr_info_num = ARRAY_SIZE(ti_k3_ecc_aggr_info);
 #define LBIST_MISR          0x1c
 #define LBIST_CTRL_BIST_RUN 0x0f000000u
 #define LBIST_CTRL_BIST_RESET 0x80000000u
+#define LBIST_CTRL_RUNBIST_MODE 0x0000f000u
 #define LBIST_STAT_DONE     0x80000000u
 #define LBIST_STAT_RUNNING  0x00008000u
 #define LBIST_SIZE          0x20
@@ -150,6 +151,7 @@ const unsigned ti_k3_ecc_aggr_info_num = ARRAY_SIZE(ti_k3_ecc_aggr_info);
 
 /* MCRC64 */
 #define MCRC_CTRL0          0x00
+#define MCRC_CTRL1          0x08           /* PWDN: bit 0 */
 #define MCRC_CTRL2          0x10
 #define MCRC_INTS           0x18
 #define MCRC_INTR           0x20
@@ -207,6 +209,7 @@ static void safety_unimp(TIK3SafetyState *s, const char *what)
 #define ECC_WRAP_REV_VAL    0x66a49a02u     /* TRM 12.10.6.3.1 */
 #define ECC_CTRL_ECC_ENABLE 0x01
 #define ECC_CTRL_ECC_CHECK  0x02
+#define ECC_CTRL_RMW        0x04
 #define ECC_CTRL_N_ROW      0x20
 #define ECC_CTRL_ONCE       0x40
 #define EDC_CTRL_FORCE_SE   0x08
@@ -362,7 +365,8 @@ static void ecc_cnt_sub(uint8_t *c, uint32_t n)
 /*
  * The RAM's accesses go through the wrapper model while an injection is
  * armed, while ECC generation is off (rows written then get no ECC) and
- * while rows hold data without their ECC (a read with ECC_CHECK reports).
+ * while rows hold data without their ECC (a read with ECC_CHECK reports),
+ * and while ENABLE_RMW is 0 (partial-word writes get no full-row ECC).
  * An inject-only wrapper generates no ECC whatever ECC_ENABLE says
  * (TRM 12.10.6.2.7.1.3).
  */
@@ -372,7 +376,8 @@ static void ecc_trap_update(TIK3SafetyState *s, uint32_t ram)
         uint32_t ctrl = s->wrap[ram][EW(ECC_WRAP_CTRL)];
         bool on = (ctrl & (ECC_CTRL_FORCE_SEC | ECC_CTRL_FORCE_DED)) ||
                   (!ecc_ep(s, ram)->inject_only &&
-                   (!(ctrl & ECC_CTRL_ECC_ENABLE) || s->ecc_stale_rows[ram]));
+                   (!(ctrl & ECC_CTRL_ECC_ENABLE) ||
+                    !(ctrl & ECC_CTRL_RMW) || s->ecc_stale_rows[ram]));
 
         if (memory_region_is_mapped(s->ecc_trap[ram]) &&
             s->ecc_trap[ram]->enabled != on) {
@@ -566,7 +571,15 @@ static uint64_t ecc_trap_read(void *opaque, hwaddr addr, unsigned size)
         }
         ecc_wrap_error(s, t->ram, row);
         ecc_trap_update(s, t->ram);
-    } else if ((ctrl & ECC_CTRL_ECC_CHECK) && s->ecc_stale[t->ram]) {
+    } else if ((ctrl & ECC_CTRL_ECC_CHECK) && (ctrl & ECC_CTRL_RMW) &&
+               s->ecc_stale[t->ram]) {
+        /*
+         * TRM 12.10.6.2.7.4.3 field table, 12.10.6.3.2 ENABLE_RMW note:
+         * with read-modify-write disabled "ECC detection and correction
+         * will no longer work": a row without the ECC of its data is
+         * reported only once ENABLE_RMW is 1 again.
+         * HW-VERIFY(eccaggr): while ENABLE_RMW is 0 a read of a row holding data without its ECC reports nothing, and a 8-, 16- or 32-bit write (narrower than the row) with ECC_ENABLE 1 leaves the row without the ECC of its data (whether or not the data changed), a full-row write giving it its ECC; once ENABLE_RMW is 1 again such a row reads as with ECC_ENABLE 0 (DED, ECC_ERR_STAT2 the row) until it is written; injected errors (FORCE_SEC/FORCE_DED) are taken whatever ENABLE_RMW; TI: TRM 12.10.6.2.7.4.3 field table and the 12.10.6.3.2 note say only that detection and correction no longer work and that the RAM must be rewritten after re-enabling, silent on which accesses break the codes and what a read then reports (on hardware the syndrome decides); check: on the MCU MSRAM (aggregator 0x4070B000, endpoint 0, 64-bit rows), ECC_VECTOR (0x08) = 0, ECC_CTRL (0x14) = 183h, 32-bit write 0x41C00100 = 22222222h, read it (DED_STATUS_REG0 0x140 bit 0 stays 0), ECC_CTRL = 187h, DED_ENABLE_SET_REG0 (0x180) = 1, read 0x41C00100: bit 0 of 0x140 set expected by the model
+         */
         uint32_t last = (addr + size - 1) / rb;
 
         /*
@@ -612,15 +625,28 @@ static void ecc_trap_write(void *opaque, hwaddr addr, uint64_t val,
         ecc_wrap_error(s, t->ram, row);
     }
     if (s->ecc_stale[t->ram]) {
-        bool gen = (ctrl & ECC_CTRL_ECC_ENABLE) ||
-                   ecc_ep(s, t->ram)->inject_only;
+        bool io = ecc_ep(s, t->ram)->inject_only;
+        bool gen = (ctrl & ECC_CTRL_ECC_ENABLE) || io;
+        bool rmw = (ctrl & ECC_CTRL_RMW) || io;
         uint64_t old = ldn_le_p(p, size);
 
         for (uint32_t r = row; r <= last; r++) {
             bool was = test_bit(r, s->ecc_stale[t->ram]);
+            /* the write covers the whole row: no read-modify-write needed */
+            bool full = addr <= (hwaddr)r * rb &&
+                        addr + size >= (hwaddr)(r + 1) * rb;
 
-            /* no ECC generated for new data: the row's old ECC stays */
-            if (!gen && !was && old != (val & MAKE_64BIT_MASK(0, size * 8))) {
+            /*
+             * no ECC generated for new data: the row's old ECC stays;
+             * no read-modify-write: a partial write's ECC is not the row's
+             */
+            if (gen && !rmw && !full) {
+                if (!was) {
+                    set_bit(r, s->ecc_stale[t->ram]);
+                    s->ecc_stale_rows[t->ram]++;
+                }
+            } else if (!gen && !was &&
+                       old != (val & MAKE_64BIT_MASK(0, size * 8))) {
                 set_bit(r, s->ecc_stale[t->ram]);
                 s->ecc_stale_rows[t->ram]++;
             } else if (gen && was) {
@@ -1107,8 +1133,13 @@ void ti_k3_dcc_set_clk(TIK3SafetyState *s, TIK3DccClkFn *fn, void *opaque)
     s->dcc_clk_opaque = opaque;
 }
 
+void ti_k3_dcc_set_clk_dev(TIK3SafetyState *s, TIK3DccDevFn *fn)
+{
+    s->dcc_dev = fn;
+}
+
 /* The selected source of clock input @in (sheet 77 DCCCLKSRC0/1) */
-static uint64_t dcc_clk_hz(TIK3SafetyState *s, unsigned in)
+static unsigned dcc_clk_src(TIK3SafetyState *s, unsigned in)
 {
     uint32_t r = s->regs[R(in ? DCC_CLKSRC1 : DCC_CLKSRC0)];
     unsigned src = 0;
@@ -1124,7 +1155,35 @@ static uint64_t dcc_clk_hz(TIK3SafetyState *s, unsigned in)
     if (((r >> 12) & 0xf) == 0xa) {
         src = in ? MIN(r & 0x1f, 9) : MIN(r & 0xf, 3);
     }
-    return s->dcc_clk ? s->dcc_clk(s->dcc_clk_opaque, in, src) : 0;
+    return src;
+}
+
+static uint64_t dcc_clk_hz(TIK3SafetyState *s, unsigned in)
+{
+    return s->dcc_clk ? s->dcc_clk(s->dcc_clk_opaque, in,
+                                   dcc_clk_src(s, in)) : 0;
+}
+
+/*
+ * Clock input @in's edges in the @e ns after the load: its rate at the
+ * load x @e, plus, with @live (a count read while the window runs), the
+ * source's modulation over that time (a spread-spectrum PLL's triangle,
+ * TRM 5.4.8.4.2; ti_k3_pll_ss_dev_cycles()).
+ */
+/* HW-VERIFY(safety): the window's end (COUNT1 or COUNT0 + VALID0 reaching 0) is taken at the mean rate's time, without the few cycles a spread-spectrum source's triangle moves it; TI: 12.10.1.2 counts edges, so the real end moves with the modulation; check: MCU_DCC0 single shot on a spread MCU PLL output, COUNT1 seed at the edge of VALID0: DONE or ERR changing with the start phase means the end moves */
+static uint64_t dcc_edges(TIK3SafetyState *s, unsigned in, int64_t e,
+                          bool live)
+{
+    uint64_t n = muldiv64(e, s->dcc_hz[in], NANOSECONDS_PER_SECOND);
+    double dev;
+
+    if (!live || !s->dcc_dev || !s->dcc_hz[in] || e <= 0) {
+        return n;
+    }
+    dev = s->dcc_dev(s->dcc_clk_opaque, in, dcc_clk_src(s, in), s->dcc_t0,
+                     s->dcc_t0 + e);
+    dev = n + dev + 0.5;
+    return dev > 0 ? (uint64_t)dev : 0;
 }
 
 static int64_t dcc_ns(uint64_t count, uint64_t hz)
@@ -1138,16 +1197,22 @@ static int64_t dcc_ns(uint64_t count, uint64_t hz)
     return MIN(ns, (uint64_t)INT64_MAX / 4);
 }
 
-/* COUNT0, VALID0, COUNT1 @e ns after the load */
-static void dcc_counts(TIK3SafetyState *s, int64_t e, uint32_t c[3])
+/* COUNT0, VALID0, COUNT1 @e ns after the load (@live: dcc_edges()) */
+static void dcc_counts_at(TIK3SafetyState *s, int64_t e, uint32_t c[3],
+                          bool live)
 {
-    uint64_t n0 = muldiv64(e, s->dcc_hz[0], NANOSECONDS_PER_SECOND);
-    uint64_t n1 = muldiv64(e, s->dcc_hz[1], NANOSECONDS_PER_SECOND);
+    uint64_t n0 = dcc_edges(s, 0, e, live);
+    uint64_t n1 = dcc_edges(s, 1, e, live);
     uint64_t over = n0 > s->dcc_seed[0] ? n0 - s->dcc_seed[0] : 0;
 
     c[0] = n0 < s->dcc_seed[0] ? s->dcc_seed[0] - n0 : 0;
     c[1] = over < s->dcc_seed[1] ? s->dcc_seed[1] - over : 0;
     c[2] = n1 < s->dcc_seed[2] ? s->dcc_seed[2] - n1 : 0;
+}
+
+static void dcc_counts(TIK3SafetyState *s, int64_t e, uint32_t c[3])
+{
+    dcc_counts_at(s, e, c, false);
 }
 
 static void dcc_load(TIK3SafetyState *s, int64_t t)
@@ -1325,7 +1390,8 @@ static uint32_t dcc_count_read(TIK3SafetyState *s, int f, bool dbg)
     if (!s->dcc_run) {
         return s->dcc_cnt[f];
     }
-    dcc_counts(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->dcc_t0, c);
+    dcc_counts_at(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->dcc_t0, c,
+                  true);
     return c[f];
 }
 
@@ -1360,7 +1426,7 @@ static void dcc_written(TIK3SafetyState *s, hwaddr a, uint32_t v)
             /* the counters take their seeds and start counting */
             dcc_load(s, now);
         } else if (s->dcc_run) {
-            dcc_counts(s, now - s->dcc_t0, s->dcc_cnt);
+            dcc_counts_at(s, now - s->dcc_t0, s->dcc_cnt, true);
             s->dcc_run = false;
         }
     }
@@ -1397,10 +1463,19 @@ static void mcrc_flag(TIK3SafetyState *s, int n, uint32_t f)
     s->regs[R(MCRC_STATUS)] |= f << (8 * (n - 1));
 }
 
+static bool mcrc_pwdn(TIK3SafetyState *s)
+{
+    return s->regs[R(MCRC_CTRL1)] & 1;
+}
+
 static void mcrc_timer_arm(TIK3SafetyState *s)
 {
     int64_t next = INT64_MAX;
 
+    if (mcrc_pwdn(s)) {
+        timer_del(s->timer);    /* powered down: the counters stand still */
+        return;
+    }
     for (int n = 0; n < TI_K3_MCRC_CHANNELS; n++) {
         if (s->mcrc[n].tmo_phase) {
             next = MIN(next, s->mcrc[n].tmo_deadline);
@@ -1423,7 +1498,9 @@ static void mcrc_tmo_load(TIK3SafetyState *s, int n, int phase)
     /* a pre-load of 0 disables the counter; it counts FICLK / 64 */
     c->tmo_phase = pre && s->mcrc_hz ? phase : 0;
     if (c->tmo_phase) {
-        c->tmo_deadline = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+        /* a load while powered down counts from the wake-up (mcrc_pwdn_set) */
+        c->tmo_deadline = (mcrc_pwdn(s) ? s->mcrc_pwdn_t0 :
+                           qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)) +
             muldiv64_round_up((uint64_t)pre * 64, NANOSECONDS_PER_SECOND,
                               s->mcrc_hz);
     }
@@ -1452,6 +1529,41 @@ static void mcrc_timer_cb(void *opaque)
         }
     }
     mcrc_update(s);
+    mcrc_timer_arm(s);
+}
+
+/*
+ * MCRC_CTRL1 PWDN changed from @was (TRM 12.10.3.2.12: set puts the module
+ * in power down, clearing it wakes the module up).
+ * HW-VERIFY(safety): while PWDN is 1 the MCRC does nothing: a PSA_SIGREG
+ * write is dropped (no compression, no pattern or sector count, no
+ * RAW_DATAREG capture, no compare) and the timeout counters stand still,
+ * keeping their counts, to run on from there once PWDN is cleared; the
+ * registers stay readable and writable; TI: TRM 12.10.3.2.12 and sheet 182
+ * MCRC_CTRL1 PWDN say only that the module is put in power down and wakes
+ * when the bit is cleared, silent on what a powered-down MCRC does with a
+ * write or a running counter; check: NAVSS0_MCRC (0x31F70000), 0x31F70010
+ * = 3 (ch 1 Full-CPU), pulse PSA_SWRE1 (0x31F70000 = 1, then 0), write 1
+ * to 0x31F70008, write 1 to PSA_SIGREGL1 (0x31F70060) and read it and
+ * RAW_DATAREGL1 (0x31F70078): 0 and 0 mean the model is right; write 0
+ * to 0x31F70008 and the same pattern again: 1Bh and 1
+ */
+static void mcrc_pwdn_set(TIK3SafetyState *s, bool was)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if (was == mcrc_pwdn(s)) {
+        return;
+    }
+    if (!was) {
+        s->mcrc_pwdn_t0 = now;
+    } else {
+        for (int n = 0; n < TI_K3_MCRC_CHANNELS; n++) {
+            if (s->mcrc[n].tmo_phase) {
+                s->mcrc[n].tmo_deadline += now - s->mcrc_pwdn_t0;
+            }
+        }
+    }
     mcrc_timer_arm(s);
 }
 
@@ -1668,6 +1780,9 @@ static void mcrc_psa_write(TIK3SafetyState *s, int n, uint64_t data,
     uint32_t mode = (s->regs[R(MCRC_CTRL2)] >> (8 * (n - 1))) & 3;
     uint64_t sig;
 
+    if (mcrc_pwdn(s)) {
+        return;     /* powered down: the write is dropped (mcrc_pwdn_set) */
+    }
     data &= lanes;
     /*
      * TRM 12.10.3.2.7: the raw data written to PSA_SIGREG is also saved
@@ -1791,8 +1906,25 @@ static void lbist_ctrl_written(TIK3SafetyState *s)
         /* sheet 76: no run unless all four bits are 1; exit step 1a */
         *st &= ~(LBIST_STAT_DONE | LBIST_STAT_RUNNING);
         timer_del(s->timer);
-    } else if (!(ctrl & LBIST_CTRL_BIST_RESET)) {
-        /* the macro held in reset: a run under way stops, DONE stays */
+    } else if (!(ctrl & LBIST_CTRL_BIST_RESET) ||
+               (ctrl & LBIST_CTRL_RUNBIST_MODE) != LBIST_CTRL_RUNBIST_MODE) {
+        /*
+         * The macro held in reset, or runbist mode not enabled: no run
+         * starts, a run under way stops, DONE stays.
+         * Sheet 76 *_LBIST_CTRL RUNBIST_MODE "Runbist mode enable if all
+         * bits are 1" (TRM 12.10.4.2.4.2 step 3b writes Fh before step 3d's
+         * bist_run Fh). HW-VERIFY(safety): bist_run Fh with runbist_mode
+         * other than Fh starts no run (no BIST_RUNNING, no BIST_DONE, no
+         * done interrupt), writing runbist_mode Fh with bist_run Fh and
+         * bist_reset 1 starts one, and runbist_mode leaving Fh during a run
+         * stops it as bist_reset 0 does; TI: only "Runbist mode enable if
+         * all bits are 1" and the step order, nothing on bist_run without
+         * runbist mode; check: on the MCU R5F, CTRL_MMR0 partition 3
+         * unlocked, TI's steps 1-2 on DMPAC's LBIST (CTRL 0x0010C040),
+         * then write CTRL 0x8F000000 | DC_DEF/LOAD_DIV/ratio (mode 0h) and
+         * read STAT (0x0010C058): bits 31 and 15 0 means the model is
+         * right; then add mode Fh (0x8F00F000 | ...): bit 15 or 31 sets
+         */
         *st &= ~LBIST_STAT_RUNNING;
         timer_del(s->timer);
     } else if (!(*st & (LBIST_STAT_DONE | LBIST_STAT_RUNNING))) {
@@ -2049,7 +2181,33 @@ static uint64_t safety_read32(TIK3SafetyState *s, hwaddr a, bool dbg)
         break;
     case TI_K3_SAFETY_LBIST:
         if (a == LBIST_MISR) {
-            return s->misr;
+            uint32_t st = s->regs[R(LBIST_STAT)];
+
+            /*
+             * Sheet 76 *_LBIST_STAT OUT_MUX_CTL (9:8): 00 the LBIST IP's
+             * PID, 01 the LBIST CTRL ID, 1x the MISR; MISR_MUX_CTL (7:0):
+             * 0 the compacted 32-bit MISR, 1-32 a 32-bit segment of the
+             * full MISR. TRM 12.10.4.2.4.2 step 6 (and TI U-Boot
+             * k3_bist_static_data.h lbist_get_misr(), OUT_MUX_CTL 2,
+             * MISR_MUX_CTL 0) selects the compacted MISR.
+             * HW-VERIFY(safety): LBIST_MISR follows the select at the
+             * read: the compacted MISR only for OUT_MUX_CTL 1x with
+             * MISR_MUX_CTL 0, every other select reads 0; TI: 12.10.4.2.4.2
+             * step 6c says a read of LBIST_STAT updates LBIST_MISR, but TI
+             * U-Boot's lbist_get_misr() writes LBIST_STAT and reads
+             * LBIST_MISR with no LBIST_STAT read between; TI gives neither
+             * the PID nor the CTRL ID value nor the full MISR's segments;
+             * check: after TI's DMPAC run (CTRL_MMR0 0x0010C040, partition
+             * 3 unlocked) write STAT (0x0010C058) 0x200 and read MISR
+             * (0x0010C05C) at once: 53E1EF7B means the select acts without
+             * a STAT read; then STAT 0x000, 0x100, 0x201, 0x220 and a
+             * MISR read after each give the PID, CTRL ID and segments 1
+             * and 32
+             */
+            if ((st & 0x200) && !(st & 0xff)) {
+                return s->misr;
+            }
+            return 0;
         }
         break;
     case TI_K3_SAFETY_DCC:
@@ -2117,6 +2275,7 @@ static void safety_write32(TIK3SafetyState *s, hwaddr a, uint32_t v,
     const TIK3SafetyReg *r;
     uint32_t *reg;
     int n;
+    bool was_pwdn = false;
 
     if (safety_kind(s) == TI_K3_SAFETY_ECC) {
         if (a < ECC_SIZE && ecc_write(s, a, v)) {
@@ -2137,6 +2296,7 @@ static void safety_write32(TIK3SafetyState *s, hwaddr a, uint32_t v,
         dcc_sync(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
     }
     if (safety_kind(s) == TI_K3_SAFETY_MCRC) {
+        was_pwdn = mcrc_pwdn(s);
         if (a == MCRC_INTR) {
             s->regs[R(MCRC_INTS)] &= ~v;
             mcrc_update(s);
@@ -2214,6 +2374,8 @@ static void safety_write32(TIK3SafetyState *s, hwaddr a, uint32_t v,
                     s->mcrc[n - 1].fail_latched = false;
                 }
             }
+        } else if (a == MCRC_CTRL1) {
+            mcrc_pwdn_set(s, was_pwdn);
         } else if (a == MCRC_CTRL2) {
             mcrc_modes(s);
         } else if (a >= MCRC_CH(1) && a < MCRC_CH(5) &&
@@ -2553,7 +2715,7 @@ static const VMStateDescription vmstate_ti_k3_mcrc_chan = {
 
 static const VMStateDescription vmstate_ti_k3_safety = {
     .name = TYPE_TI_K3_SAFETY,
-    .version_id = 5,
+    .version_id = 6,
     .minimum_version_id = 3,
     .post_load = safety_post_load,
     .fields = (const VMStateField[]) {
@@ -2577,6 +2739,7 @@ static const VMStateDescription vmstate_ti_k3_safety = {
         VMSTATE_STRUCT_ARRAY(mcrc, TIK3SafetyState, TI_K3_MCRC_CHANNELS, 1,
                              vmstate_ti_k3_mcrc_chan, TIK3McrcChan),
         VMSTATE_INT64_V(lbist_end, TIK3SafetyState, 5),
+        VMSTATE_INT64_V(mcrc_pwdn_t0, TIK3SafetyState, 6),
         VMSTATE_END_OF_LIST()
     },
 };

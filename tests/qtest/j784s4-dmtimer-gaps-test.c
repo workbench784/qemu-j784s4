@@ -17,6 +17,9 @@
  *   per rising edge of the selected GENF output, the edges the same line
  *   gives TIMESYNC_INTRTR0 (appendix sheet 2: main_cpts GENF0-5 IN_4-9,
  *   CPSW9G GENF0/1 IN_14/15, MCU_CPSW0 IN_16/17, CPSW1 IN_18/19);
+ * - the McASP frame sync clock (sheet 76 TIMER16-19_CLKSEL AFS_SRC_EN,
+ *   AFS_SRC_SEL): the timer counts the selected AFSR/AFSX pin's rising
+ *   edges; CASCADE_EN of TIMER17/19 overrides it.
  *
  * Where TI is silent the cases follow the model's HW-VERIFY(dmtimer)
  * choices and say so.
@@ -432,6 +435,79 @@ static void test_genf_clock(void)
     qtest_quit(qts);
 }
 
+/*
+ * TIMER16-19_CLKSEL AFS_SRC_EN (sheet 76 CTRL_MMR0 TIMERn_CLKSEL 8100h +
+ * 4n: AFS_SRC_EN 23 "Use AFS input selected by afs_src_sel value",
+ * AFS_SRC_SEL 19:16, 2m McASPm_AFSR, 2m + 1 McASPm_AFSX, 10-15 "0"; for
+ * TIMER17 and TIMER19 overridden by TIMERn_CTRL CASCADE_EN): the timer
+ * counts the selected frame sync pin's rising edges, here driven from
+ * outside through the SoC's "mcasp-afsx" / "mcasp-afsr" inputs.
+ */
+#define AFS_SRC_EN          (1u << 23)
+#define AFS_SRC_SEL(v)      ((v) << 16)
+#define CASCADE_EN          (1u << 8)
+
+static void afs_pulses(QTestState *qts, const char *pin, int m, int n)
+{
+    for (int k = 0; k < n; k++) {
+        qtest_set_irq_in(qts, "/machine/soc", pin, m, 1);
+        qtest_clock_step(qts, US);
+        qtest_set_irq_in(qts, "/machine/soc", pin, m, 0);
+        qtest_clock_step(qts, US);
+    }
+}
+
+static void test_afs_clock(void)
+{
+    QTestState *qts = qtest_init(MACHINE_ARGS);
+    uint32_t n;
+
+    /* TIMER16 on McASP1_AFSX (3): ten rising edges, ten counts */
+    qtest_writel(qts, CTRL_MMR0 + CLKSEL(16), AFS_SRC_EN | AFS_SRC_SEL(3));
+    g_assert_cmphex(qtest_readl(qts, CTRL_MMR0 + CLKSEL(16)), ==,
+                    AFS_SRC_EN | AFS_SRC_SEL(3));
+    wr(qts, TIMER(16), TCLR, ST | AR);
+    qtest_clock_step(qts, 100 * US);
+    g_assert_cmpuint(rd(qts, TIMER(16), TCRR), ==, 0);
+    afs_pulses(qts, "mcasp-afsx", 1, 10);
+    g_assert_cmpuint(rd(qts, TIMER(16), TCRR), ==, 10);
+    /* another pin's edges do not count: McASP1_AFSR, McASP2_AFSX */
+    afs_pulses(qts, "mcasp-afsr", 1, 4);
+    afs_pulses(qts, "mcasp-afsx", 2, 4);
+    g_assert_cmpuint(rd(qts, TIMER(16), TCRR), ==, 10);
+    /* AFS_SRC_SEL 2: McASP1_AFSR now counts */
+    qtest_writel(qts, CTRL_MMR0 + CLKSEL(16), AFS_SRC_EN | AFS_SRC_SEL(2));
+    afs_pulses(qts, "mcasp-afsr", 1, 5);
+    g_assert_cmpuint(rd(qts, TIMER(16), TCRR), ==, 15);
+    /* AFS_SRC_SEL 10: "0", nothing counts */
+    qtest_writel(qts, CTRL_MMR0 + CLKSEL(16), AFS_SRC_EN | AFS_SRC_SEL(10));
+    afs_pulses(qts, "mcasp-afsr", 1, 3);
+    afs_pulses(qts, "mcasp-afsx", 4, 3);
+    g_assert_cmpuint(rd(qts, TIMER(16), TCRR), ==, 15);
+    /* AFS_SRC_EN 0: CLK_SEL 0's clock again (19.2 MHz) */
+    qtest_writel(qts, CTRL_MMR0 + CLKSEL(16), AFS_SRC_SEL(3));
+    qtest_clock_step(qts, 100 * US);
+    n = rd(qts, TIMER(16), TCRR);
+    g_assert_cmpuint(n, >=, 15 + 1918);
+    g_assert_cmpuint(n, <=, 15 + 1922 + 40);
+    wr(qts, TIMER(16), TCLR, 0);
+
+    /* TIMER17 on McASP4_AFSX (9) counts it ... */
+    qtest_writel(qts, CTRL_MMR0 + CLKSEL(17), AFS_SRC_EN | AFS_SRC_SEL(9));
+    wr(qts, TIMER(17), TCLR, ST | AR);
+    afs_pulses(qts, "mcasp-afsx", 4, 6);
+    g_assert_cmpuint(rd(qts, TIMER(17), TCRR), ==, 6);
+    /* ... until CASCADE_EN: TIMER16's PWM (stopped) is its clock */
+    qtest_writel(qts, CTRL_MMR0 + TIMER_CTRL(17), CASCADE_EN);
+    afs_pulses(qts, "mcasp-afsx", 4, 6);
+    g_assert_cmpuint(rd(qts, TIMER(17), TCRR), ==, 6);
+    qtest_writel(qts, CTRL_MMR0 + TIMER_CTRL(17), 0);
+    afs_pulses(qts, "mcasp-afsx", 4, 2);
+    g_assert_cmpuint(rd(qts, TIMER(17), TCRR), ==, 8);
+    wr(qts, TIMER(17), TCLR, 0);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -442,5 +518,6 @@ int main(int argc, char **argv)
                    test_16bit_tcar_capture);
     qtest_add_func("/j784s4-dmtimer-gaps/lpsc-reset", test_lpsc_reset);
     qtest_add_func("/j784s4-dmtimer-gaps/genf-clock", test_genf_clock);
+    qtest_add_func("/j784s4-dmtimer-gaps/afs-clock", test_afs_clock);
     return g_test_run();
 }

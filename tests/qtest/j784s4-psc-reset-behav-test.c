@@ -588,6 +588,83 @@ static void test_gtc_main_warm(void)
     qtest_quit(qts);
 }
 
+/*
+ * 5.3.7.5 step 3 and its Note (PD_R5FSS_0: LPSCs 93, 94, 95 in PSC0 power
+ * domain 24): a RESET_REQz-class warm reset does not reset a domain with
+ * a reset-isolated LPSC (MDCTL.RESETISO, bit 12), nor that LPSC ("resets
+ * and clocks are not affected"); LPSC 95 next to it is reset. SW_MAIN_POR
+ * resets them all; without RESETISO the warm reset resets them too.
+ */
+#define PSC_PDCTL(p)        (0x300 + 4 * (p))
+#define PSC_PDSTAT(p)       (0x200 + 4 * (p))
+#define MDCTL_RESETISO      (1u << 12)
+#define R5FSS0_PD           24
+
+static void pd24_go(QTestState *qts, uint32_t ctl93, uint32_t ctl95)
+{
+    qtest_writel(qts, PSC0 + PSC_PDCTL(R5FSS0_PD), 1);
+    qtest_writel(qts, PSC0 + PSC_MDCTL(93), ctl93);
+    qtest_writel(qts, PSC0 + PSC_MDCTL(95), ctl95);
+    qtest_writel(qts, PSC0 + PSC_PTCMD, 1u << R5FSS0_PD);
+    for (int i = 0; i < 100 &&
+         (qtest_readl(qts, PSC0 + PSC_PTSTAT) & (1u << R5FSS0_PD)); i++) {
+        qtest_clock_step(qts, 1000);
+    }
+    g_assert_cmphex(qtest_readl(qts, PSC0 + PSC_MDSTAT(93)) & 0x1f, ==,
+                    ctl93 & 0x1f);
+    g_assert_cmphex(qtest_readl(qts, PSC0 + PSC_MDSTAT(95)) & 0x1f, ==,
+                    ctl95 & 0x1f);
+}
+
+static void main_reset_src(QTestState *qts, uint64_t reg, uint32_t src)
+{
+    qtest_writel(qts, RESET_SRC_STAT, src);             /* W1C */
+    qtest_writel(qts, reg, 0x60000);
+    g_assert_cmphex(wait_src(qts, src) & src, ==, src);
+}
+
+static void test_reset_iso_warm(void)
+{
+    QTestState *qts = start("");
+
+    /* LPSC 93 isolated: it and PD 24 are kept, LPSC 95 is reset */
+    pd24_go(qts, MDCTL_RESETISO | 3, 3);
+    main_reset_src(qts, MAIN_WARM_RST_CTRL, SRC_SW_MAIN_WARMRST);
+    g_assert_cmphex(qtest_readl(qts, PSC0 + PSC_MDCTL(93)), ==,
+                    MDCTL_RESETISO | 3);
+    g_assert_cmphex(qtest_readl(qts, PSC0 + PSC_MDSTAT(93)) & 0x1f, ==, 3);
+    g_assert_cmphex(qtest_readl(qts, PSC0 + PSC_MDCTL(95)), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, PSC0 + PSC_MDSTAT(95)) & 0x1f, ==, 0);
+    g_assert_cmphex(qtest_readl(qts, PSC0 + PSC_PDCTL(R5FSS0_PD)) & 1, ==,
+                    1);
+    g_assert_cmphex(qtest_readl(qts, PSC0 + PSC_PDSTAT(R5FSS0_PD)) & 0x1f,
+                    ==, 1);
+
+    /* isolated in Disable: kept in Disable */
+    pd24_go(qts, MDCTL_RESETISO | 2, 0);
+    main_reset_src(qts, MAIN_WARM_RST_CTRL, SRC_SW_MAIN_WARMRST);
+    g_assert_cmphex(qtest_readl(qts, PSC0 + PSC_MDCTL(93)), ==,
+                    MDCTL_RESETISO | 2);
+    g_assert_cmphex(qtest_readl(qts, PSC0 + PSC_MDSTAT(93)) & 0x1f, ==, 2);
+
+    /* SW_MAIN_POR: everything back to reset, RESETISO or not */
+    pd24_go(qts, MDCTL_RESETISO | 3, 3);
+    main_reset_src(qts, POR_RST_CTRL, SRC_SW_MAIN_POR);
+    g_assert_cmphex(qtest_readl(qts, PSC0 + PSC_MDCTL(93)), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, PSC0 + PSC_MDSTAT(93)) & 0x1f, ==, 0);
+    g_assert_cmphex(qtest_readl(qts, PSC0 + PSC_PDSTAT(R5FSS0_PD)) & 0x1f,
+                    ==, 0);
+
+    /* not isolated: the warm reset resets LPSC 93 and PD 24 */
+    pd24_go(qts, 3, 3);
+    main_reset_src(qts, MAIN_WARM_RST_CTRL, SRC_SW_MAIN_WARMRST);
+    g_assert_cmphex(qtest_readl(qts, PSC0 + PSC_MDCTL(93)), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, PSC0 + PSC_MDSTAT(93)) & 0x1f, ==, 0);
+    g_assert_cmphex(qtest_readl(qts, PSC0 + PSC_PDSTAT(R5FSS0_PD)) & 0x1f,
+                    ==, 0);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -602,5 +679,6 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-psc-reset/resetstat", test_resetstat);
     qtest_add_func("/j784s4-psc-reset/warm-keeps", test_warm_keeps);
     qtest_add_func("/j784s4-psc-reset/gtc-main-warm", test_gtc_main_warm);
+    qtest_add_func("/j784s4-psc-reset/reset-iso-warm", test_reset_iso_warm);
     return g_test_run();
 }

@@ -101,6 +101,7 @@ struct TIK3CpswState {
 
     /* properties */
     uint32_t num_ports;
+    uint32_t max_frame;         /* largest frame with FCS; 0: RX_MAXLEN only */
     uint32_t psil_tx_base;
     uint32_t psil_rx_thread;
     uint32_t ale_entries;
@@ -125,6 +126,13 @@ struct TIK3CpswState {
      */
     bool (*serdes_lock)(void *opaque, unsigned port);
     void *serdes_lock_opaque;
+    /*
+     * The SoC's interface select for port n (1-based;
+     * ti_k3_cpsw_set_rgmii_sel() before realize): true while the CTRL_MMR
+     * port mode field selects RGMII. NULL: the port-modes property alone.
+     */
+    bool (*rgmii_sel)(void *opaque, unsigned port);
+    void *rgmii_sel_opaque;
     uint32_t num_phy_speeds, *phy_speeds;       /* phy-speeds, Mb/s */
     uint32_t num_phy_half, *phy_half;           /* phy-half-duplex 0/1 */
     uint32_t num_phy_masters, *phy_masters;     /* phy-masters 0/1 */
@@ -204,6 +212,20 @@ struct TIK3CpswState {
      * 12.2.2.3.6.17; not wired on the J784S4: no debug suspend modelled).
      */
     bool emususp;
+    /*
+     * The LPSC's EEE_CLKSTOP_REQ (GPIO in "eee-clkstop-req", TRM SPRUJ52E
+     * 12.2.1.2.6.14) and SUBSSYSTEM_STATUS EEE_CLKSTOP_ACK.
+     */
+    bool eee_clkstop_req;
+    bool eee_clkstop_ack;
+    /*
+     * The Ethernet PHYs' receive LPI indication (GPIO in "phy-rx-lpi",
+     * bit p - 1 for port p; 1 at start, TI's EEE_STATUS RX_LPI reset) and
+     * EEE_CLKSTOP_WAKEUP (GPIO out "eee-clkstop-wakeup").
+     */
+    uint32_t eee_phy_rx_lpi;
+    bool eee_clkstop_wakeup;
+    qemu_irq eee_clkstop_wakeup_irq;
     /* the CPSW RAMs' ECC aggregator (ti_k3_cpsw_set_ecc_aggr()), or NULL */
     struct TIK3SafetyState *ecc_aggr;
     bool tx_oversize_logged;    /* TX oversize logged (not migrated) */
@@ -307,6 +329,7 @@ struct TIK3CpswState {
      * frames waiting for the wire, a bit per port whose NIC queue waits.
      */
     bool line_rate;
+    bool rx_short_frames;  /* "rx-short-frames": netdev frames under 60 are undersized */
     QEMUTimer *pace_timer;
     int64_t pace_tx_free[TI_K3_CPSW_MAX_PORTS];
     int64_t pace_rx_free[TI_K3_CPSW_MAX_PORTS];
@@ -347,6 +370,9 @@ void ti_k3_cpsw_set_port_nic(DeviceState *dev, unsigned port, NICInfo *nd);
 void ti_k3_cpsw_set_serdes_lock(DeviceState *dev,
                                 bool (*fn)(void *opaque, unsigned port),
                                 void *opaque);
+void ti_k3_cpsw_set_rgmii_sel(DeviceState *dev,
+                              bool (*fn)(void *opaque, unsigned port),
+                              void *opaque);
 /*
  * The ECC aggregator of the CPSW's RAMs: the CPSW takes its injections
  * (header ECC, protect CRC: TRM SPRUJ52E 12.2.2.3.6.12).

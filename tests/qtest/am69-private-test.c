@@ -318,6 +318,8 @@ static void test_power(void)
 
     /* a new VSET: 0x50 = 0.80 V */
     wr8(qts, MCU_I2C1, PWR, 0x00, 0x50);
+    /* DVS ramps at VRAMP 10b, 1.25 mV/us: 50 mV in 40 us */
+    qtest_clock_step(qts, 100 * 1000);
     g_assert_cmpint(qom_int(qts, PWR_PATH, "microvolt"), ==, 800000);
     qtest_quit(qts);
 }

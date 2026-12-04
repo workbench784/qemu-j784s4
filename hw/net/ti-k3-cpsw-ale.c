@@ -897,9 +897,29 @@ static void ale_parse(AleFrame *a, const uint8_t *f, size_t len)
         a->ttl = f[a->l3 + 8];
         a->proto = f[a->l3 + 9];
     } else if (t == 0x86dd && len >= a->l3 + 40 && (f[a->l3] >> 4) == 6) {
+        size_t o6 = a->l3 + 40;
+
         a->ip6 = true;
         a->proto = f[a->l3 + 6];
         a->ttl = f[a->l3 + 7];
+        /*
+         * HW-VERIFY(cpsw): LMTNXTHDR compares the IPv6 upper-layer protocol: hop-by-hop (0), routing (43), fragment (44), destination options (60) and authentication (51) extension headers in the frame are walked to the next header after them (a chain cut off by the frame's end is compared at the last header read); TI: 12.2.2.3.6.1.5 and 12.2.2.3.6.1.9.8 limit a VLAN to four "IPv6 next headers" (e.g. TCP) without saying whether extension headers are skipped; check: CPSW0 ALE (0x0C03E000) with ALE_CTRL2 DEFLMTNXTHDR (bit 20) and ALE_NXT_HDR (0x0C03E01C) = 6, VLAN-unaware: send an IPv6 TCP frame with a hop-by-hop header (next header 0, then 6) into port 1: forwarded means walked, dropped (STAT_1 ALE NXT_HDR drop 0x0C03A0D8 counts 1) that the first next header is compared
+         */
+        for (int k = 0; k < 8; k++) {
+            unsigned nh = a->proto;
+            size_t hl;
+
+            if (nh != 0 && nh != 43 && nh != 44 && nh != 60 && nh != 51) {
+                break;
+            }
+            if (len < o6 + 8) {
+                break;
+            }
+            hl = nh == 44 ? 8 : nh == 51 ? (f[o6 + 1] + 2) * 4u :
+                 (f[o6 + 1] + 1) * 8u;
+            a->proto = f[o6];
+            o6 += hl;
+        }
     }
 }
 

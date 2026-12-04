@@ -38,6 +38,7 @@ m_can_reg_read(const char *path, uint32_t off, uint32_t val) "%s: [0x%03x] -> 0x
 m_can_reg_write(const char *path, uint32_t off, uint32_t val) "%s: [0x%03x] <- 0x%08x"
 m_can_irq(const char *path, uint32_t ir, uint32_t ie, int line0, int line1) "%s: IR 0x%08x IE 0x%08x int0 %d int1 %d"
 m_can_tx(const char *path, uint32_t buf, uint32_t id, uint8_t len, uint8_t flags) "%s: buffer %u id 0x%08x len %u flags 0x%02x"
+m_can_tie(const char *path, uint32_t buf, uint32_t id, int cmp) "%s: buffer %u id 0x%08x starts with a frame of its arbitration field, cmp %d"
 m_can_tx_held(const char *path, uint32_t buf, uint32_t id) "%s: buffer %u id 0x%08x held: every receiver that takes it is full"
 m_can_rx(const char *path, uint32_t id, uint8_t len, uint8_t flags, const char *where, int idx) "%s: id 0x%08x len %u flags 0x%02x -> %s %d"
 m_can_error_state(const char *path, int state, unsigned tec, unsigned rec) "%s: state %d TEC %u REC %u"

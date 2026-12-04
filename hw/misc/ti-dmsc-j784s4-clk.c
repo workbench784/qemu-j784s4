@@ -425,6 +425,7 @@ const TIDmscClkMap ti_dmsc_j784s4_clk = {
     .mcu_ref_loss_switch = true,
     .main_ref1_hz = 0,
     .mcu_ref1_hz = 12500000,
+    .hfosc1_ctrl = 0x8014,     /* WKUP_CTRL_MMR0 HFOSC1_CTRL */
     /*
      * MAIN_PLL4_CLKSEL (0x8090) bit 4 XREF_SEL: TRM SPRUJ52E 5.4.8.3.2,
      * Table 5-43 and sheet 76: 0 the reference CLK_SEL picks, 1

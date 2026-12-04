@@ -8,7 +8,8 @@
  * line/byte and timer interrupts on stream 0 only.
  * S55A-64 (TRM 5.5.17.2, appendix J784S4_Appendix_Public_20250628 sheet
  * 002-interrupts-outputs): ELM0's line also reaches MAIN2MCU_LVL_INTRTR0
- * input 7 and the R5FSS cores' VIM input 279.
+ * input 7 and the R5FSS cores' VIM input 279.  GPMC0's GPMC_SINTERRUPT
+ * likewise reaches MAIN2MCU_LVL_INTRTR0 input 8 and VIM input 278.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -196,6 +197,58 @@ static void test_elm_line_routes(void)
     qtest_quit(q);
 }
 
+/* GPMC0 (TRM 12.3.4; register workbook sheet 127_GPMC0) */
+#define GPMC            0x05390000ULL
+#define GPMC_IRQSTATUS  0x018
+#define GPMC_IRQENABLE  0x01c
+#define GPMC_M2M_IN     8
+#define GPMC_R5_IN      278
+
+/*
+ * WAIT0 is active low at reset (GPMC_CONFIG bit 8 = 0), so its rising edge
+ * (wait to no-wait) sets IRQSTATUS WAIT0_EDGEDETECTION (bit 8, TRM 12.3.4
+ * Table 12-230); with IRQENABLE bit 8 the line rises.
+ */
+static void gpmc_raise(QTestState *q)
+{
+    wr(q, GPMC + GPMC_IRQENABLE, BIT(8));
+    qtest_set_irq_in(q, "/machine/soc/gpmc0", "wait", 0, 1);
+    g_assert_cmphex(rd(q, GPMC + GPMC_IRQSTATUS), ==, BIT(8));
+}
+
+/*
+ * S55A-64: GPMC0's GPMC_SINTERRUPT reaches MAIN2MCU_LVL_INTRTR0 input 8
+ * (here routed to output 6) and the MAIN R5FSS0 core 0 VIM input 278, and
+ * drops with IRQSTATUS W1C; ELM0's input 7 / VIM 279 stay low.  (The GIC
+ * line, SPI_IN 40, is /j784s4/gpmc/gic-line.)
+ */
+static void test_gpmc_line_routes(void)
+{
+    QTestState *q = qtest_init("-machine j784s4-evm,offscope-alarm=off,"
+                               "r5f=all -display none");
+
+    qtest_irq_intercept_in(q, "/machine/soc/main-r5f0-0-vim");
+    g_assert_false(qtest_get_irq(q, GPMC_R5_IN));
+    gpmc_raise(q);
+    g_assert_true(qtest_get_irq(q, GPMC_R5_IN));
+    g_assert_false(qtest_get_irq(q, ELM_R5_IN));
+    wr(q, GPMC + GPMC_IRQSTATUS, BIT(8));
+    g_assert_false(qtest_get_irq(q, GPMC_R5_IN));
+    qtest_quit(q);
+
+    q = qtest_init("-machine j784s4-evm,offscope-alarm=off -display none");
+    qtest_irq_intercept_out(q, "/machine/soc/main2mcu-lvl-intr");
+    wr(q, LVL_ROUTER + 0x4 + 4 * 6, BIT(16) | GPMC_M2M_IN);
+    wr(q, LVL_ROUTER + 0x4 + 4 * 5, BIT(16) | ELM_M2M_IN);
+    g_assert_false(qtest_get_irq(q, 6));
+    gpmc_raise(q);
+    g_assert_true(qtest_get_irq(q, 6));
+    g_assert_false(qtest_get_irq(q, 5));
+    wr(q, GPMC + GPMC_IRQSTATUS, BIT(8));
+    g_assert_false(qtest_get_irq(q, 6));
+    qtest_quit(q);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -203,5 +256,7 @@ int main(int argc, char **argv)
                    test_csi_rx_stream0_only_monitor);
     qtest_add_func("/j784s4-trm-5.5-integration-a/elm-line-routes",
                    test_elm_line_routes);
+    qtest_add_func("/j784s4-trm-5.5-integration-a/gpmc-line-routes",
+                   test_gpmc_line_routes);
     return g_test_run();
 }

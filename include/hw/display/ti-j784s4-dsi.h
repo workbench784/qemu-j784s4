@@ -51,6 +51,12 @@ struct TIJ784S4DphyTxState {
     /* The DSI on the PPI: told when lock or ready changes. */
     void (*notify)(void *opaque);
     void *notify_opaque;
+    /*
+     * CTRL_MMR0 DPHY_TXn_CTRL LANE_FUNC_SEL as it is now (0 DSI, 1 CSI_TX_IF,
+     * 2-3 reserved); NULL: the DSI owns the PPI.
+     */
+    uint32_t (*ppi_sel)(void *opaque);
+    void *ppi_sel_opaque;
 };
 
 struct TIJ784S4DsiState {
@@ -73,5 +79,11 @@ struct TIJ784S4DsiState {
 
 /* True when the DPHY_TX PLL reads PLL_LOCK = 1 (WIZ PLL_CTRL bit 31). */
 bool ti_j784s4_dphy_tx_pll_locked(TIJ784S4DphyTxState *s);
+
+/* True when LANE_FUNC_SEL hands the PHY's PPI to its DSI (value 0). */
+bool ti_j784s4_dphy_tx_ppi_is_dsi(TIJ784S4DphyTxState *s);
+
+/* LANE_FUNC_SEL was written: the DSI re-reads its lock and ready. */
+void ti_j784s4_dphy_tx_ppi_changed(TIJ784S4DphyTxState *s);
 
 #endif

@@ -77,11 +77,27 @@
  *   out from the queue as a transaction timeout (ERR_RAW.TIMEOUT,
  *   ERR_TM_INFO.CNT, the information registers: the second interrupt).
  *   The next access is flushed until software clears FL.
- * - Not modelled: unexpected responses (QEMU's targets never send one,
- *   so ERR.UNEXP comes only from software, ERR_RAW), INFO's scoreboard (always
- *   0: nothing is ever outstanding), FLUSH.EXT_FL (the flush input from
- *   the unprotected side's reset, TRM Table 5-197 "Flush"; not wired:
- *   reads 0).
+ * - FLUSH.EXT_FL (3.2.7.3, 3.2.7.3.4.2: the flush input from the
+ *   unprotected side's reset) is the level of GPIO input "ext-flush";
+ *   while it is high the gasket is in hardware flush: EXT_FL reads 1 and
+ *   every access to the target is flushed (answered by the gasket) as in
+ *   software flush, whatever FL holds. The SoC wires RTI15's module reset (MAIN PSC0
+ *   LPSC 86) to ipphy_to_rti_gpu_stog8's input, no reset to the others.
+ * - An unexpected response (3.2.7.3.2.3, 3.2.7.3.3.2): QEMU's targets
+ *   answer at once, so by default none arises. With property
+ *   "late-response" on, a target whose transaction the gasket timed out
+ *   (a transaction timeout with the command forwarded: not in flush mode,
+ *   not a command timeout) still answers, "target-latency" gasket clocks
+ *   after the access; the gasket holds no transaction for that response,
+ *   so it is an unexpected response: ERR_RAW.UNEXP, ERR_UN_INFO.CNT, and,
+ *   with no interrupt outstanding, ERR_VAL (VAL, TYP 1, DIR, RID), ERR_TAG
+ *   (CID 0) and ERR_BYT (OBYTECNT the access size) loaded; ERR_ADDR_U/L
+ *   are not (TI lists only direction/order ID, route ID/CID and byte
+ *   count). A late response arriving in flush mode (software or hardware)
+ *   is discarded (3.2.7.3.1 "responses from the destination are
+ *   discarded").
+ * - Not modelled: INFO's scoreboard (always 0: nothing is ever
+ *   outstanding).
  */
 
 #include "qemu/osdep.h"
@@ -143,9 +159,12 @@ static bool stog_timing_out(TIK3Stog *s)
     return (s->enable & EN_MASK) && s->timeout < s->target_latency;
 }
 
+/*
+ * HW-VERIFY(stog): hardware flush (the EXT_FL input high) ends every access the way software flush does (flushed, a bus error, no interrupt), whatever FL holds, and clearing FL does not end it; a timeout still wins over a flush as in software flush; TI: 3.2.7.3 and 3.2.7.3.4.2: the flush input comes from the unprotected side's reset and the gasket keeps answering arriving transactions while flushed, the sheet: EXT_FL 31 R "External Flush Value"; silent on an interrupt, on FL during hardware flush and on which reset drives each gasket's input; check: on the EVM put the CBASS behind ipphy_to_ipphy_stog1 into reset, read 0x0260A010 (bit 31 set), read 0x02200000 with aborts handled (abort, ERR_RAW 0x0260A020 stays 0), write 0 to 0x0260A010 and read again (still aborts)
+ */
 static bool stog_flushing(TIK3Stog *s)
 {
-    return (s->flush & FL_MASK) == FL_FLUSH;
+    return (s->flush & FL_MASK) == FL_FLUSH || s->ext_flush;
 }
 
 /*
@@ -208,7 +227,7 @@ static uint32_t stog_reg_read(TIK3Stog *s, hwaddr off)
     case R_ENABLE:
         return s->enable;
     case R_FLUSH:
-        return s->flush;    /* EXT_FL 31: the flush input is not wired */
+        return s->flush | (s->ext_flush ? (1u << 31) : 0);    /* EXT_FL */
     case R_TIMEOUT:
         return s->timeout;
     case R_TIMER:
@@ -387,6 +406,86 @@ static void stog_log_timeout(TIK3Stog *s, hwaddr off, unsigned size,
 }
 
 /*
+ * HW-VERIFY(stog): with property late-response on, the target of a transaction the gasket timed out (not in flush mode, not a command timeout) answers target-latency gasket clocks after the access, and that response, the gasket holding no transaction for it, is an unexpected response: ERR_RAW.UNEXP, ERR_UN_INFO.CNT (saturating at 3), and with no timeout or unexpected-response interrupt outstanding ERR_VAL = VAL 1, TYP 1, DIR, RID; ERR_TAG 0; ERR_BYT OBYTECNT the access size; ERR_ADDR_U/L untouched; a late response arriving in flush mode is discarded without an interrupt; TI: 3.2.7.3.2.3 names the registers loaded ("Direction/orderid, Routeid/cid, Bytecnt") and the count, 3.2.7.3.1 "responses from the destination are discarded" in flush mode, both silent on what makes a response unexpected; check: on the EVM, stog1 TIMEOUT 1, ENABLE 0xF, FLUSH 0, read 0x02200000 (RTI0 answers late), service the timeout (ERR_TM_INFO 1, ERR 1), then read 0x0260A020 (ERR_RAW 2 expected), 0x0260A034 (1) and 0x0260A038 (TYP bit 1 set)
+ */
+static void stog_late_arrive(TIK3Stog *s, uint32_t val, uint32_t byt)
+{
+    if (stog_flushing(s)) {
+        s->discarded++;
+        return;
+    }
+    /* 3.2.7.3.2.3: logged only when no interrupt is outstanding */
+    if (!(s->raw & (TI_K3_STOG_ERR_TIMEOUT | TI_K3_STOG_ERR_UNEXP))) {
+        s->err_val = VAL_VAL | VAL_TYP_UNEXP | val;
+        s->err_tag = 0;
+        s->err_byt = byt;
+    }
+    if (s->un_cnt < CNT_MAX) {
+        s->un_cnt++;
+    }
+    s->raw |= TI_K3_STOG_ERR_UNEXP;
+    s->unexpected++;
+}
+
+static void stog_late_timer_arm(TIK3Stog *s)
+{
+    if (s->late_n) {
+        timer_mod(s->late_timer, s->late_at[0]);
+    } else {
+        timer_del(s->late_timer);
+    }
+}
+
+static void stog_late_tick(void *opaque)
+{
+    TIK3Stog *s = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint32_t i = 0;
+
+    while (i < s->late_n && s->late_at[i] <= now) {
+        stog_late_arrive(s, s->late_val[i], s->late_byt[i]);
+        i++;
+    }
+    if (i) {
+        s->late_n -= i;
+        memmove(s->late_at, s->late_at + i, s->late_n * sizeof(s->late_at[0]));
+        memmove(s->late_val, s->late_val + i,
+                s->late_n * sizeof(s->late_val[0]));
+        memmove(s->late_byt, s->late_byt + i,
+                s->late_n * sizeof(s->late_byt[0]));
+        stog_update(s);
+    }
+    stog_late_timer_arm(s);
+}
+
+/* a timed-out transaction's target answers target-latency clocks later */
+static void stog_late_queue(TIK3Stog *s, unsigned size, bool write,
+                            MemTxAttrs attrs)
+{
+    uint16_t rid = 0;
+    uint8_t privid = 0;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if (s->late_n >= TI_K3_STOG_LATE_MAX) {
+        qemu_log_mask(LOG_UNIMP, "%s: more than %d late responses on their "
+                      "way; this one is dropped\n", TYPE_TI_K3_STOG,
+                      TI_K3_STOG_LATE_MAX);
+        return;
+    }
+    if (s->ids) {
+        s->ids(attrs, write, &rid, &privid);
+    }
+    s->late_at[s->late_n] = now + muldiv64(s->target_latency,
+                                           NANOSECONDS_PER_SECOND,
+                                           s->clock_hz ? s->clock_hz : 1);
+    s->late_val[s->late_n] = (write ? VAL_DIR_WRITE : 0) |
+                             ((rid & VAL_RID_MASK) << VAL_RID_SHIFT);
+    s->late_byt[s->late_n] = size & 0x3ff;
+    s->late_n++;
+    stog_late_timer_arm(s);
+}
+
+/*
  * HW-VERIFY(bus): an access the gasket ends (timed out, or flushed in flush mode) is answered with a bus error, and a flushed access raises no interrupt by itself; flush mode applies whether or not ENABLE is set; TI: 3.2.7 "return error status back to the initiator", 3.2.7.3.3 "an appropriate response", 3.2.7.3.1 "new commands are not forwarded and are flushed" (silent on an interrupt and on ENABLE); TI SDL's tog test runs its injecting read with a data abort handler that skips the instruction (tog_test_func.c TOG_datAbortExceptionHandler, r5f_startup handlers.asm); check: on the EVM with stog1 in flush mode (0x0260A010 = 0xF) and TIMEOUT at reset, read 0x02200000 from the MCU R5F: note whether it aborts and whether ESM0 event 401 or ERR_RAW (0x0260A020) sets
  */
 static MemTxResult stog_window_access(TIK3Stog *s, hwaddr off, unsigned size,
@@ -405,6 +504,10 @@ static MemTxResult stog_window_access(TIK3Stog *s, hwaddr off, unsigned size,
     } else if (stog_timing_out(s)) {
         stog_log_timeout(s, off, size, write, attrs);
         s->timed_out++;
+        /* forwarded (not in flush mode): its target answers late */
+        if (s->late_response && !stog_flushing(s)) {
+            stog_late_queue(s, size, write, attrs);
+        }
         how = "timed out";
     } else {
         s->flushed++;
@@ -466,6 +569,21 @@ static void stog_reset_hold(Object *obj, ResetType type)
     s->flushed = 0;
     s->timed_out = 0;
     s->cmd_timed_out = 0;
+    s->unexpected = 0;
+    s->discarded = 0;
+    s->late_n = 0;
+    if (s->late_timer) {
+        timer_del(s->late_timer);
+    }
+    stog_update(s);
+}
+
+/* the flush input (FLUSH.EXT_FL): a level, kept over the gasket's reset */
+static void stog_ext_flush(void *opaque, int n, int level)
+{
+    TIK3Stog *s = opaque;
+
+    s->ext_flush = level != 0;
     stog_update(s);
 }
 
@@ -477,12 +595,18 @@ static void stog_init(Object *obj)
                           TI_K3_STOG_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
+    qdev_init_gpio_in_named(DEVICE(obj), stog_ext_flush, "ext-flush", 1);
     object_property_add_uint32_ptr(obj, "flushed-count", &s->flushed,
                                    OBJ_PROP_FLAG_READ);
     object_property_add_uint32_ptr(obj, "timed-out-count", &s->timed_out,
                                    OBJ_PROP_FLAG_READ);
     object_property_add_uint32_ptr(obj, "cmd-timed-out-count",
                                    &s->cmd_timed_out, OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(obj, "unexpected-count",
+                                   &s->unexpected, OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(obj, "discarded-count",
+                                   &s->discarded, OBJ_PROP_FLAG_READ);
+    s->late_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, stog_late_tick, s);
 }
 
 static void stog_realize(DeviceState *dev, Error **errp)
@@ -502,13 +626,18 @@ static void stog_realize(DeviceState *dev, Error **errp)
 
 static int stog_post_load(void *opaque, int version_id)
 {
-    stog_update(opaque);
+    TIK3Stog *s = opaque;
+
+    if (s->late_n > TI_K3_STOG_LATE_MAX) {
+        return -EINVAL;
+    }
+    stog_update(s);
     return 0;
 }
 
 static const VMStateDescription vmstate_stog = {
     .name = TYPE_TI_K3_STOG,
-    .version_id = 2,
+    .version_id = 3,
     .minimum_version_id = 1,
     .post_load = stog_post_load,
     .fields = (const VMStateField[]) {
@@ -529,6 +658,14 @@ static const VMStateDescription vmstate_stog = {
         VMSTATE_UINT32(flushed, TIK3Stog),
         VMSTATE_UINT32(timed_out, TIK3Stog),
         VMSTATE_UINT32_V(cmd_timed_out, TIK3Stog, 2),
+        VMSTATE_BOOL_V(ext_flush, TIK3Stog, 3),
+        VMSTATE_UINT32_V(unexpected, TIK3Stog, 3),
+        VMSTATE_UINT32_V(discarded, TIK3Stog, 3),
+        VMSTATE_UINT32_V(late_n, TIK3Stog, 3),
+        VMSTATE_INT64_ARRAY_V(late_at, TIK3Stog, TI_K3_STOG_LATE_MAX, 3),
+        VMSTATE_UINT32_ARRAY_V(late_val, TIK3Stog, TI_K3_STOG_LATE_MAX, 3),
+        VMSTATE_UINT32_ARRAY_V(late_byt, TIK3Stog, TI_K3_STOG_LATE_MAX, 3),
+        VMSTATE_TIMER_PTR_V(late_timer, TIK3Stog, 3),
         VMSTATE_END_OF_LIST()
     },
 };
@@ -541,6 +678,8 @@ static const Property stog_properties[] = {
     DEFINE_PROP_UINT32("target-latency", TIK3Stog, target_latency, 64),
     /* gasket clocks a destination takes to accept a command (0: at once) */
     DEFINE_PROP_UINT32("accept-latency", TIK3Stog, accept_latency, 0),
+    /* on: a timed-out transaction's target answers late (unexpected) */
+    DEFINE_PROP_BOOL("late-response", TIK3Stog, late_response, false),
     DEFINE_PROP_UINT32("clock-hz", TIK3Stog, clock_hz, 250000000),
     /* off: an ended access reads 0 without a bus error (a test aid) */
     DEFINE_PROP_BOOL("bus-error", TIK3Stog, bus_error, true),

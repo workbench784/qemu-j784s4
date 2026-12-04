@@ -23,6 +23,11 @@
  * - ecc-ded-fiqvec (6.3.2.6.6): on a double-bit error R5FSS_VIM_DEDVEC is
  *   the vector FIQVEC gives too; ACTFIQ keeps the FIQ's number and
  *   priority (the 6.3.2.6.6 note).
+ * - ecc-report (6.3.2.6.6): the vector load that meets the forced error is
+ *   reported by the core's ECC aggregator: a double-bit error sets
+ *   DED_STATUS_REG0 RAM 27 (not the SEC one), whose
+ *   uncorrected level reaches MCU_ESM0 (event 33); a single-bit one the
+ *   same on the corrected side; nothing at the injection itself.
  * - pulse-again (6.3.2.6.9.1 step 3a): a pulse source cleared at the VIM
  *   can pulse again and the VIM takes it as a new interrupt.
  * - irqvec-mask (6.3.2.6.9.2 steps 1a and 4a): reading IRQVEC masks the
@@ -30,6 +35,13 @@
  *   asserts it again; writing IRQVEC clears the mask and the pending IRQs
  *   are evaluated again.
  * - fiqvec-mask (6.3.2.6.9.4 steps 1a and 4a): the same for FIQVEC/FIQn.
+ * - pop-restores-number (6.3.2.6.5): a higher-priority interrupt arriving
+ *   while one is active asserts the line and shows in PRIIRQ/PRIFIQ, but
+ *   ACTIRQ/ACTFIQ keep the active one until the CPU takes the new one (vector
+ *   read); after the new one's vector write (the pop) ACTIRQ/ACTFIQ give the
+ *   earlier one's number and priority again, while IRQVEC/FIQVEC give no
+ *   vector for it (it masks itself): software reads VEC_INT_j by that number.
+ *   For IRQs and for FIQs.
  * - fiq-no-mask (6.3.2.6.9.5): picking the FIQ without an FIQVEC read
  *   (PRIFIQ, FIQGSTS, FIQSTS_j) leaves ACTFIQ invalid and masks nothing.
  * - fiq-before-irq (6.3.2.6.3): FIQs have priority over IRQs: an IRQ of
@@ -383,6 +395,47 @@ static void test_ecc_ded_fiqvec(void)
     qtest_quit(qts);
 }
 
+/* 6.3.2.6.6: "Control and reporting are done by the R5FSS ECC aggregator" */
+#define ECC_SEC_STATUS0     0x040
+#define ECC_DED_STATUS0     0x140
+#define ECC_SEC_EN_SET0     0x080
+#define ECC_DED_EN_SET0     0x180
+#define MCU_ESM0_RAW1       0x40800420u     /* events 32-63 */
+
+static void test_ecc_report(void)
+{
+    QTestState *qts = start(false);
+    uint32_t b27 = 1u << ECC_RAM_VIM;
+
+    qtest_writel(qts, MCU_R5_ECC0 + ECC_DED_EN_SET0, b27);
+    qtest_writel(qts, MCU_R5_ECC0 + ECC_SEC_EN_SET0, b27);
+    vw(qts, VIM_VEC(10), 0x00001000);
+    vw(qts, VIM_DEDVEC, 0x0000dee0);
+    ecc_inject(qts, 10, ECC_FORCE_DED);
+    /* armed, no load yet: nothing logged */
+    g_assert_cmphex(qtest_readl(qts, MCU_R5_ECC0 + ECC_DED_STATUS0), ==, 0);
+    vim_raise(qts, 10, 4, false);
+    g_assert_cmphex(vr(qts, VIM_IRQVEC), ==, 0x0000dee0);
+    g_assert_cmphex(qtest_readl(qts, MCU_R5_ECC0 + ECC_DED_STATUS0) & b27,
+                    ==, b27);
+    g_assert_cmphex(qtest_readl(qts, MCU_R5_ECC0 + ECC_SEC_STATUS0) & b27,
+                    ==, 0);
+    g_assert_cmphex(qtest_readl(qts, MCU_ESM0_RAW1) & 2, ==, 2);
+    vim_clear(qts, 10);
+    vw(qts, VIM_IRQVEC, 0);
+    /* a single-bit error: the corrected side */
+    ecc_inject(qts, 10, ECC_FORCE_SEC);
+    vim_raise(qts, 10, 4, false);
+    g_assert_cmphex(vr(qts, VIM_IRQVEC), ==, 0x00001000);
+    g_assert_cmphex(qtest_readl(qts, MCU_R5_ECC0 + ECC_SEC_STATUS0) & b27,
+                    ==, b27);
+    g_assert_cmphex(qtest_readl(qts, MCU_ESM0_RAW1) & 1, ==, 1);
+    vim_clear(qts, 10);
+    vw(qts, VIM_IRQVEC, 0);
+    ecc_inject(qts, 0, 0);
+    qtest_quit(qts);
+}
+
 static void pulse(QTestState *qts, int n)
 {
     qtest_set_irq_in(qts, VIM_PATH, NULL, n, 1);
@@ -477,6 +530,58 @@ static void test_irqvec_mask(void)
 static void test_fiqvec_mask(void)
 {
     vec_mask(true);
+}
+
+/* 6.3.2.6.5: the pop restores the number, not the vector */
+static void pop_case(QTestState *qts, bool fiq)
+{
+    uint32_t vec = fiq ? VIM_FIQVEC : VIM_IRQVEC;
+    uint32_t actr = fiq ? VIM_ACTFIQ : VIM_ACTIRQ;
+    uint32_t prir = fiq ? VIM_PRIFIQ : VIM_PRIIRQ;
+    int line = fiq ? LINE_FIQ : LINE_IRQ;
+    int lo = fiq ? 45 : 33, hi = fiq ? 78 : 70;
+    uint32_t lo_vec = 0x00330000u + 4 * lo, hi_vec = 0x00770000u + 4 * hi;
+
+    vw(qts, VIM_VEC(lo), lo_vec);
+    vw(qts, VIM_VEC(hi), hi_vec);
+    vim_raise(qts, lo, 9, fiq);
+    g_assert_true(qtest_get_irq(qts, line));
+    g_assert_cmphex(vr(qts, vec), ==, lo_vec);          /* lo taken */
+    g_assert_cmphex(vr(qts, actr), ==, act(9, lo));
+    g_assert_false(qtest_get_irq(qts, line));
+
+    /* hi pending, the line up; ACT keeps lo until hi is taken */
+    vim_raise(qts, hi, 5, fiq);
+    g_assert_true(qtest_get_irq(qts, line));
+    g_assert_cmphex(vr(qts, prir), ==, act(5, hi));
+    g_assert_cmphex(vr(qts, actr), ==, act(9, lo));
+    g_assert_cmphex(vr(qts, actr), ==, act(9, lo));     /* reads change none */
+    g_assert_cmphex(vr(qts, vec), ==, hi_vec);          /* hi taken */
+    g_assert_cmphex(vr(qts, actr), ==, act(5, hi));
+    g_assert_false(qtest_get_irq(qts, line));
+
+    /* end of hi: the pop gives back lo's number and priority */
+    vim_clear(qts, hi);
+    vw(qts, vec, 0);
+    g_assert_cmphex(vr(qts, actr), ==, act(9, lo));
+    /* no vector for lo again (it masks itself); VEC_INT_j by number */
+    g_assert_cmphex(vr(qts, vec), ==, 0);
+    g_assert_cmphex(vr(qts, actr), ==, act(9, lo));
+    g_assert_cmphex(vr(qts, VIM_VEC(vr(qts, actr) & 0x3ff)), ==, lo_vec);
+
+    vim_clear(qts, lo);
+    vw(qts, vec, 0);
+    g_assert_false(vr(qts, actr) & VALID);
+    g_assert_false(qtest_get_irq(qts, line));
+}
+
+static void test_pop_restores_number(void)
+{
+    QTestState *qts = start(true);
+
+    pop_case(qts, false);
+    pop_case(qts, true);
+    qtest_quit(qts);
 }
 
 /* 6.3.2.6.9.5: no FIQVEC read, no hardware priority masking */
@@ -584,9 +689,12 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-r5f-vim-doc-behav/ecc-sec", test_ecc_sec);
     qtest_add_func("/j784s4-r5f-vim-doc-behav/ecc-ded-fiqvec",
                    test_ecc_ded_fiqvec);
+    qtest_add_func("/j784s4-r5f-vim-doc-behav/ecc-report", test_ecc_report);
     qtest_add_func("/j784s4-r5f-vim-doc-behav/pulse-again", test_pulse_again);
     qtest_add_func("/j784s4-r5f-vim-doc-behav/irqvec-mask", test_irqvec_mask);
     qtest_add_func("/j784s4-r5f-vim-doc-behav/fiqvec-mask", test_fiqvec_mask);
+    qtest_add_func("/j784s4-r5f-vim-doc-behav/pop-restores-number",
+                   test_pop_restores_number);
     qtest_add_func("/j784s4-r5f-vim-doc-behav/fiq-no-mask", test_fiq_no_mask);
     qtest_add_func("/j784s4-r5f-vim-doc-behav/fiq-before-irq",
                    test_fiq_before_irq);

@@ -38,6 +38,7 @@
 
 #include "hw/core/sysbus.h"
 #include "qom/object.h"
+#include "hw/misc/ti-k3-cbass-isc.h"
 
 #define TYPE_TI_K3_RINGACC "ti-k3-ringacc"
 OBJECT_DECLARE_SIMPLE_TYPE(TIK3RingaccState, TI_K3_RINGACC)
@@ -141,6 +142,10 @@ bool ti_k3_ringacc_hw_push(TIK3RingaccState *s, uint32_t ring,
  */
 bool ti_k3_ringacc_hw_pop_buf(TIK3RingaccState *s, uint32_t ring,
                               uint8_t *buf, uint32_t len);
+/* A bus master's burst into a ring's FIFO window (secure proxy target) */
+MemTxResult ti_k3_ringacc_bus_burst(TIK3RingaccState *s, uint32_t ring,
+                                    bool write, uint8_t *buf, uint32_t len,
+                                    MemTxAttrs attrs);
 bool ti_k3_ringacc_hw_push_buf(TIK3RingaccState *s, uint32_t ring,
                                const uint8_t *buf, uint32_t len);
 uint32_t ti_k3_ringacc_elem_size(TIK3RingaccState *s, uint32_t ring);
@@ -170,6 +175,21 @@ typedef MemTxResult TIK3RingTargetCheck(void *opaque, hwaddr addr,
 void ti_k3_ringacc_set_target_check(TIK3RingaccState *s,
                                     TIK3RingTargetCheck *fn, void *opaque,
                                     hwaddr fifo_base);
+
+/*
+ * The credentials (Priv-ID, secure, privilege) of an access with @attrs to
+ * @addr as the SoC's firewalls see them; false: none to keep. With it set
+ * (and a "route-id"), a ring memory access for a push or pop keeps the
+ * pusher's or popper's credentials, replacing only address and Route ID
+ * (TRM SPRUJ52E 10.2.4.2.2.4-8), the ring's ISC region (RING_CONTROL,
+ * ENABLE 0xA) applied on top; a hardware-side push or pop (the UDMAP) has
+ * the ring accelerator's own, with the ISC region applied. NULL (the
+ * default): the ring accelerator's Route ID only.
+ */
+typedef bool TIK3RingCreds(void *opaque, MemTxAttrs attrs, bool write,
+                           hwaddr addr, TIK3CbassIscAttrs *c);
+void ti_k3_ringacc_set_creds(TIK3RingaccState *s, TIK3RingCreds *fn,
+                             void *opaque);
 
 /*
  * Called after the guest (a FIFO tail write, or a ring-mode doorbell)

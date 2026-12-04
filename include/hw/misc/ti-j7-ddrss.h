@@ -144,6 +144,9 @@ struct TIJ7DdrssState {
     uint32_t ecc_svbus[TI_J7_DDRSS_MAX_INST][TI_J7_DDRSS_ECC_AGGRS];
     /* the DQS oscillator's periodic timer (TRM 8.2.3.6.10.5.1) */
     QEMUTimer *osc_timer[TI_J7_DDRSS_MAX_INST];
+    /* the bridge's AXI bus timeout counter (TRM 8.2.3.1.8) */
+    QEMUTimer *to_timer[TI_J7_DDRSS_MAX_INST];
+    int64_t to_due[TI_J7_DDRSS_MAX_INST];  /* expiry, ns; 0: not counting */
     /* AXI timeout mode (TRM 8.2.3.1.8) */
     uint8_t to_mode[TI_J7_DDRSS_MAX_INST];
     /*

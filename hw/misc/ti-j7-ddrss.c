@@ -123,7 +123,7 @@
  * training, timing, refresh, low power savings, BIST memory patterns
  * (memory isn't written), class of service and thresholds of the
  * bridge, performance counter selections other than write, read, RMW
- * read, MRR and MRW commands.
+ * read, MRR, MRW, auto refresh and ZQ long / short commands.
  *
  * Limits of the bridge model: the performance counters count from the
  * first time software reads one or writes PERF_CNT_SEL (counting every
@@ -709,6 +709,53 @@ static void ddrss_osc_timer_cb(void *opaque)
     ddrss_update_irq(s, i);
 }
 
+/*
+ * The bridge's AXI bus timeout counter (TRM SPRUJ52E 8.2.3.1.8; sheet 79
+ * ss V2A_BUS_TO 9Ch BUS_TIMER 23:0, "Number of DDR clock cycles"): it
+ * counts only while a command is pending and cannot go to the controller,
+ * here from the first access to a hung interface ("test-axi-hang"), and
+ * expires BUS_TIMER x 16 DDR clocks later: the timeout mode, TOERR. The
+ * interface working again first lets the pending command go: no timeout.
+ * HW-VERIFY(ddrss): the timeout comes BUS_TIMER x 16 cycles of a 1066 MHz clock (the EVM's LPDDR4-4266 F2 controller clock) after the first command that cannot go, so the reset value FFFFFFh gives about 252 ms, and an access made while the counter runs is answered at once with an error response (the model cannot hold a bus access) instead of stalling until the expiry; TI: TRM 8.2.3.1.8 gives the counter, its pending-command condition and the expiry's TOERR and error responses, sheet 79 says DDR clock cycles, the x 16, which clock and the master's view before the expiry silent; check: a board's controller port does not hang in normal use; closest, under JTAG before DDR init (DDRSS0 powered, its controller not started, CTL_0 START clear): BUS_TIMER (DDRSS0 ss + 9Ch) = 1000h, a read of 0x80000000 from an R5F core, then V2A_INT_RAW (ss + A0h) bit 2: set about 62 us after the read means the clock and the x 16 are right
+ */
+#define DDRSS_BUS_TO_CYCLES     16u
+
+static void ddrss_to_cb(void *opaque)
+{
+    MemoryRegion *mr = opaque;
+    TIJ7DdrssState *s = TI_J7_DDRSS(mr->owner);
+    unsigned i = mr - s->cfg_mr;
+
+    s->to_due[i] = 0;
+    if ((s->test_axi_hang & (1u << i)) &&
+        (s->ss[i][SS_V2A_BUS_TO / 4] & 0xffffff)) {
+        s->to_mode[i] = 1;
+        s->ss[i][SS_V2A_INT_RAW / 4] |= SS_V2A_TOERR;
+        ddrss_update_irq(s, i);
+    }
+}
+
+static void ddrss_to_stop(TIJ7DdrssState *s, unsigned i)
+{
+    s->to_due[i] = 0;
+    if (s->to_timer[i]) {
+        timer_del(s->to_timer[i]);
+    }
+}
+
+static void ddrss_to_start(TIJ7DdrssState *s, unsigned i)
+{
+    uint64_t cycles = (uint64_t)(s->ss[i][SS_V2A_BUS_TO / 4] & 0xffffff) *
+                      DDRSS_BUS_TO_CYCLES;
+
+    if (s->to_due[i] || !cycles || !s->to_timer[i]) {
+        return;
+    }
+    s->to_due[i] = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                   muldiv64(cycles, NANOSECONDS_PER_SECOND, DDRSS_CTL_CLK_HZ);
+    timer_mod(s->to_timer[i], s->to_due[i]);
+}
+
 static void ddrss_dram_init(TIJ7DdrssState *s, unsigned i);
 static void ddrss_fsp_report(TIJ7DdrssState *s, unsigned i);
 static void ddrss_tempchk(TIJ7DdrssState *s, unsigned i);
@@ -1192,8 +1239,15 @@ static void ddrss_dram_init(TIJ7DdrssState *s, unsigned i)
     }
 }
 
-/* WRITE_MODEREG with its trigger bit 25 (see above) */
-static void ddrss_write_modereg(TIJ7DdrssState *s, unsigned i, uint32_t v)
+/*
+ * WRITE_MODEREG with its trigger bit 25 (see above); returns MRW_STATUS
+ * (CTL_160 7:0, sheet 79: "Bit [0] set indicates a WRITE_MODEREG parameter
+ * programming error"): bit 0 for a chip select (15:8, bit 24 clear) the
+ * controller does not have, nothing written.
+ * HW-VERIFY(ddrss): MRW_STATUS is the outcome of the last WRITE_MODEREG, 0 after one that wrote, bit 0 alone after one with bit 24 clear and a chip select above 1 in bits 15:8 (the controller has chip selects 0 and 1, CS_MAP 17:16), which writes no mode register, counts no Mode Register Write command (PERF_CNT_SEL 7h) and still sets MR_WRITE_DONE (INT_STATUS_1 bit 2); a chip select of 0 or 1 outside CS_MAP is no error; bits 1 (PASR), 3 (self-refresh / deep power-down) and 4 (MR3/MR11 during tZQCAL) never set (no PASR, no self-refresh entry and no tZQCAL in the model); TI: sheet 79 CTL_160 gives the bit meanings, what a programming error is, when the bits clear and whether the done bit sets silent; check: U-Boot on the EVM after DDR init: mw.l 0x0299027C 0x02800201 (single write of MR1 to chip select 2), md.l 0x02990280 1 (bits 7:0 = 01h), md.l 0x02990498 1 (bit 2); then mw.l 0x0299027C 0x02800001 with MRSINGLE_DATA_0 as MR1 reads and md.l 0x02990280 1 (bits 7:0 = 00h)
+ */
+#define DDRSS_MRW_STATUS_PROG   (1u << 0)
+static uint32_t ddrss_write_modereg(TIJ7DdrssState *s, unsigned i, uint32_t v)
 {
     uint32_t *c = s->cfg[i];
     unsigned chips = v & DDRSS_WRITE_MODEREG_ALL ?
@@ -1201,6 +1255,9 @@ static void ddrss_write_modereg(TIJ7DdrssState *s, unsigned i, uint32_t v)
                      ((v >> 8) & 0xff) < 2 ? 1u << ((v >> 8) & 0xff) : 0;
     uint32_t fsp = c[DDRSS_CTL_192 / 4];
 
+    if (!(v & DDRSS_WRITE_MODEREG_ALL) && ((v >> 8) & 0xff) > 1) {
+        return DDRSS_MRW_STATUS_PROG;
+    }
     for (unsigned cs = 0; cs < 2; cs++) {
         if (!(chips & (1u << cs))) {
             continue;
@@ -1225,6 +1282,7 @@ static void ddrss_write_modereg(TIJ7DdrssState *s, unsigned i, uint32_t v)
         ddrss_unimp(s, i, UNIMP_MRW, "WRITE_MODEREG: the mode register "
                     "groups of bits 22:16 are done without writing a value");
     }
+    return 0;
 }
 
 /*
@@ -1267,10 +1325,15 @@ static void ddrss_moderegs(TIJ7DdrssState *s, unsigned i, hwaddr addr)
     uint32_t *c = s->cfg[i];
 
     if (addr == DDRSS_CTL_159 && (c[addr / 4] & DDRSS_WRITE_MODEREG_GO)) {
+        uint32_t st;
+
         c[addr / 4] &= ~DDRSS_WRITE_MODEREG_GO;
-        ddrss_write_modereg(s, i, c[addr / 4]);
+        st = ddrss_write_modereg(s, i, c[addr / 4]);
+        c[DDRSS_CTL_160 / 4] = (c[DDRSS_CTL_160 / 4] & ~0xffu) | st;
         c[DDRSS_INT_STATUS_1 / 4] |= DDRSS_MR_WRITE_DONE_1;
-        ddrss_perf(s, i, 7);    /* PERF_MRW */
+        if (!st) {
+            ddrss_perf(s, i, 7);    /* PERF_MRW */
+        }
     } else if (addr == DDRSS_CTL_160 &&
                (c[addr / 4] & DDRSS_READ_MODEREG_GO)) {
         uint32_t mr = (c[addr / 4] >> 8) & 0xff;
@@ -1340,9 +1403,13 @@ static uint32_t ddrss_lvl_req(TIJ7DdrssState *s, unsigned i, hwaddr addr,
  * j721e/lpddr4_j721e_if.h): returns the bits of the register at @addr
  * that are requests, @old being its value before the write.
  * - CTL_59 AREFRESH, CTL_289 CTRLUPD_REQ: accepted; AREF_STATUS and
- *   CONTROLLER_BUSY read 0 (no refresh violation, no command pending).
+ *   CONTROLLER_BUSY read 0 (no refresh violation, no command pending);
+ *   an AREFRESH counts one Auto Refresh command (PERF_CNT_SEL 9h).
  * - CTL_264 ZQ_REQ (1-5, 8): the ZQ command runs at once, ZQ_REQ_PENDING
- *   reads 0, ZQ_STATUS_LOG stays 0 (none terminated).
+ *   reads 0, ZQ_STATUS_LOG stays 0 (none terminated); ZQ Long (2) and ZQ
+ *   Short (1) count one ZQ Calib Long / Short command (PERF_CNT_SEL Ah /
+ *   Bh).
+ * HW-VERIFY(ddrss): a software AREFRESH adds 1 to a performance counter selecting 9h (Auto Refresh) whatever CS_MAP holds, a ZQ_REQ of 2 adds 1 to one selecting Ah (ZQ Calib Long) and of 1 to one selecting Bh (ZQ Calib Short), ZQ Start, Latch, Init and Reset (3, 4, 5, 8) count under neither, and the controller's own periodic refreshes and ZQ calibrations, which the model does not make, add nothing; TI: sheet 79 PERF_CNT_SEL_REG (100h) names the statistics, CTL_59 AREFRESH "Initiate auto-refresh", CTL_264 ZQ_REQ 1 ZQCS, 2 ZQCL; one count per chip select or per request, and which LPDDR4 ZQ commands are "Long" and "Short", silent; check: U-Boot on the EVM after DDR init: mw.l 0x02980100 0x0b0a0909 (PERF_CNT_SEL: counters 1-2 Auto Refresh, 3 ZQCL, 4 ZQCS), md.l 0x02980104 4, mw.l 0x029900EC 1 (AREFRESH), md.l 0x02980104 4 again: counter 1 up by about the periodic refreshes plus 1 (2 with two ranks would mean one count per chip select); mw.l 0x02990420 (md value | 0x20000) (ZQ_REQ 2): counter 3 up by 1
  * - CTL_221 ECC_SCRUB_START: with ECC_ENABLE (CTL_206 17:16) not 0 the
  *   scrub is done, INT_STATUS_0 bit 6 ECC_SCRUB_DONE; ECC_SCRUB_IN_PROGRESS
  *   (CTL_222 bit 0) reads 0.
@@ -1375,6 +1442,9 @@ static uint32_t ddrss_trigger(TIJ7DdrssState *s, unsigned i, hwaddr addr,
     switch (addr) {
     case DDRSS_CTL_59:
         req = 1u << 0;
+        if (val & req) {
+            ddrss_perf(s, i, 9);    /* PERF_AREF */
+        }
         break;
     case DDRSS_CTL_289:
         req = 1u << 16;
@@ -1384,6 +1454,8 @@ static uint32_t ddrss_trigger(TIJ7DdrssState *s, unsigned i, hwaddr addr,
         zq = (val >> 16) & 0xf;
         if (!(zq == 8 || (zq >= 1 && zq <= 5))) {
             val &= ~req;
+        } else if (zq <= 2) {
+            ddrss_perf(s, i, zq == 2 ? 0xa : 0xb);  /* ZQCL, ZQCS */
         }
         break;
     case DDRSS_CTL_221:
@@ -1956,7 +2028,8 @@ static void ddrss_bridge_update(TIJ7DdrssState *s)
     memory_region_transaction_commit();
 }
 
-/* PERF_CNT_SEL: 0 write, 1 read, 2 read of a RMW, 6 MRR, 7 MRW commands */
+/* PERF_CNT_SEL: 0 write, 1 read, 2 read of a RMW, 6 MRR, 7 MRW commands;
+ * 9h, Ah, Bh (AREFRESH, ZQ_REQ) in ddrss_trigger() */
 enum { PERF_WRITE = 0, PERF_READ = 1, PERF_RMW = 2, PERF_MRR = 6,
        PERF_MRW = 7 };
 
@@ -2064,15 +2137,14 @@ static MemTxResult ddrss_bridge_rw(TIJ7DdrssOverlay *o, hwaddr addr,
     /*
      * 8.2.3.1.8: "no AXI transaction can be sent to the DDR controller
      * ... for a programmed time interval": the command pending when the
-     * interface hangs times out (at once here), TOERR; then "the bridge
+     * interface hangs starts the counter, which expires BUS_TIMER x 16
+     * DDR clocks later (ddrss_to_cb()): TOERR; then "the bridge
      * terminates any new commands received and returns error response"
      * until BUS_TIMER is written 0 or the DDRSS is reset.
      */
     if (s->to_mode[i] || (s->test_axi_hang & (1u << i))) {
-        if (!s->to_mode[i] && (ss[SS_V2A_BUS_TO / 4] & 0xffffff)) {
-            s->to_mode[i] = 1;
-            ss[SS_V2A_INT_RAW / 4] |= SS_V2A_TOERR;
-            ddrss_update_irq(s, i);
+        if (!s->to_mode[i]) {
+            ddrss_to_start(s, i);
         }
         res = MEMTX_ERROR;
     } else if (ba >= ddrss_sdram_limit(s, i)) {
@@ -2439,6 +2511,7 @@ static void ddrss_ss_write(void *opaque, hwaddr addr, uint64_t val,
         } else if (addr == SS_V2A_BUS_TO && !(ss[addr / 4] & 0xffffff)) {
             /* "Writing a value of 0x0 ... exits the timeout mode" */
             s->to_mode[i] = 0;
+            ddrss_to_stop(s, i);
         } else if (addr == SS_PERF_CNT_SEL) {
             s->perf_armed[i] = 1;
         } else if (addr != SS_ID_REV && addr < SS_V2A_INT_RAW &&
@@ -2909,6 +2982,7 @@ static void ddrss_inst_reset(TIJ7DdrssState *s, unsigned i)
     s->ecc_hole[i] = 0;
     s->log_valid[i] = 0;
     s->to_mode[i] = 0;
+    ddrss_to_stop(s, i);
     s->fhs_done[i] = 0;
     s->acked[i] = 0;
     if (s->osc_timer[i]) {
@@ -3031,6 +3105,81 @@ void ti_j7_ddrss_add_bank(TIJ7DdrssState *s, MemoryRegion *sysmem,
     ddrss_bridge_update(s);
 }
 
+/* The DDR space offset DDRSS<i> serves at its own address @ba, or -1 */
+static uint64_t ddrss_unroute(TIJ7DdrssState *s, unsigned i, uint64_t ba)
+{
+    uint64_t off = UINT64_MAX, chk;
+    unsigned inst;
+    DdrssRoute r;
+
+    ddrss_route_cfg(s, &r);
+    if (r.n <= 1 || !r.ni) {
+        off = ba;
+    } else {
+        for (unsigned k = 0; k < r.ni; k++) {
+            if (r.il[k] == i && (r.win == UINT64_MAX ||
+                                 ba < r.win / r.ni / r.gran * r.gran)) {
+                off = ((ba / r.gran) * r.ni + k) * r.gran + ba % r.gran;
+            }
+        }
+        if (off == UINT64_MAX && i == r.sep && r.win != UINT64_MAX) {
+            uint64_t share = r.sep_il ? r.win / r.ni : 0;
+
+            off = ba >= share ? ba - share + r.win : UINT64_MAX;
+        }
+    }
+    if (off == UINT64_MAX) {
+        return off;
+    }
+    ddrss_route(&r, off, &inst, &chk);
+    return inst == i && chk == ba ? off : UINT64_MAX;
+}
+
+/*
+ * The "test-edc-err" write (TRM 8.2.3.1.7): the command's 256-bit quantum
+ * at Address[34:5] goes to the SDRAM as a normal write through the bridge
+ * (its address check, inline ECC, the write counters). It carries the data
+ * already there: a 1-bit error "will be corrected and written to the
+ * SDRAM" (unchanged), a 2-bit one "executed on the SDRAM interface as a
+ * normal write and the data inside the SDRAM will be corrupted": the
+ * input's bit position and the next one (of the quantum's 256 bits,
+ * little endian, counted modulo 256) flipped. A quantum no DDRSS address
+ * of the current routing maps to is not written.
+ */
+static void ddrss_edc_write(TIJ7DdrssState *s, unsigned i, uint64_t ba,
+                            unsigned pos, bool dbl)
+{
+    TIJ7DdrssOverlay o = { .s = s, .off = 0 };
+    uint64_t off;
+    uint64_t q[4];
+    uint8_t armed;
+
+    /* no SDRAM behind an unrealized DDRSS (a QOM property walk sets it) */
+    if (!DEVICE(s)->realized) {
+        return;
+    }
+    off = ddrss_unroute(s, i, ba & ~31ull);
+    if (off == UINT64_MAX) {
+        return;
+    }
+    for (int k = 0; k < 4; k++) {
+        q[k] = ddrss_ram_ldq(s, off + 8 * k);
+    }
+    if (dbl) {
+        for (unsigned b = pos; b < pos + 2; b++) {
+            q[(b & 0xff) / 64] ^= 1ull << (b & 63);
+        }
+    }
+    /* one write command: the counters see the first of the four words */
+    armed = s->perf_armed[i];
+    for (int k = 0; k < 4; k++) {
+        ddrss_bridge_rw(&o, off + 8 * k, &q[k], 8, true,
+                        MEMTXATTRS_UNSPECIFIED);
+        s->perf_armed[i] = 0;
+    }
+    s->perf_armed[i] = armed;
+}
+
 /*
  * Test inputs: what no register of TI's can cause (TRM 8.2.3.1.5 an
  * unsupported VBUSM.C opcode, 8.2.3.1.7 an EDC error on write data, the
@@ -3042,7 +3191,7 @@ void ti_j7_ddrss_add_bank(TIJ7DdrssState *s, MemoryRegion *sysmem,
  * Route ID << 36 | address: one write whose data has a 1-bit (corrected,
  * counted in V2A_1B_ERR_CNT, logged in V2A_1B_ERR_LOG1/2) or 2-bit
  * (V2A_2B_ERR_LOG1/2) EDC error, each "through the ECC aggregator
- * interrupts".
+ * interrupts"; the write itself: ddrss_edc_write().
  * HW-VERIFY(ddrss): an EDC error on the bridge's write data sets the V2A_EDC_CTRL pending bit (bit 4) of the DDRSSn_ECC_AGGR_CTL aggregator's SEC (1-bit) or DED (2-bit) status; TI: TRM 8.2.3.1.7 "indicates a single bit error through the ECC aggregator interrupts", sheet 79 ecc_aggr 40h/140h bit 4 V2A_EDC_CTRL_PEND in the first aggregator block, which aggregator and endpoint report it silent; check: inject an EDC error with the aggregator's own error injection (ECC_VECTOR 0x4D200B0008 = endpoint 4, its control register through the serial bus, TRM ECC Aggregator chapter), write a word to DDR, read 0x4D200B0040: bit 4 set means the model is right
  */
 static void ddrss_test_set(Object *obj, Visitor *v, const char *name,
@@ -3057,6 +3206,12 @@ static void ddrss_test_set(Object *obj, Visitor *v, const char *name,
     }
     if (!strcmp(name, "test-axi-hang")) {
         s->test_axi_hang = val;
+        for (i = 0; i < s->num_inst; i++) {
+            /* the pending command goes: the counter stops, no timeout */
+            if (!(val & (1u << i))) {
+                ddrss_to_stop(s, i);
+            }
+        }
         ddrss_bridge_update(s);
     } else if (!strcmp(name, "test-global-err")) {
         s->test_global_err = val;
@@ -3117,6 +3272,8 @@ static void ddrss_test_set(Object *obj, Visitor *v, const char *name,
                           [dbl ? EP_UNC : EP_COR], 1);
             ddrss_ecc_refresh(s, i, 0);
             ddrss_update_irq(s, i);
+            ddrss_edc_write(s, i, val & 0xfffffffffull, (val >> 48) & 0x1ff,
+                            dbl);
         }
     }
 }
@@ -3173,6 +3330,8 @@ static void ti_j7_ddrss_realize(DeviceState *dev, Error **errp)
     for (unsigned i = 0; i < s->num_inst; i++) {
         s->osc_timer[i] = timer_new_ns(QEMU_CLOCK_VIRTUAL, ddrss_osc_timer_cb,
                                        &s->cfg_mr[i]);
+        s->to_timer[i] = timer_new_ns(QEMU_CLOCK_VIRTUAL, ddrss_to_cb,
+                                      &s->cfg_mr[i]);
     }
     /* the model's DDR space: the banks at their offsets (64 GiB) */
     memory_region_init(&s->ddr_root, OBJECT(s), "ti-j7-ddrss.ddr-space",
@@ -3204,11 +3363,37 @@ static int ti_j7_ddrss_post_load(void *opaque, int version_id)
     for (unsigned i = 0; i < s->num_inst; i++) {
         /* the periodic timer restarts its count (not migrated) */
         ddrss_osc_timer_update(s, i);
+        if (s->to_due[i]) {
+            timer_mod(s->to_timer[i], s->to_due[i]);
+        }
         ddrss_update_irq(s, i);
     }
     ddrss_bridge_update(s);
     return 0;
 }
+
+static bool ti_j7_ddrss_to_needed(void *opaque)
+{
+    TIJ7DdrssState *s = opaque;
+
+    for (unsigned i = 0; i < s->num_inst; i++) {
+        if (s->to_due[i]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static const VMStateDescription vmstate_ti_j7_ddrss_to = {
+    .name = TYPE_TI_J7_DDRSS "/bus-timeout",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ti_j7_ddrss_to_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_INT64_ARRAY(to_due, TIJ7DdrssState, TI_J7_DDRSS_MAX_INST),
+        VMSTATE_END_OF_LIST()
+    },
+};
 
 static const VMStateDescription vmstate_ti_j7_ddrss = {
     .name = TYPE_TI_J7_DDRSS,
@@ -3263,6 +3448,10 @@ static const VMStateDescription vmstate_ti_j7_ddrss = {
         VMSTATE_UINT8_ARRAY(dram_tuf, TIJ7DdrssState, TI_J7_DDRSS_MAX_INST),
         VMSTATE_UINT32(test_dram_temp, TIJ7DdrssState),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_ti_j7_ddrss_to,
+        NULL
     },
 };
 

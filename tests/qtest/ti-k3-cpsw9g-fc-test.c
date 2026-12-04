@@ -38,6 +38,7 @@ static int port_n = 1;
 #define SS_CONTROL      0x0000C
 #define NU_CONTROL      0x20004
 #define   NU_CTL_P0_ENABLE      (1u << 2)
+#define   NU_CTL_P0_RX_PAD      (1u << 14)
 #define   NU_CTL_P0_TX_CRC_REMOVE (1u << 13)
 #define NU_STAT_PORT_EN 0x20014
 #define NU_EEE_PRESCALE 0x2002c
@@ -265,7 +266,8 @@ static void h_up(H *h, int nfdq, bool retry)
     h->qts = qtest_init(cmd->str);
     close(sv[1]);
 
-    cwr(h, NU_CONTROL, NU_CTL_P0_ENABLE | NU_CTL_P0_TX_CRC_REMOVE);
+    cwr(h, NU_CONTROL, NU_CTL_P0_ENABLE | NU_CTL_P0_RX_PAD |
+        NU_CTL_P0_TX_CRC_REMOVE);
     cwr(h, NU_STAT_PORT_EN, 0x1ff);
     cwr(h, P1(PN_MAC_CONTROL), MAC_UP);
     cwr(h, ALE(ALE_CONTROL), ALE_CLEAR_TABLE);
@@ -931,7 +933,8 @@ static void test_ecc_protect(void)
     uint8_t f[64], b[RXBUFLEN];
 
     h_up(&h, 4, false);
-    cwr(&h, NU_CONTROL, NU_CTL_P0_ENABLE | NU_CTL_P0_TX_CRC_REMOVE |
+    cwr(&h, NU_CONTROL, NU_CTL_P0_ENABLE | NU_CTL_P0_RX_PAD |
+                        NU_CTL_P0_TX_CRC_REMOVE |
                         NU_CTL_ECC_CRC_MODE);
     cwr(&h, P0(P0_CONTROL), P0_RX_ECC_ERR_EN);
     g_assert_cmphex(crd(&h, INTD_STATUS) & 4, ==, 0);

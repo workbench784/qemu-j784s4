@@ -1624,6 +1624,73 @@ static void test_port_mode(void)
     qtest_quit(qts);
 }
 
+/*
+ * The CPSW2Gs' port 1 interface is chosen by the CTRL_MMR MODE_SEL (TRM
+ * SPRUJ52E 12.2.1.2.2.1; sheet 76 MCU_ENET_CTRL 0x40F04040 reset 1h RMII,
+ * CPSW2_ENET1_CTRL 0x00104034 reset 2h RGMII; 1 RMII, 2 RGMII, 0 and 3
+ * not supported). RGMII_STATUS (SS + 48h) shows the RGMII PHY's in-band
+ * link, 1000 Mb/s full duplex (0xd), only while RGMII is selected: the
+ * MCU port at its reset (RMII) reads 0 though the board's PHY has link,
+ * 0xd once phy-gmii-sel writes 2, 0 again on RMII or a reserved value;
+ * CPSW1 at its reset (RGMII) reads 0xd. RGMII_ID_MODE (bit 4) changes
+ * nothing here.
+ */
+#define MCU_ENET_CTRL       0x40f04040ULL
+#define CPSW2_ENET1_CTRL    0x00104034ULL
+
+static void test_cpsw2g_mode_sel(void)
+{
+    /* a base-t PHY on the MCU port: link at once, as CPSW1's */
+    QTestState *qts = start(NICS " -machine mcu-cpsw-port1-phy=base-t,"
+                            "mcu-cpsw-port1-phy-addr=0");
+    static const struct {
+        uint64_t base, ctrl;
+        uint32_t reset;
+    } c[] = {
+        { MCU_CPSW, MCU_ENET_CTRL, 1 },
+        { MAIN_CPSW1, CPSW2_ENET1_CTRL, 2 },
+    };
+
+    /* partition 1 of both CTRL_MMRs unlocked (LOCK1_KICK0/1), as Linux */
+    for (int i = 0; i < ARRAY_SIZE(c); i++) {
+        uint64_t p1 = (c[i].ctrl & ~0x3fffULL) + 0x1008;
+
+        qtest_writel(qts, p1, 0x68ef3490);
+        qtest_writel(qts, p1 + 4, 0xd172bc5a);
+    }
+    for (int i = 0; i < ARRAY_SIZE(c); i++) {
+        uint64_t b = c[i].base;
+
+        if (b == MCU_CPSW && !have_mcu_cpsw(qts)) {
+            continue;
+        }
+        g_assert_cmphex(qtest_readl(qts, c[i].ctrl), ==, c[i].reset);
+        g_assert_cmphex(rd(qts, b, 0x00048), ==, c[i].reset == 2 ? 0xd : 0);
+        qtest_writel(qts, c[i].ctrl, 2);                /* RGMII */
+        g_assert_cmphex(qtest_readl(qts, c[i].ctrl), ==, 2);
+        g_assert_cmphex(rd(qts, b, 0x00048), ==, 0xd);
+        qtest_writel(qts, c[i].ctrl, 0x12);             /* no private delay */
+        g_assert_cmphex(rd(qts, b, 0x00048), ==, 0xd);
+        qtest_writel(qts, c[i].ctrl, 1);                /* RMII */
+        g_assert_cmphex(rd(qts, b, 0x00048), ==, 0);
+        for (uint32_t v = 0; v <= 3; v += 3) {          /* not supported */
+            qtest_writel(qts, c[i].ctrl, v);
+            g_assert_cmphex(qtest_readl(qts, c[i].ctrl), ==, v);
+            g_assert_cmphex(rd(qts, b, 0x00048), ==, 0);
+        }
+        qtest_writel(qts, c[i].ctrl, 2);
+        g_assert_cmphex(rd(qts, b, 0x00048), ==, 0xd);
+        /* the other 2G's select does not move this one */
+        qtest_writel(qts, c[1 - i].ctrl, 1);
+        g_assert_cmphex(rd(qts, b, 0x00048), ==, 0xd);
+        qtest_writel(qts, c[1 - i].ctrl, c[1 - i].reset);
+    }
+    /* link down with RGMII selected: 0 */
+    set_link(qts, "mainnet", false);
+    g_assert_cmphex(rd(qts, MAIN_CPSW1, 0x00048), ==, 0);
+    qtest_quit(qts);
+}
+
 /* A bad port mode stops QEMU with a message naming the property. */
 static void check_bad_mode(const char *props, const char *msg)
 {
@@ -2912,6 +2979,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ti-k3-cpsw/sgmii", test_sgmii);
     qtest_add_func("/ti-k3-cpsw/port-mode", test_port_mode);
     qtest_add_func("/ti-k3-cpsw/port-mode-bad", test_port_mode_bad);
+    qtest_add_func("/ti-k3-cpsw/cpsw2g-mode-sel", test_cpsw2g_mode_sel);
     qtest_add_func("/ti-k3-cpsw/hub-loop", test_hub_loop);
 #endif
     qtest_add_func("/ti-k3-cpsw/no-backend", test_no_backend);

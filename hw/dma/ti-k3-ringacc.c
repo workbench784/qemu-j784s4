@@ -110,6 +110,14 @@
  *   PASS, NONSEC, SEC, PRIV_ID, LOCK W1TS, ENABLE) and RING_CONTROL2_j
  *   (PASS_V, ATYPE, VIRTID) stored; once LOCK is set neither register of
  *   that ring can be changed until reset.
+ * - Credentials (10.2.4.2.2.4-8): a ring memory access keeps the command
+ *   attributes of the push or pop that caused it (a FIFO window access,
+ *   a proxy's target burst): its Priv-ID, secure and privilege as the
+ *   firewalls see the pusher (ti_k3_ringacc_set_creds()); only address
+ *   and Route ID are replaced. With the ring's ISC region enabled
+ *   (RING_CONTROL ENABLE 0xA) the ISC replaces them as its fields say
+ *   (PRIV_ID unless PASS, SEC/NONSEC, PRIV/NOPRIV), for hardware-side
+ *   pushes and pops (the UDMAP) on the ring accelerator's own.
  * - The 64 proxies (10.2.5.2), each with its own 256-byte buffer in
  *   PROXY_BUF DATA_j (proxy p: words 64p..64p+63, message byte 0 at the
  *   buffer's byte 0) and the states idle, write and read. PROXY_CTL is
@@ -171,9 +179,9 @@
  * - Not proxy errors by TI's list: a push to a full ring, a pop of an
  *   empty one (the ring's own handling: overflow, zeros), an unconfigured
  *   queue (the ring ignores the access).
- * - The ISC's credential replacement on ring memory accesses is not
- *   applied (-d unimp once when a region is enabled); 0x20 per ring is
- *   read from the region sizes (32 KB for 1024 rings, 16 KB for 286).
+ * - Inferred: 0x20 per ISC region is read from the region sizes (32 KB
+ *   for 1024 rings, 16 KB for 286). The ISC's VIRTID, ATYPE and PASS_V
+ *   (RING_CONTROL2) are stored only: QEMU accesses carry no virt ID.
  * HW-VERIFY(dma): credentials mode stores the message in element 2k and the pusher's credentials word at the start of element 2k+1, OCC and the indices count operations; TI: 10.2.4.2.2.1.3 "two elements of storage", layout and credentials content silent; check: RING_SIZE QMODE 2 ELSIZE 0, two 4-byte tail pushes at 0x38000000 + ring*0x1000 + 0x3fc, dump ring memory, read RINGRT_OCC/INDX/HWINDX
  * HW-VERIFY(dma): an overflow puts the push data (zero-filled to the overflow ring's element) and then the full ring's number on the GCFG_OVRFLOW ring (reset 0: ring 0); TI: 10.2.4.2.5.5 "first the push data, and then the ring number", element format silent; check: fill a 2-element message ring, push once more, pop twice from the overflow ring
  * HW-VERIFY(dma): monitor statistics count bus pushes and pops and the elements of ring-mode doorbells; each MON_DATA register is cleared (watermark: reloaded) by its own read; a starvation sends an up event and the read of DATA0 the down event; TI: 10.2.4.2.5.2-4 "cleared when the monitor value is read", events for modes other than thresholds silent; check: MON_CONTROL mode 1/3/4 at 0x32000000 + m*0x1000 on a ring, push/pop/doorbell, read DATA0 then DATA1 twice
@@ -319,6 +327,10 @@ struct TIK3RingaccState {
     TIK3RingTargetCheck *target_check;  /* the proxies' target firewalls */
     void *target_check_opaque;
     hwaddr target_fifo_base;
+    TIK3RingCreds *creds;               /* the pusher's credentials */
+    void *creds_opaque;
+    bool host_valid;                    /* host: this push's or pop's */
+    TIK3CbassIscAttrs host;
 
     TIK3RingNotify *notify;
     void *notify_opaque;
@@ -350,7 +362,6 @@ struct TIK3RingaccState {
     bool mon_src_logged;
     uint32_t isc_ctl[TI_K3_RINGACC_MAX_RINGS];
     uint32_t isc_ctl2[TI_K3_RINGACC_MAX_RINGS];
-    bool isc_logged;
 };
 
 static uint32_t ti_k3_ring_elem(const TIK3Ring *r)
@@ -403,6 +414,28 @@ static bool ti_k3_ring_mem(TIK3RingaccState *s, uint32_t n, hwaddr addr,
     }
     if (s->route_id) {
         attrs = ti_k3_routeid_attrs(attrs, s->route_id);
+        /* HW-VERIFY(navss): a ring memory access carries its ring number as the channel ID a DMSC-side ISC region in channel mode (CH_MODE 1, START_ADDRESS_L 11:0) matches; TI: TRM SPRUJ52E 3.2.3.1 and the MODSS sheet give CH_MODE "match a channel ID instead of an address range", silent on which channel number a RINGACC0.DST access carries; check: on the EVM from TIFS-privileged code MCU firewall 1050 region 1 for Priv-ID 0x55 only over MCU MSRAM, ring 100 based at 0x41C10000, 0x45818810 = 100 (START_ADDRESS_L), 0x45818800 = 0x552A (CH_MODE, ENABLE Ah, PRIV_ID 0x55), push one element by a CPU write to 0x2B0643F8: the element lands if the channel is the ring number; then START_ADDRESS_L = 101: blocked, DATA2 PRIV_ID 0x52 */
+        if (n < 0x200) {
+            attrs = ti_k3_routeid_chan_attrs(attrs, n);
+        }
+    }
+    if (s->route_id && s->creds && n < s->num_rings) {
+        uint32_t ctl = s->isc_ctl[n];
+        bool isc = (ctl & 0xf) == 0xa;
+        TIK3CbassIscAttrs c = s->host;
+        bool have = s->host_valid;
+
+        /* HW-VERIFY(dma): a ring memory access keeps the pusher's (popper's) Priv-ID, secure and privilege, and an enabled ring ISC region (RING_CONTROL ENABLE 0xA) replaces them as the CBASS ISCs do (PRIV_ID unless PASS, SEC 0xA / NONSEC, PRIV / NOPRIV), also for UDMAP-side pushes on the ring accelerator's own (Priv-ID 74 main, 82 MCU); TI: TRM 10.2.4.2.2.4-8 "unaltered remainder of command attributes", the workbook's RINGACC0_ISC RING_CONTROL fields; whether the ISC applies to UDMAP-side accesses is not said; check: ring r based in NAVSS0 MSRAM 0x30000000, firewall 4161 region 0 for Priv-ID 1 NS supervisor only, push from A72 Linux user space (devmem through a proxy): the ring memory keeps 0; then RING_CONTROL_r (0x45870000 + r*0x20) = 0x0100010A and push again: the element lands */
+        if (!have && isc) {
+            have = s->creds(s->creds_opaque, attrs, is_write, addr, &c);
+        }
+        if (have) {
+            if (isc) {
+                ti_k3_isc_ctl_apply(ctl, &c);
+            }
+            attrs = ti_k3_routeid_creds_attrs(attrs, s->route_id, c.privid,
+                                              c.secure, c.priv);
+        }
     }
 
     r = is_write ?
@@ -435,6 +468,24 @@ static bool ti_k3_ring_mem(TIK3RingaccState *s, uint32_t n, hwaddr addr,
         memset(elem, 0, len);
     }
     return false;
+}
+
+/*
+ * The push or pop by a host access with @attrs at FIFO window offset @a
+ * starts: its credentials go with its ring memory accesses until
+ * ti_k3_ring_host_end().
+ */
+static void ti_k3_ring_host_begin(TIK3RingaccState *s, MemTxAttrs attrs,
+                                  bool write, hwaddr a)
+{
+    s->host_valid = s->creds && !attrs.debug &&
+                    s->creds(s->creds_opaque, attrs, write,
+                             s->target_fifo_base + a, &s->host);
+}
+
+static void ti_k3_ring_host_end(TIK3RingaccState *s)
+{
+    s->host_valid = false;
 }
 
 /*
@@ -1178,6 +1229,13 @@ void ti_k3_ringacc_set_route(TIK3RingaccState *s, TIK3RingEventRoute *fn,
     s->route_opaque = opaque;
 }
 
+void ti_k3_ringacc_set_creds(TIK3RingaccState *s, TIK3RingCreds *fn,
+                             void *opaque)
+{
+    s->creds = fn;
+    s->creds_opaque = opaque;
+}
+
 void ti_k3_ringacc_set_target_check(TIK3RingaccState *s,
                                     TIK3RingTargetCheck *fn, void *opaque,
                                     hwaddr fifo_base)
@@ -1204,6 +1262,41 @@ static void ti_k3_ring_notify(TIK3RingaccState *s, uint32_t ring)
     if (s->notify) {
         s->notify(s->notify_opaque, ring);
     }
+}
+
+/*
+ * A bus master's burst of @len bytes into ring @ring's FIFO window: a write
+ * ends at the tail space's last byte (one push of a whole element), a read
+ * at the head space's (one pop), TRM SPRUJ52E 10.2.6.2.1.1 eq. 17/18 for
+ * the secure proxy's target burst. @attrs are the burst's credentials, as
+ * for a host access to the FIFOS window. MEMTX_DECODE_ERROR: no such ring
+ * or burst; MEMTX_ERROR: the operation was not done (ring not configured,
+ * full, empty, or the ring memory access failed).
+ */
+MemTxResult ti_k3_ringacc_bus_burst(TIK3RingaccState *s, uint32_t ring,
+                                    bool write, uint8_t *buf, uint32_t len,
+                                    MemTxAttrs attrs)
+{
+    uint32_t space = write ? TI_K3_RING_FIFO_TAIL : TI_K3_RING_FIFO_HEAD;
+    uint32_t off = TI_K3_RING_FIFO_WINDOW - len;
+    TIK3RingResult res;
+
+    if (ring >= s->num_rings || !len || len > TI_K3_RING_FIFO_WINDOW) {
+        return MEMTX_DECODE_ERROR;
+    }
+    ti_k3_ring_host_begin(s, attrs, write,
+                          (hwaddr)ring * TI_K3_RING_STRIDE + space + off);
+    if (write) {
+        res = ti_k3_ring_write_op(s, ring, space, off, buf, len, true);
+    } else {
+        memset(buf, 0, len);
+        res = ti_k3_ring_read_op(s, ring, space, off, buf, len, true);
+    }
+    ti_k3_ring_host_end(s);
+    if (write && res == TI_K3_RING_OK) {
+        ti_k3_ring_notify(s, ring);
+    }
+    return res == TI_K3_RING_OK ? MEMTX_OK : MEMTX_ERROR;
 }
 
 /* RT region */
@@ -1376,7 +1469,9 @@ static MemTxResult ti_k3_ringacc_fifo_read(void *opaque, hwaddr addr,
     }
 
     /* HW-VERIFY(dma): a message-mode pop (a read of the head FIFO) from an empty ring reads 0 and leaves occupancy and indices unchanged; TI: TRM 10.2.4.2.5.6 says a pop from an empty ring pops no item and 10.2.4.2.5.4 counts it as a starvation event; the data value the read returns is not said; check: message-mode ring r with 4-byte elements and occupancy 0: read the head FIFO at 0x380001FC + r*0x1000, then RINGRT_OCC at 0x3C000018 + r*0x1000 and RINGRT_INDX at 0x3C00001C + r*0x1000: data 0 and both unchanged means the model is right */
+    ti_k3_ring_host_begin(s, attrs, false, addr);
     res = ti_k3_ring_read_op(s, n, space, off, data, size, true);
+    ti_k3_ring_host_end(s);
     v = size == 8 ? ldq_le_p(data) : ldl_le_p(data);
     trace_ti_k3_ringacc_fifo(s->tisci_dev_id, n,
                              res != TI_K3_RING_OK ? "read-none" :
@@ -1386,8 +1481,9 @@ static MemTxResult ti_k3_ringacc_fifo_read(void *opaque, hwaddr addr,
     return MEMTX_OK;
 }
 
-static void ti_k3_ringacc_fifo_write(void *opaque, hwaddr addr, uint64_t val,
-                                     unsigned size)
+static MemTxResult ti_k3_ringacc_fifo_write(void *opaque, hwaddr addr,
+                                            uint64_t val, unsigned size,
+                                            MemTxAttrs attrs)
 {
     TIK3RingaccState *s = opaque;
     uint32_t n = addr / TI_K3_RING_STRIDE;
@@ -1397,18 +1493,21 @@ static void ti_k3_ringacc_fifo_write(void *opaque, hwaddr addr, uint64_t val,
     TIK3RingResult res;
 
     stq_le_p(data, val);
+    ti_k3_ring_host_begin(s, attrs, true, addr);
     res = ti_k3_ring_write_op(s, n, space, off, data, size, true);
+    ti_k3_ring_host_end(s);
     trace_ti_k3_ringacc_fifo(s->tisci_dev_id, n,
                              res == TI_K3_RING_OK ? "push" : "write-none",
                              space + off, val, s->rings[n].occ);
     if (res == TI_K3_RING_OK) {
         ti_k3_ring_notify(s, n);
     }
+    return MEMTX_OK;
 }
 
 static const MemoryRegionOps ti_k3_ringacc_fifo_ops = {
     .read_with_attrs = ti_k3_ringacc_fifo_read,
-    .write = ti_k3_ringacc_fifo_write,
+    .write_with_attrs = ti_k3_ringacc_fifo_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid = { .min_access_size = 4, .max_access_size = 8 },
     .impl = { .min_access_size = 4, .max_access_size = 8 },
@@ -1751,8 +1850,11 @@ static uint64_t ti_k3_ringacc_proxy_data_read(TIK3RingaccState *s,
         }
         s->proxy_latch[p] = s->proxy_ctl[p];
         s->proxy_state[p] = TI_K3_PROXY_READ;
+        ti_k3_ring_host_begin(s, attrs, false,
+                              (hwaddr)q * TI_K3_RING_STRIDE + space + lo);
         ti_k3_ring_read_op(s, q, space, lo, burst,
                            TI_K3_RING_FIFO_WINDOW - lo, true);
+        ti_k3_ring_host_end(s);
         s->proxy_cred[p] = lo < first ? ldl_le_p(burst) : 0;
         ti_k3_proxy_buf_put(s, p, 0, burst + (first - lo), esz);
         trace_ti_k3_ringacc_proxy(s->tisci_dev_id, p, "target-read", q,
@@ -1819,8 +1921,11 @@ static void ti_k3_ringacc_proxy_data_write(TIK3RingaccState *s, uint32_t p,
     if (!ti_k3_proxy_target_ok(s, p, q, space, lo, true, attrs)) {
         return;
     }
+    ti_k3_ring_host_begin(s, attrs, true,
+                          (hwaddr)q * TI_K3_RING_STRIDE + space + lo);
     res = ti_k3_ring_write_op(s, q, space, lo, burst,
                               TI_K3_RING_FIFO_WINDOW - lo, true);
+    ti_k3_ring_host_end(s);
     trace_ti_k3_ringacc_proxy(s->tisci_dev_id, p, "target-write", q,
                               s->rings[q].occ);
     if (res == TI_K3_RING_OK) {
@@ -2148,12 +2253,6 @@ static void ti_k3_ringacc_isc_write(void *opaque, hwaddr addr, uint64_t val,
         return;
     }
     s->isc_ctl[n] = val & TI_K3_ISC_CTL_MASK;
-    if ((val & 0xf) == 0xa && !s->isc_logged) {
-        s->isc_logged = true;
-        qemu_log_mask(LOG_UNIMP, "ti-k3-ringacc %u: ISC region %u enabled: "
-                      "the credential replacement on ring memory accesses "
-                      "is not modelled\n", s->tisci_dev_id, n);
-    }
 }
 
 static const MemoryRegionOps ti_k3_ringacc_isc_ops = {

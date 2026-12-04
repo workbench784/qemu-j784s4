@@ -102,6 +102,7 @@ struct AM64Uart {
     qemu_irq dma_req[2];    /* USART_x_EVT0/EVT1 (UART_nDMA_REQ[0], [1]) */
     qemu_irq rts_pin;       /* RTS* (or RS-485 DIR) pin level, 1 = high */
     qemu_irq dtr_pin;       /* DTR* pin level, 1 = high (inactive) */
+    qemu_irq sd_pin;        /* IrDA SD/MODE pin level, 1 = high (ACREG[6] = 0) */
     /*
      * The LPSC's clock stop request (GPIO in "clkstop-req") and its
      * acknowledge (GPIO out "clkstop-ack"), as SYSC.IDLEMODE says.
@@ -131,7 +132,7 @@ struct AM64Uart {
     uint8_t ir_sts_rd, ir_sts_num;
     uint8_t ir_rx_flags;    /* SFLSR error bits of the frame being received */
     uint8_t ir_tsr;         /* the IR shift register */
-    uint8_t ir_pend;        /* latched IIR_IRDA/IIR_CIR bits [3], [5], [7] */
+    uint8_t ir_pend;        /* latched IIR_IRDA/_CIR [2] (CIR), [3], [5], [7] */
     bool ir_tx_busy;        /* ir_timer runs for ir_tsr */
     bool ir_tx_open;        /* a frame is under way */
     bool ir_tx_last;        /* ir_tsr closes the frame */
@@ -142,6 +143,11 @@ struct AM64Uart {
     bool ir_rx_open, ir_rx_drop;    /* receiving a frame; dropping its rest */
     bool ir_rx_halt;        /* RX overrun: halted until RESUME is read */
     bool ir_lsr_last_ack;   /* LSR[5] RX_LAST_BYTE seen by an LSR read */
+    bool cir_rx_on;         /* CIR receiver started (a 1 seen), not stopped */
+    bool cir_lsr_stop;      /* LSR_CIR[5] RX_STOP, until one LSR read */
+    uint8_t cir_acc;        /* CIR bits received for the next byte */
+    uint8_t cir_nbits;      /* how many of them (0-7) */
+    uint8_t cir_zeros;      /* consecutive 0 bits received (EBLR stop) */
     bool dma_tx, dma_rx;    /* TX and RX DMA requests (before mode map) */
     uint8_t dma_tx_cnt, dma_rx_cnt; /* bytes moved since the request rose */
     uint8_t dma_level;      /* UART_nDMA_REQ[i] driven high: bit i */
@@ -168,5 +174,11 @@ struct AM64Uart {
     uint64_t unimp_read_logged[2];
     uint64_t unimp_write_logged[2];
 };
+
+/*
+ * The module reset (a PSC LPSC's mod_g_rst_n): every register, the 16550
+ * core's too, back to its reset value, as SYSC.SOFTRESET does.
+ */
+void am64_uart_module_reset(AM64Uart *au);
 
 #endif

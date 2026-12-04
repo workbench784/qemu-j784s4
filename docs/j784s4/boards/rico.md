@@ -21,6 +21,7 @@ the three use every chip in [chips/](../chips/README.md). How to make your own: 
 | main_i2c4 0x32 | Epson [RX6110](../chips/rx6110.md) real-time clock | `-device rx6110` |
 | no bus | a fan, 3600 rpm, tachometer 2 pulses a turn ([gpio-fan](../chips/gpio-fan.md)) | `-device gpio-fan`, `gpio-wire` pins |
 | main_spi0 CS 0 | an SPI target answering the pattern "RICO" ([spi-logger](../chips/spi-logger.md)) | `-device spi-logger` |
+| main_spi0 CS 1 | NXP [MC33978](../chips/mc33978.md) switch detector, the camera module's contacts | `-device mc33978`, `gpio-wire` INT_B |
 | OSPI0 | Micron MT35XU01G octal NOR, 128 MiB ([OSPI flash](../chips/ospi-flash.md)) | `ospi0-flash=mt35xu01g` |
 
 The EVM's own parts stay: the TCA6408 expanders at main_i2c4 0x20 and main_i2c5 0x20, the PMIC, buck converters and
@@ -40,6 +41,7 @@ Expander pins carry the data sheet's names: P10 is port 1, bit 0 (GPIO line 8).
 | TCA6424 P11 | TPS62873 EN |
 | TPS62873 PG | TCA6424 P20 |
 | fan tachometer | main_gpio0 30 |
+| MC33978 INT_B | main_gpio0 31 |
 
 The OV5640 model has no pins: PWDN and RESETB are in the overlay for Linux's driver, which drives them. Linux's
 gpio-fan driver reads no tachometer; the qtest reads it on main_gpio0 30.

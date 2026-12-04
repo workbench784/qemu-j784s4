@@ -52,6 +52,31 @@ typedef struct TIK3CbassIscAttrs {
     bool priv;
 } TIK3CbassIscAttrs;
 
+/*
+ * One ISC region's CONTROL word @c applied to @a (TRM SPRUJ52E 3.2.3, the
+ * workbook's ISC CONTROL fields): PRIV_ID 15:8 unless PASS 21, SEC 19:16
+ * 0xA makes it secure (winning over NONSEC 20), PRIV 25:24 ORed into and
+ * NOPRIV 27:26 cleared from the priv attribute (privileged enters as 01b).
+ * The caller checks ENABLE 3:0.
+ */
+static inline void ti_k3_isc_ctl_apply(uint32_t c, TIK3CbassIscAttrs *a)
+{
+    uint32_t p;
+
+    if (!(c & (1u << 21))) {
+        a->privid = (c >> 8) & 0xff;
+    }
+    if (((c >> 16) & 0xf) == 0xa) {
+        a->secure = true;
+    } else if (c & (1u << 20)) {
+        a->secure = false;
+    }
+    p = a->priv ? 1 : 0;
+    p |= (c >> 24) & 3;
+    p &= ~((c >> 26) & 3);
+    a->priv = p != 0;
+}
+
 typedef struct TIK3CbassIscPort {
     TIK3CbassIsc *s;
     int ep;

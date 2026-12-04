@@ -84,8 +84,11 @@
  * entering the device (no audio backend: a transmitter's bits go only to
  * its loopback partner), DIT mode (XMOD 384: no slots run), loopback MODE,
  * unexpected frame sync (XSYNCERR), clock switching on a clock failure
- * (AMUTE, not on this device), XTDMSLOT/RTDMSLOT (read 0), the idle
- * handshake of PWRIDLESYSCONFIG.
+ * (AMUTE, not on this device), XTDMSLOT/RTDMSLOT (read 0).
+ *
+ * The clock stop handshake with PSC0 LPSC 3 follows PWRIDLESYSCONFIG
+ * IDLEMODE (12.5.2.3.9): GPIO in "clkstop-req", out "clkstop-ack"
+ * (mcasp_idle_ok()).
  */
 
 #include "qemu/osdep.h"
@@ -223,10 +226,46 @@ static uint32_t mcasp_stat(uint32_t stat)
            ((stat & STAT_ERRORS) ? STAT_ERR : 0);
 }
 
+/*
+ * The clock stop handshake (TRM 12.5.2.3.9 Table 12-383, sheet
+ * PWRIDLESYSCONFIG IDLEMODE): PSC0 LPSC 3 raises "clkstop-req" before it
+ * cuts the McASPs' clock and moves on once each McASP raises
+ * "clkstop-ack". Force-idle (0) acknowledges at once, no-idle (1) never
+ * (the LPSC waits), smart-idle (2, the reset value) once the McASP's own
+ * needs allow; no wake-up path (12.5.2.3.9: no wakeup schema). The
+ * acknowledge stays up until the request drops.
+ *
+ * HW-VERIFY(audio): smart-idle acknowledges only while both state machines are in reset (GBLCTL XSMRST and RSMRST 0) and neither interrupt line is raised, and IDLEMODE 3 (reserved) acts as smart-idle; TI: sheet PWRIDLESYSCONFIG: smart-idle follows the idle request "depending on the IP module's internal requirements", 3 reserved, which requirements not said; check: MCASP0 with LPSC 3 in Enable, GBLCTL 0x02B00044 = 0x800 (XSMRST): MDCTL_3 0x00400A0C = 2, PTCMD 0x00400120 = 1, read PTSTAT 0x00400128 (model 1, waiting) and MDSTAT_3 0x0040080C (model 3); GBLCTL = 0: MDSTAT_3 reads 2, PTSTAT 0
+ */
+static bool mcasp_idle_ok(TIMcaspState *s)
+{
+    switch (s->pwridlesysconfig & 0x3) {
+    case 0:                     /* force-idle */
+        return true;
+    case 1:                     /* no-idle */
+        return false;
+    default:                    /* smart-idle; 3 reserved, taken as 2 */
+        return !(s->gblctl & (GBLCTL_XSMRST | GBLCTL_RSMRST)) &&
+               !(s->xstat & mcasp_int_en(s->xintctl)) &&
+               !(s->rstat & mcasp_int_en(s->rintctl));
+    }
+}
+
+static void mcasp_idle_eval(TIMcaspState *s)
+{
+    bool ack = s->cs_req && (s->cs_ack || mcasp_idle_ok(s));
+
+    if (ack != s->cs_ack) {
+        s->cs_ack = ack;
+        qemu_set_irq(s->clkstop_ack, ack);
+    }
+}
+
 static void mcasp_update_irq(TIMcaspState *s)
 {
     qemu_set_irq(s->irq_tx, !!(s->xstat & mcasp_int_en(s->xintctl)));
     qemu_set_irq(s->irq_rx, !!(s->rstat & mcasp_int_en(s->rintctl)));
+    mcasp_idle_eval(s);
 }
 
 /* the pins' levels: a GPIO output drives PDOUT, the others what comes in */
@@ -1084,7 +1123,7 @@ static void mcasp_write_word(TIMcaspState *s, hwaddr off, uint32_t v,
         return;
     case A_PWRIDLESYSCONFIG:
         st(&s->pwridlesysconfig, v, be, 0x3f);
-        mcasp_unimp(s, "PWRIDLESYSCONFIG", v, "the idle handshake");
+        mcasp_idle_eval(s);
         return;
     case A_PFUNC:
         st(&s->pfunc, v, be, PIN_MASK);
@@ -1349,6 +1388,9 @@ static void mcasp_reset_hold(Object *obj, ResetType type)
     timer_del(s->xchk);
     timer_del(s->rchk);
     s->xcnt = s->rcnt = 0;
+    /* the request is an input: kept; acknowledged again as IDLEMODE says */
+    s->cs_ack = false;
+    qemu_set_irq(s->clkstop_ack, 0);
 }
 
 static void mcasp_reset_exit(Object *obj, ResetType type)
@@ -1363,6 +1405,19 @@ static void mcasp_reset_exit(Object *obj, ResetType type)
         }
     }
     s->pin_level = 0;
+}
+
+/* PSC0 LPSC 3's clock stop request, a level */
+static void mcasp_clkstop_req_in(void *opaque, int n, int level)
+{
+    TIMcaspState *s = opaque;
+
+    s->cs_req = level;
+    if (!level && s->cs_ack) {
+        s->cs_ack = false;
+        qemu_set_irq(s->clkstop_ack, 0);
+    }
+    mcasp_idle_eval(s);
 }
 
 static void mcasp_realize(DeviceState *dev, Error **errp)
@@ -1385,6 +1440,8 @@ static void mcasp_realize(DeviceState *dev, Error **errp)
     s->rchk = timer_new_ns(QEMU_CLOCK_VIRTUAL, mcasp_rchk, s);
     qdev_init_gpio_out_named(dev, s->pin_out, "pin-out", TI_MCASP_NUM_PINS);
     qdev_init_gpio_in_named(dev, mcasp_pin_in, "pin-in", TI_MCASP_NUM_PINS);
+    qdev_init_gpio_in_named(dev, mcasp_clkstop_req_in, "clkstop-req", 1);
+    qdev_init_gpio_out_named(dev, &s->clkstop_ack, "clkstop-ack", 1);
 }
 
 static int mcasp_post_load(void *opaque, int version_id)
@@ -1401,8 +1458,8 @@ static int mcasp_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_ti_mcasp = {
     .name = TYPE_TI_MCASP,
-    .version_id = 3,
-    .minimum_version_id = 3,
+    .version_id = 4,
+    .minimum_version_id = 4,
     .post_load = mcasp_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(pwridlesysconfig, TIMcaspState),
@@ -1461,6 +1518,8 @@ static const VMStateDescription vmstate_ti_mcasp = {
         VMSTATE_UINT32(rcnt, TIMcaspState),
         VMSTATE_TIMER_PTR(xchk, TIMcaspState),
         VMSTATE_TIMER_PTR(rchk, TIMcaspState),
+        VMSTATE_BOOL(cs_req, TIMcaspState),
+        VMSTATE_BOOL(cs_ack, TIMcaspState),
         VMSTATE_END_OF_LIST()
     },
 };

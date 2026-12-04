@@ -64,6 +64,7 @@ enum { ES4 = 0, ES8 = 1, ES64 = 4 };
 #define TRF_TRIG0(t)    ((uint32_t)(t) << 8)
 #define TRF_TRIG0T(t)   ((uint32_t)(t) << 10)
 #define TRF_SUPR_EVT    (1u << 26)          /* CSF bit 2, Table 10-65 */
+#define TRF_EOL(a)      ((uint32_t)(a) << 28)   /* CSF EOL 6:4, Table 10-65 */
 
 static QTestState *qts;
 
@@ -1031,6 +1032,152 @@ static void test_split_long_final_tr(void)
     stop();
 }
 
+/*
+ * Table 10-65 CSF EOL (6:4) at the levels above the line, with
+ * 10.1.3.20.2.4 ("Each EOL that is received will cause the TR to advance
+ * to the next specified loop iteration breaking as many intermediate loops
+ * as are required") and Table 10-90 code 2 (an EOL early: short line,
+ * response 25h).  The Tx split TR makes the EOLs (source encodings 2-4:
+ * "SOL/EOL boundaries are each ICNT0 x ICNT1 [x ICNT2 [x ICNT3]] bytes",
+ * 0: "SOL/EOL match SOP/EOP"), the Rx split TR takes them (destination
+ * encodings 2-4: clear the rest of ICNT0/1 [/2] and increment ICNT2
+ * [ICNT3], 4: "Move on to next TR").  The trunk cases
+ * /j784s4-dma-op-rx/udma/rx-tr-eol-* show encodings 0 and 1.
+ */
+static const int32_t lin8[4] = { 0, 8, 16, 32 };
+
+/*
+ * Tx EOL 2: a type 2 TR of 8 x 2 x 3 bytes in a row puts an EOL after
+ * each 16 bytes (not each 8).  Rx TR 0, type 2, EOL 2: planes of ICNT0 16
+ * x ICNT1 2 (rows 16 apart), ICNT2 2 planes 64 apart.  Each 16 bytes and
+ * its EOL fill row 0 of a plane; the EOL clears row 1 and goes on to the
+ * next plane: 25h, rows 1 untouched; TR 0 has no plane left, so the third
+ * line (and the EOP) goes to TR 1.
+ */
+static void test_split_eol_adv2(void)
+{
+    static const uint16_t ct[4] = { 8, 2, 3, 1 };
+    static const uint16_t cr[4] = { 16, 2, 2, 1 };
+    static const int32_t dr[4] = { 0, 16, 64, 0 };
+    static const uint16_t c16[4] = { 16, 1, 1, 1 };
+    static const int32_t z[4] = { 0, 0, 0, 0 };
+    Pair p;
+
+    start();
+    pair_setup(&p, 10, 0);
+    fill(BUF(0), 64, 11);
+    qtest_memset(qts, BUF(1), 0xee, 256);
+    qtest_memset(qts, BUF(2), 0xee, 256);
+    trpd_write(DESC(8), 2, 2, p.rq);
+    trs_write(trpd_tr(DESC(8), 2, 0), TRF_TYPE(2) | TRF_EOL(2), BUF(1), cr, dr);
+    trs_write(trpd_tr(DESC(8), 2, 1), TRF_TYPE(0), BUF(2), c16, z);
+    fq_push(&p, DESC(8));
+    trpd_write(DESC(0), 1, 2, p.tq);
+    trs_write(trpd_tr(DESC(0), 2, 0), TRF_TYPE(2) | TRF_EOL(2), BUF(0), ct, lin8);
+    txq_push(p.tc, DESC(0));
+    WAIT_FOR(ring_occ(p.tq) == 1 && ring_occ(p.rq) == 1);
+    g_assert_cmpuint(ring_occ(p.tq), ==, 1);
+    g_assert_cmphex(trpd_resp(DESC(0), 1, 2, 0) & 0xff, ==, 0);
+    g_assert_cmpuint(ring_occ(p.rq), ==, 1);
+    g_assert_cmphex(ring_ptr(RINGMEM(4), 0), ==, DESC(8));
+    g_assert_cmphex(trpd_resp(DESC(8), 2, 2, 0) & 0xff, ==, 0x25);
+    g_assert_cmphex(trpd_resp(DESC(8), 2, 2, 1) & 0xff, ==, 0);
+    g_assert_true(same(BUF(0), BUF(1), 16));
+    g_assert_true(all_bytes(BUF(1) + 16, 48, 0xee));
+    g_assert_true(same(BUF(0) + 16, BUF(1) + 64, 16));
+    g_assert_true(all_bytes(BUF(1) + 80, 176, 0xee));
+    g_assert_true(same(BUF(0) + 32, BUF(2), 16));
+    g_assert_true(all_bytes(BUF(2) + 16, 240, 0xee));
+    stop();
+}
+
+/*
+ * Tx EOL 3: a type 3 TR of 8 x 2 x 2 x 3 bytes in a row puts an EOL after
+ * each 32 bytes.  Rx TR 0, type 3, EOL 3: cubes of 16 x 2 x 2 (64 bytes
+ * in a row), ICNT3 2 cubes 128 apart.  Each 32 bytes and its EOL fill
+ * half a cube; the EOL clears the rest and goes on to the next cube: 25h;
+ * the third 32 bytes go to TR 1.  (Taken as EOL 2, the first 32 bytes
+ * would be a whole plane and the second would land at byte 32.)
+ */
+static void test_split_eol_adv3(void)
+{
+    static const uint16_t ct[4] = { 8, 2, 2, 3 };
+    static const uint16_t cr[4] = { 16, 2, 2, 2 };
+    static const int32_t dr[4] = { 0, 16, 32, 128 };
+    static const uint16_t c32[4] = { 32, 1, 1, 1 };
+    static const int32_t z[4] = { 0, 0, 0, 0 };
+    Pair p;
+
+    start();
+    pair_setup(&p, 10, 0);
+    fill(BUF(0), 96, 13);
+    qtest_memset(qts, BUF(1), 0xee, 512);
+    qtest_memset(qts, BUF(2), 0xee, 256);
+    trpd_write(DESC(8), 2, 2, p.rq);
+    trs_write(trpd_tr(DESC(8), 2, 0), TRF_TYPE(3) | TRF_EOL(3), BUF(1), cr, dr);
+    trs_write(trpd_tr(DESC(8), 2, 1), TRF_TYPE(0), BUF(2), c32, z);
+    fq_push(&p, DESC(8));
+    trpd_write(DESC(0), 1, 2, p.tq);
+    trs_write(trpd_tr(DESC(0), 2, 0), TRF_TYPE(3) | TRF_EOL(3), BUF(0), ct, lin8);
+    txq_push(p.tc, DESC(0));
+    WAIT_FOR(ring_occ(p.tq) == 1 && ring_occ(p.rq) == 1);
+    g_assert_cmpuint(ring_occ(p.tq), ==, 1);
+    g_assert_cmphex(trpd_resp(DESC(0), 1, 2, 0) & 0xff, ==, 0);
+    g_assert_cmpuint(ring_occ(p.rq), ==, 1);
+    g_assert_cmphex(trpd_resp(DESC(8), 2, 2, 0) & 0xff, ==, 0x25);
+    g_assert_cmphex(trpd_resp(DESC(8), 2, 2, 1) & 0xff, ==, 0);
+    g_assert_true(same(BUF(0), BUF(1), 32));
+    g_assert_true(all_bytes(BUF(1) + 32, 96, 0xee));
+    g_assert_true(same(BUF(0) + 32, BUF(1) + 128, 32));
+    g_assert_true(all_bytes(BUF(1) + 160, 352, 0xee));
+    g_assert_true(same(BUF(0) + 64, BUF(2), 32));
+    g_assert_true(all_bytes(BUF(2) + 32, 224, 0xee));
+    stop();
+}
+
+/*
+ * EOL 4 both sides, and Tx EOL 0.  Tx TR 0 (16 bytes, EOL 4) puts an EOL
+ * at its end; Tx TR 1 (8 x 4 bytes, EOL 0) none before its EOP.  Rx TR 0
+ * (64 bytes, EOL 4) ends at the EOL after 16 bytes ("Move on to next
+ * TR"): 25h, bytes 16-63 untouched; Rx TR 1 (16 x 2, EOL 4) takes the 32
+ * bytes whole (an EOL every 8 bytes would have ended it after 8): 0.
+ */
+static void test_split_eol_adv4(void)
+{
+    static const uint16_t ct0[4] = { 16, 1, 1, 1 };
+    static const uint16_t ct1[4] = { 8, 4, 1, 1 };
+    static const uint16_t cr0[4] = { 64, 1, 1, 1 };
+    static const uint16_t cr1[4] = { 16, 2, 1, 1 };
+    static const int32_t d16[4] = { 0, 16, 0, 0 };
+    Pair p;
+
+    start();
+    pair_setup(&p, 10, 0);
+    fill(BUF(0), 64, 17);
+    qtest_memset(qts, BUF(1), 0xee, 256);
+    qtest_memset(qts, BUF(2), 0xee, 256);
+    trpd_write(DESC(8), 2, 2, p.rq);
+    trs_write(trpd_tr(DESC(8), 2, 0), TRF_TYPE(0) | TRF_EOL(4), BUF(1), cr0, lin8);
+    trs_write(trpd_tr(DESC(8), 2, 1), TRF_TYPE(1) | TRF_EOL(4), BUF(2), cr1, d16);
+    fq_push(&p, DESC(8));
+    trpd_write(DESC(0), 2, 2, p.tq);
+    trs_write(trpd_tr(DESC(0), 2, 0), TRF_TYPE(0) | TRF_EOL(4), BUF(0), ct0, lin8);
+    trs_write(trpd_tr(DESC(0), 2, 1), TRF_TYPE(1), BUF(0) + 16, ct1, lin8);
+    txq_push(p.tc, DESC(0));
+    WAIT_FOR(ring_occ(p.tq) == 1 && ring_occ(p.rq) == 1);
+    g_assert_cmpuint(ring_occ(p.tq), ==, 1);
+    g_assert_cmphex(trpd_resp(DESC(0), 2, 2, 0) & 0xff, ==, 0);
+    g_assert_cmphex(trpd_resp(DESC(0), 2, 2, 1) & 0xff, ==, 0);
+    g_assert_cmpuint(ring_occ(p.rq), ==, 1);
+    g_assert_cmphex(trpd_resp(DESC(8), 2, 2, 0) & 0xff, ==, 0x25);
+    g_assert_cmphex(trpd_resp(DESC(8), 2, 2, 1) & 0xff, ==, 0);
+    g_assert_true(same(BUF(0), BUF(1), 16));
+    g_assert_true(all_bytes(BUF(1) + 16, 240, 0xee));
+    g_assert_true(same(BUF(0) + 16, BUF(2), 32));
+    g_assert_true(all_bytes(BUF(2) + 32, 224, 0xee));
+    stop();
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -1056,5 +1203,8 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-dma-arch/rx-pause", test_rx_pause);
     qtest_add_func("/j784s4-dma-arch/split-csf-eop", test_split_csf_eop);
     qtest_add_func("/j784s4-dma-arch/split-long-final-tr", test_split_long_final_tr);
+    qtest_add_func("/j784s4-dma-arch/split-eol-adv2", test_split_eol_adv2);
+    qtest_add_func("/j784s4-dma-arch/split-eol-adv3", test_split_eol_adv3);
+    qtest_add_func("/j784s4-dma-arch/split-eol-adv4", test_split_eol_adv4);
     return g_test_run();
 }

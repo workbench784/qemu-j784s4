@@ -38,7 +38,7 @@ Source: `tests/qtest/j784s4-mcspi-dma-test.c`
 
 Covers: The J784S4 McSPI's DMA request lines, against TI TRM section 12.1.5.3.8 and 12.1.5.3.6.1-2.
 
-Cases (9):
+Cases (10):
 
 - `/j784s4-mcspi/dma/tx-plain`
 - `/j784s4-mcspi/dma/rx-plain`
@@ -46,6 +46,7 @@ Cases (9):
 - `/j784s4-mcspi/dma/tx-fifo`
 - `/j784s4-mcspi/dma/tx-fifo-wcnt`
 - `/j784s4-mcspi/dma/rx-fifo`
+- `/j784s4-mcspi/dma/irqstatus-fifo`
 - `/j784s4-mcspi/dma/plain-timing`
 - `/j784s4-mcspi/dma/fifo-timing`
 - `/j784s4-mcspi/dma/daf-systest-reset`
@@ -113,13 +114,14 @@ Source: `tests/qtest/j784s4-mcspi-mcan-clkstop-test.c`
 
 Covers: The J784S4 clock stop handshake between MAIN PSC0 and the modules of its PD_mcanss LPSCs.
 
-Cases (6):
+Cases (7):
 
 - `/j784s4-mcspi-mcan-clkstop/spi/force-idle`
 - `/j784s4-mcspi-mcan-clkstop/spi/force-idle-dma`
 - `/j784s4-mcspi-mcan-clkstop/spi/no-idle`
 - `/j784s4-mcspi-mcan-clkstop/spi/smart-idle`
 - `/j784s4-mcspi-mcan-clkstop/spi/hl-idlemode`
+- `/j784s4-mcspi-mcan-clkstop/spi/clockactivity`
 - `/j784s4-mcspi-mcan-clkstop/mcan/psc-graceful`
 
 ## j784s4-mcspi-prog-doc-behav-test

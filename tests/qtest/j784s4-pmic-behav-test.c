@@ -86,6 +86,12 @@
 #define ESM_SOC_DELAY1  0x99
 #define ESM_SOC_DELAY2  0x9a
 #define ESM_SOC_MODE    0x9b
+#define ESM_SOC_HMAX    0x9c
+#define ESM_SOC_HMIN    0x9d
+#define ESM_SOC_LMAX    0x9e
+#define ESM_SOC_LMIN    0x9f
+#define ESM_SOC_ERR_CNT 0xa0
+#define ESM_SOC_PIN_INT 0x01
 #define RTC_CTRL_2      0xc3
 #define SCRATCH_PAD_REG_2 0xca
 #define WD_THR_CFG      0x09            /* page 4 */
@@ -109,6 +115,16 @@
 #define R_L3    0x40
 #define R_L4    0x80
 #define R_ALL   0xff
+
+/* ESM0 (MAIN_ESM0, TRM SPRUJ52E 12.10.2; sheet 115), 125 MHz: 8 ns a clock */
+#define ESM0            0x00700000ULL
+#define ESM_PIN_CTRL    0x40
+#define ESM_PIN_STS     0x44
+#define ESM_PIN_CNTR_PRE 0x4c
+#define ESM_PWMH_PRE    0x54
+#define ESM_PWML_PRE    0x5c
+#define ESM_G0_RAW      0x400
+#define ESM_G0_PIN_EN_SET 0x414
 
 #define US      ((int64_t)1000)
 #define MS      (1000 * US)
@@ -522,6 +538,65 @@ static void test_recov_cnt_threshold(void)
     qtest_quit(qts);
 }
 
+/*
+ * ESM0's error pin in PWM mode watched by PMIC-A's ESM_SoC in PWM mode, on
+ * the EVM's wiring (SOC_SAFETY_ERRORn -> nERR_SoC, SLVUCI2A Table 2-5).
+ * TRM SPRUJ52E 12.10.2.3.4: "an external monitoring device (e.g. a PMIC)
+ * that is watching for a toggling signal will see an error" when the pin
+ * stops toggling; SLVSEA7B 8.3.12.1.2: pulses inside HMIN..HMAX and
+ * LMIN..LMAX are good (the counter stays 0), a pin held past HMAX or LMAX is
+ * a bad event (+2) each time, ESM_SOC_PIN_INT above ESM_SOC_ERR_CNT_TH.
+ * ESM0: 1 ms high, 1 ms low (125000 clocks each); the PMIC: 0.99 ms to
+ * 3.0 ms both ways, threshold 5, delay-1 and delay-2 the longest (522 ms),
+ * so no ESM_SoC reset has started at the end (nRSTOUT_SOC intercepted).
+ * The PMIC's input is driven only by the SoC's pin here.
+ */
+static void test_esm0_pwm_to_pmic(void)
+{
+    QTestState *qts = start();
+    uint32_t pin;
+
+    qtest_irq_intercept_out_named(qts, PMIC_PATH, "nrstout-soc");
+    wr(qts, INT_ESM, 0x3f);
+    wr(qts, ESM_SOC_DELAY1, 0xff);
+    wr(qts, ESM_SOC_DELAY2, 0xff);
+    wr(qts, ESM_SOC_HMAX, 199);                 /* 3.0 ms */
+    wr(qts, ESM_SOC_HMIN, 65);                  /* 0.99 ms */
+    wr(qts, ESM_SOC_LMAX, 199);
+    wr(qts, ESM_SOC_LMIN, 65);
+    wr(qts, ESM_SOC_MODE, 0xc0 | 5);            /* PWM, EN, TH = 5 */
+    wr(qts, MASK_ESM, 0x38);
+
+    qtest_writel(qts, ESM0 + ESM_PWMH_PRE, 125000);
+    qtest_writel(qts, ESM0 + ESM_PWML_PRE, 125000);
+    qtest_writel(qts, ESM0 + ESM_PIN_CNTR_PRE, 125000);
+    qtest_writel(qts, ESM0 + ESM_G0_PIN_EN_SET, 1u << 5);
+    g_assert_cmphex(qtest_readl(qts, ESM0 + ESM_PIN_STS), ==, 1);
+    wr(qts, ESM_SOC_START, 0x01);
+    qtest_writel(qts, ESM0 + ESM_PIN_CTRL, 0xf0);   /* PWM_EN 0xF */
+
+    /* the pin toggles every 1 ms; the PMIC counts no error */
+    qtest_clock_step(qts, 500 * US);
+    for (int k = 0; k < 20; k++) {
+        g_assert_cmphex(qtest_readl(qts, ESM0 + ESM_PIN_STS), ==,
+                        (k & 1) ? 0 : 1);
+        qtest_clock_step(qts, 1 * MS);
+    }
+    g_assert_cmphex(rd(qts, ESM_SOC_ERR_CNT), ==, 0);
+    g_assert_cmphex(rd(qts, INT_ESM) & 0x07, ==, 0);
+
+    /* an error: ESM0's pin stops toggling, the PMIC sees it */
+    pin = qtest_readl(qts, ESM0 + ESM_PIN_STS);
+    qtest_writel(qts, ESM0 + ESM_G0_RAW, 1u << 5);
+    qtest_clock_step(qts, 20 * MS);
+    g_assert_cmphex(qtest_readl(qts, ESM0 + ESM_PIN_STS), ==, pin);
+    g_assert_cmpuint(rd(qts, ESM_SOC_ERR_CNT), >, 5);
+    g_assert_cmphex(rd(qts, INT_ESM) & ESM_SOC_PIN_INT, ==, ESM_SOC_PIN_INT);
+    /* still in delay-1: no reset yet (ESM_SOC_RST_INT clear) */
+    g_assert_cmphex(rd(qts, INT_ESM) & ESM_SOC_RST_INT, ==, 0);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -533,5 +608,6 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-pmic/to-standby-timing", test_to_standby_timing);
     qtest_add_func("/j784s4-pmic/recov-cnt-threshold",
                    test_recov_cnt_threshold);
+    qtest_add_func("/j784s4-pmic/esm0-pwm-to-pmic", test_esm0_pwm_to_pmic);
     return g_test_run();
 }

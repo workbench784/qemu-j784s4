@@ -79,6 +79,13 @@ typedef struct TIK3PsilPacket {
      */
     bool tr_mode;
     bool eop;
+    /*
+     * @drop: the source asserted the PSI-L drop signal with a data phase
+     * of this packet (rstrm_drop, TRM 10.2.3.2.4.1): a packet-mode rchan
+     * discards the whole packet and recycles its free descriptors, with
+     * no notification to the host.
+     */
+    bool drop;
 } TIK3PsilPacket;
 
 /* What ti_k3_udmap_psil_send() did with a packet. */
@@ -191,6 +198,23 @@ TIK3PsilStatus ti_k3_udmap_psil_send_tr(TIK3UdmapState *s,
                                         const uint8_t *data, uint32_t len,
                                         uint32_t *taken, bool eop, bool eol);
 /*
+ * An end of line from source thread @src_thread to its packet-mode rchan
+ * (STATIC_TR_Z EOL, Table 10-168): TRM Table 10-92 "EOL Asserted
+ * Prematurely", an error on a packet channel; TI_K3_PSIL_DROPPED: the
+ * open packet is flushed; TI_K3_PSIL_NO_DESC: it waits for ops->space.
+ */
+TIK3PsilStatus ti_k3_udmap_psil_eol(TIK3UdmapState *s, uint32_t src_thread);
+/*
+ * As ti_k3_udmap_psil_send_tr(), @drop: the source asserts the PSI-L drop
+ * signal with this data phase (TRM 10.2.3.2.5.4.2): the rchan throws the
+ * packet away up to its EOP and ends its TRs with an aborted response.
+ */
+TIK3PsilStatus ti_k3_udmap_psil_send_tr_drop(TIK3UdmapState *s,
+                                             uint32_t src_thread,
+                                             const uint8_t *data,
+                                             uint32_t len, uint32_t *taken,
+                                             bool eop, bool eol, bool drop);
+/*
  * What the rchan paired with source thread @src_thread takes: 1 TR-mode
  * data (a type 10/11 channel, ti_k3_udmap_psil_send_tr()), 0 packets
  * (ti_k3_udmap_psil_send()), -1 no rchan is paired with it.
@@ -210,16 +234,21 @@ void ti_k3_udmap_psil_kick(TIK3UdmapState *s, uint32_t dst_thread);
  * A UTC (TRM 10.1.1.8, 10.1.3.21) on PSI-L: its channels' destination
  * threads @first .. @first + @count - 1 take whole TR records (64 bytes)
  * from the UDMAP's external channels (echans): echan k sends to thread
- * (GCFG UTC_CTRL UTC_CHAN_START | TI_K3_PSIL_DST_THREAD) + k. @tr: true
- * if the TR was taken (it is copied); false: not now, the echan holds it
- * until ti_k3_udmap_utc_kick(). Every TR taken is answered, in order per
- * channel, by one ti_k3_udmap_utc_response() naming the same thread.
- * Done at realize; false if the table is full.
+ * (GCFG UTC_CTRL UTC_CHAN_START | TI_K3_PSIL_DST_THREAD) + k. @tr returns
+ * TI_K3_UTC_TR_TAKEN if the TR was taken (it is copied; every TR taken is
+ * answered, in order per channel, by one ti_k3_udmap_utc_response()
+ * naming the same thread), TI_K3_UTC_TR_HELD for not now (the echan holds
+ * it until ti_k3_udmap_utc_kick()), or a nonzero response status byte:
+ * the TR is refused at submission and that is its immediate Transfer
+ * Response (TRM 10.4.3.1.3.2). Done at realize; false if the table is
+ * full.
  */
+#define TI_K3_UTC_TR_TAKEN      0
+#define TI_K3_UTC_TR_HELD       (-1)
 bool ti_k3_udmap_utc_register(TIK3UdmapState *s, uint32_t first,
                               uint32_t count,
-                              bool (*tr)(void *opaque, uint32_t thread,
-                                         const uint8_t *tr),
+                              int (*tr)(void *opaque, uint32_t thread,
+                                        const uint8_t *tr),
                               void *opaque);
 /* The Transfer Response (status byte: type 3:0, info 7:4; 0 complete). */
 void ti_k3_udmap_utc_response(TIK3UdmapState *s, uint32_t thread,

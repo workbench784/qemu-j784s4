@@ -472,6 +472,13 @@ typedef struct TIDmscClkMap {
     uint64_t main_ref1_hz;
     uint64_t mcu_ref1_hz;
     /*
+     * HFOSC1, the second crystal oscillator: its control register in
+     * the WKUP CTRL_MMR (0: none; PD_C bit 7, BP_C bit 4). With it, a
+     * main_ref1_hz of 0 means MAIN select 1 is HFOSC1 at the board's
+     * "hfosc1-hz" (ti_dmsc_hfosc1_rate()).
+     */
+    uint32_t hfosc1_ctrl;
+    /*
      * xref_shift not 0: MAIN PLL xref_pll has a second reference mux after
      * its select, at bit xref_shift of the same register; set, the PLL
      * takes a board clock whatever CLK_SEL says, at the rate of the mux

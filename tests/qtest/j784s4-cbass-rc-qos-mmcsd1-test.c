@@ -1,6 +1,6 @@
 /*
  * QTest: CBASS_RC0's QoS maps of MMCSD1 (IEMMCSD4SS_MAIN_0, the SD slot)
- * acting on its DMA (hw/arm/ti-j784s4.c j784s4_mmcsd1_translate(); TRM
+ * acting on its DMA (hw/arm/ti-j784s4.c j784s4_mmcsd_translate(); TRM
  * SPRUJ52E 3.2.1, 8.3.2, Table 5-85; workbook sheet 22 region
  * CBASS_RC_QOS). A card read (CMD18, ADMA2) writes the block to memory
  * through EMMCSDSS_WR_MAP0 and fetches its descriptor through

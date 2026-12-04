@@ -303,7 +303,11 @@ static void test_disable(void)
     qtest_quit(qts);
 }
 
-/* 10-bit target addresses: none on QEMU's bus, so NACK */
+/*
+ * A 10-bit target address with no 10-bit target on the bus: the first
+ * byte 11110100 (bus address 0x7A) is NACKed. The 10-bit transfers
+ * themselves: j784s4-i2c-target-test /ten-bit-write, /ten-bit-read.
+ */
 static void test_ten_bit(void)
 {
     QTestState *qts = init();

@@ -218,6 +218,37 @@ static void test_smart_idle(void)
 }
 
 /*
+ * CLOCKACTIVITY and AUTOIDLE (SYSCONFIG 9:8 and 0): local power
+ * management of clock activity is not supported on this device (TRM
+ * 12.1.5.1.2), so in smart-idle the acknowledge still waits for every
+ * pending activity whatever CLOCKACTIVITY says (3: both clocks kept),
+ * and AUTOIDLE 0 changes nothing either; both fields read back as
+ * written.
+ */
+static void test_clockactivity(void)
+{
+    QTestState *q = spi_start(SYSC_SMART, I_TXE0, 0, NULL);
+    uint32_t sysc = (SYSC_SMART & ~1u) | (3u << 8);
+
+    spi_wr(q, 0, SYSCONFIG, sysc);
+    g_assert_cmphex(spi_rd(q, 0, SYSCONFIG), ==, sysc);
+    lpsc_go(q, LPSC_MCSPI0_3, DISABLE);
+    g_assert_cmphex(lpsc_state(q, LPSC_MCSPI0_3), ==, ENABLE);
+    g_assert_cmphex(ptstat(q), ==, 1u << PD_MCANSS);
+    qtest_clock_step(q, 1000 * 1000);
+    g_assert_cmphex(lpsc_state(q, LPSC_MCSPI0_3), ==, ENABLE);
+    spi_wr(q, 0, SYSCONFIG, (SYSC_SMART & ~1u) | (1u << 8));
+    g_assert_cmphex(lpsc_state(q, LPSC_MCSPI0_3), ==, ENABLE);
+    spi_wr(q, 0, SYSCONFIG, SYSC_SMART | (2u << 8));
+    g_assert_cmphex(lpsc_state(q, LPSC_MCSPI0_3), ==, ENABLE);
+    spi_wr(q, 0, CHCTRL0, 0);
+    spi_wr(q, 0, IRQSTATUS, I_TXE0);
+    g_assert_cmphex(lpsc_state(q, LPSC_MCSPI0_3), ==, DISABLE);
+    g_assert_cmphex(ptstat(q), ==, 0);
+    qtest_quit(q);
+}
+
+/*
  * HL_SYSCONFIG.IDLEMODE: it gates the acknowledge as SIDLEMODE
  * does, and both must allow it. SYSCONFIG force-idle with HL no-idle:
  * held; HL smart-idle: held while the enabled interrupt is pending, the
@@ -343,6 +374,8 @@ int main(int argc, char **argv)
                    test_smart_idle);
     qtest_add_func("/j784s4-mcspi-mcan-clkstop/spi/hl-idlemode",
                    test_hl_idlemode);
+    qtest_add_func("/j784s4-mcspi-mcan-clkstop/spi/clockactivity",
+                   test_clockactivity);
     qtest_add_func("/j784s4-mcspi-mcan-clkstop/mcan/psc-graceful",
                    test_mcan_psc);
     return g_test_run();

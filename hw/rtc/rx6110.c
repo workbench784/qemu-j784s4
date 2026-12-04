@@ -23,10 +23,29 @@
  * time registers written in a transfer set the clock at its end (or when
  * STOP goes 1 -> 0). With STOP 1 the time is frozen in the registers.
  * FLAG (0x1E) bits VLF, AF, TF, UF are cleared by writing 0, never set by
- * writing 1. Alarm (0x18-0x1A), timer (0x1B/0x1C), EXT (0x1D), CTRL, the
- * user RAM 0x20-0x2F, RES1-RES3 and IRQ (0x32) are stored only: no alarm,
- * timer or update interrupt is generated (enabling them is LOG_UNIMP), and
- * no IRQ line is wired.
+ * writing 1. The user RAM 0x20-0x2F, RES1-RES3, IRQ (0x32) and EXT.FSEL
+ * (no FOUT pin) are stored only.
+ *
+ * Interrupts, as the Epson RX-series parts with this register block
+ * (RX8130 in hw/rtc/rx8130.c, bit names from Linux's rtc-rx6110.c):
+ *   alarm   ALMIN/ALHOUR/ALWDAY (0x18-0x1A), bit 7 AE = not compared,
+ *           EXT.WADA 0 week (one-hot, several days allowed), 1 day of
+ *           month; compared at each minute carry, a match sets FLAG.AF;
+ *           /IRQ is low while AF and CTRL.AIE.
+ *   timer   12-bit preset TCOUNT0 + TCOUNT1[3:0], source EXT.TSEL 0-4
+ *           (4096 Hz, 64 Hz, 1 Hz, 1/60 Hz, 1/3600 Hz); EXT.TE 0 -> 1
+ *           starts it; at zero FLAG.TF is set and the preset reloaded;
+ *           with CTRL.TIE /IRQ pulses low (122 us at 4096 Hz, else
+ *           7.57 ms) or until TF/TIE is written 0. CTRL.TSTP (TBKE 0) or
+ *           TBKE+TBKON (backup only: never here) pause it, as does STOP for
+ *           the 64 Hz and slower sources; a resume starts a whole period.
+ *   update  each second (EXT.USEL 0) or minute (1) carry sets FLAG.UF,
+ *           whether or not CTRL.UIE; with UIE /IRQ pulses low 7.57 ms.
+ * The flags are brought up to date at each transfer's start and, while
+ * AIE or UIE is set, by a once-a-second tick. GPIO output "nirq" is the
+ * /IRQ pin level (1 released, 0 low; open drain, not wired on the board).
+ */
+/* HW-VERIFY(board): the RX6110's alarm, fixed-cycle timer and time-update interrupts behave as the RX8130's (ETM50E): AE bit 7 masks, WADA week/day, TSEL 0-4 = 4096/64/1/(1/60)/(1/3600) Hz, a 12-bit counter whose preset reads back, TF/UF /IRQ pulses of 122 us/7.57 ms, AF held; TI: not a TI part; the RX6110SA application manual was not read, the register and bit names are from TI Linux 6.12.57 rtc-rx6110.c; check: against Epson's RX6110SA application manual (alarm, fixed-cycle timer, time update interrupt sections), or on a TDA4VP88 board: set ALMIN to the next minute with AIE and read FLAG.AF and the /IRQ pin; TCOUNT0 5, TSEL 2, TE 1: TF after 5 s
  *
  * Backup cell (e.g. a BR-1225): property battery-ok. On (default): at
  * the first power-up VLF is 0 and the clock runs at QEMU's RTC time, as
@@ -39,33 +58,52 @@
 #include "qemu/osdep.h"
 #include "qemu/log.h"
 #include "qemu/bcd.h"
+#include "qemu/cutils.h"
+#include "qemu/timer.h"
+#include "hw/core/irq.h"
 #include "hw/i2c/i2c.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/rtc/rx6110.h"
 #include "migration/vmstate.h"
 #include "system/rtc.h"
+#include "system/system.h"
 #include "qom/object.h"
 
 #define RX6110_NREGS        0x80
 #define R_SEC               0x10
 #define R_WEEK              0x13
 #define R_YEAR              0x16
+#define R_ALMIN             0x18
+#define R_ALHOUR            0x19
+#define R_ALWD              0x1a
+#define R_TC0               0x1b
+#define R_TC1               0x1c
 #define R_EXT               0x1d
 #define R_FLAG              0x1e
 #define R_CTRL              0x1f
 
+#define AL_AE               BIT(7)
+#define EXT_TSEL            0x07
+#define EXT_WADA            BIT(3)
 #define EXT_TE              BIT(4)
+#define EXT_USEL            BIT(5)
 #define FLAG_VLF            BIT(1)
 #define FLAG_AF             BIT(3)
 #define FLAG_TF             BIT(4)
 #define FLAG_UF             BIT(5)
 #define FLAG_MASK           (FLAG_VLF | FLAG_AF | FLAG_TF | FLAG_UF)
+#define CTRL_TBKE           BIT(0)
+#define CTRL_TBKON          BIT(1)
+#define CTRL_TSTP           BIT(2)
 #define CTRL_AIE            BIT(3)
 #define CTRL_TIE            BIT(4)
 #define CTRL_UIE            BIT(5)
 #define CTRL_STOP           BIT(6)
 
 #define RX6110_TIME_REGS    (R_YEAR - R_SEC + 1)
+#define TRTN_NS             7570000     /* /IRQ pulse, update and timer */
+#define TRTN_FAST_NS        122000      /* timer at 4096 Hz */
+#define ALARM_CATCH_UP_MIN  (7 * 24 * 60)
 
 OBJECT_DECLARE_SIMPLE_TYPE(RX6110State, RX6110)
 
@@ -80,6 +118,15 @@ struct RX6110State {
     int64_t offset;         /* seconds against rtc_clock */
     uint8_t wday_offset;
     bool battery_ok;        /* property */
+    qemu_irq nirq;
+    QEMUTimer *tick;        /* evaluates alarm/update while AIE or UIE */
+    QEMUTimer *tc_timer;    /* fixed-cycle timer reaches zero */
+    QEMUTimer *tf_release;
+    QEMUTimer *uf_release;
+    int64_t last_eval;      /* chip seconds of the last evaluation */
+    bool tc_on;
+    bool tf_irq;
+    bool uf_irq;
 };
 
 static const uint8_t rx6110_time_mask[RX6110_TIME_REGS] = {
@@ -89,6 +136,177 @@ static const uint8_t rx6110_time_mask[RX6110_TIME_REGS] = {
 static bool rx6110_running(RX6110State *s)
 {
     return !(s->regs[R_CTRL] & CTRL_STOP);
+}
+
+/* The chip's time in seconds since 1970 (its calendar, GMT) */
+static int64_t rx6110_secs(RX6110State *s)
+{
+    struct tm tm;
+
+    qemu_get_timedate(&tm, s->offset);
+    return mktimegm(&tm);
+}
+
+static void rx6110_update_irq(RX6110State *s)
+{
+    uint8_t c = s->regs[R_CTRL];
+    bool low = ((s->regs[R_FLAG] & FLAG_AF) && (c & CTRL_AIE)) ||
+               (s->tf_irq && (c & CTRL_TIE)) ||
+               (s->uf_irq && (c & CTRL_UIE));
+
+    qemu_set_irq(s->nirq, !low);
+}
+
+static bool rx6110_alarm_match(RX6110State *s, int64_t t)
+{
+    uint8_t almin = s->regs[R_ALMIN], alhour = s->regs[R_ALHOUR];
+    uint8_t alwd = s->regs[R_ALWD];
+    time_t tt = t;
+    struct tm tm;
+
+    gmtime_r(&tt, &tm);
+    if (!(almin & AL_AE) && (almin & 0x7f) != to_bcd(tm.tm_min)) {
+        return false;
+    }
+    if (!(alhour & AL_AE) && (alhour & 0x3f) != to_bcd(tm.tm_hour)) {
+        return false;
+    }
+    if (!(alwd & AL_AE)) {
+        if (s->regs[R_EXT] & EXT_WADA) {
+            return (alwd & 0x3f) == to_bcd(tm.tm_mday);
+        }
+        return alwd & 0x7f & (1 << ((tm.tm_wday + s->wday_offset) % 7));
+    }
+    return true;
+}
+
+/* Sees the second and minute carries since last_eval: UF and AF. */
+static void rx6110_catch_up(RX6110State *s)
+{
+    int64_t t, m0, m1;
+    bool minute;
+
+    if (!rx6110_running(s)) {
+        return;
+    }
+    t = rx6110_secs(s);
+    if (t <= s->last_eval) {
+        s->last_eval = t;
+        return;
+    }
+    m0 = s->last_eval / 60;
+    m1 = t / 60;
+    minute = m1 > m0;
+    if (minute && !(s->regs[R_FLAG] & FLAG_AF)) {
+        if (m1 - m0 > ALARM_CATCH_UP_MIN) {
+            m0 = m1 - ALARM_CATCH_UP_MIN;
+        }
+        for (int64_t m = m0 + 1; m <= m1; m++) {
+            if (rx6110_alarm_match(s, m * 60)) {
+                s->regs[R_FLAG] |= FLAG_AF;
+                break;
+            }
+        }
+    }
+    if (minute || !(s->regs[R_EXT] & EXT_USEL)) {
+        s->regs[R_FLAG] |= FLAG_UF;
+        if (s->regs[R_CTRL] & CTRL_UIE) {
+            s->uf_irq = true;
+            timer_mod_ns(s->uf_release,
+                         qemu_clock_get_ns(rtc_clock) + TRTN_NS);
+        }
+    }
+    s->last_eval = t;
+    rx6110_update_irq(s);
+}
+
+static void rx6110_arm_tick(RX6110State *s)
+{
+    if ((s->regs[R_CTRL] & (CTRL_AIE | CTRL_UIE)) && rx6110_running(s)) {
+        if (!timer_pending(s->tick)) {
+            timer_mod_ns(s->tick, qemu_clock_get_ns(rtc_clock) +
+                         NANOSECONDS_PER_SECOND);
+        }
+    } else {
+        timer_del(s->tick);
+    }
+}
+
+static void rx6110_tick_cb(void *opaque)
+{
+    RX6110State *s = opaque;
+
+    rx6110_catch_up(s);
+    rx6110_arm_tick(s);
+}
+
+/* One whole period of the fixed-cycle timer in ns; 0: it does not count */
+static int64_t rx6110_tc_cycle(RX6110State *s)
+{
+    static const uint64_t hz_num[5] = { 1, 1, 1, 60, 3600 };
+    static const uint64_t hz_den[5] = { 4096, 64, 1, 1, 1 };
+    uint8_t ext = s->regs[R_EXT], c = s->regs[R_CTRL];
+    unsigned tsel = ext & EXT_TSEL;
+    uint32_t preset = s->regs[R_TC0] | ((s->regs[R_TC1] & 0x0f) << 8);
+
+    if (!(ext & EXT_TE) || tsel > 4 || !preset) {
+        return 0;
+    }
+    if ((c & CTRL_TBKE) ? (c & CTRL_TBKON) : (c & CTRL_TSTP)) {
+        return 0;
+    }
+    if ((c & CTRL_STOP) && tsel != 0) {
+        return 0;
+    }
+    return muldiv64(preset, NANOSECONDS_PER_SECOND * hz_num[tsel],
+                    hz_den[tsel]);
+}
+
+/* (Re)starts the fixed-cycle timer from a whole period, or stops it */
+static void rx6110_tc_restart(RX6110State *s)
+{
+    int64_t cycle = rx6110_tc_cycle(s);
+
+    s->tc_on = cycle != 0;
+    if (cycle) {
+        timer_mod_ns(s->tc_timer, qemu_clock_get_ns(rtc_clock) + cycle);
+    } else {
+        timer_del(s->tc_timer);
+    }
+}
+
+static void rx6110_tc_cb(void *opaque)
+{
+    RX6110State *s = opaque;
+    int64_t cycle = rx6110_tc_cycle(s);
+    int64_t now = qemu_clock_get_ns(rtc_clock);
+
+    s->regs[R_FLAG] |= FLAG_TF;
+    if (s->regs[R_CTRL] & CTRL_TIE) {
+        s->tf_irq = true;
+        timer_mod_ns(s->tf_release, now + ((s->regs[R_EXT] & EXT_TSEL) ?
+                                           TRTN_NS : TRTN_FAST_NS));
+    }
+    if (cycle) {
+        timer_mod_ns(s->tc_timer, now + cycle);     /* preset reloaded */
+    }
+    rx6110_update_irq(s);
+}
+
+static void rx6110_tf_release(void *opaque)
+{
+    RX6110State *s = opaque;
+
+    s->tf_irq = false;
+    rx6110_update_irq(s);
+}
+
+static void rx6110_uf_release(void *opaque)
+{
+    RX6110State *s = opaque;
+
+    s->uf_irq = false;
+    rx6110_update_irq(s);
 }
 
 /* Copies the counting clock into SEC..YEAR. */
@@ -133,6 +351,7 @@ static void rx6110_set_offset(RX6110State *s)
     qemu_get_timedate(&now, s->offset);
     s->wday_offset = (wday - now.tm_wday + 7) % 7;
     s->time_dirty = false;
+    s->last_eval = rx6110_secs(s);      /* no carry across a new time */
 }
 
 static void rx6110_write(RX6110State *s, uint8_t reg, uint8_t val)
@@ -148,13 +367,21 @@ static void rx6110_write(RX6110State *s, uint8_t reg, uint8_t val)
     case R_FLAG:
         /* write 0 to clear, 1 keeps */
         s->regs[reg] = old & val & FLAG_MASK;
+        if (!(val & FLAG_TF)) {
+            s->tf_irq = false;
+        }
+        if (!(val & FLAG_UF)) {
+            s->uf_irq = false;
+        }
+        rx6110_update_irq(s);
         break;
     case R_CTRL:
         s->regs[reg] = val;
-        if ((val & (CTRL_AIE | CTRL_TIE | CTRL_UIE)) &
-            ~(old & (CTRL_AIE | CTRL_TIE | CTRL_UIE))) {
-            qemu_log_mask(LOG_UNIMP, "rx6110: alarm, timer and update "
-                          "interrupts are not modelled (CTRL 0x%02x)\n", val);
+        if (!(val & CTRL_TIE)) {
+            s->tf_irq = false;
+        }
+        if (!(val & CTRL_UIE)) {
+            s->uf_irq = false;
         }
         if ((old & CTRL_STOP) && !(val & CTRL_STOP)) {
             /* restarts from the registers, written or not */
@@ -165,13 +392,22 @@ static void rx6110_write(RX6110State *s, uint8_t reg, uint8_t val)
             }
             rx6110_latch_time(s);
         }
+        if ((rx6110_tc_cycle(s) != 0) != s->tc_on) {
+            rx6110_tc_restart(s);
+        }
+        rx6110_arm_tick(s);
+        rx6110_update_irq(s);
         break;
     case R_EXT:
         s->regs[reg] = val;
-        if ((val & EXT_TE) && !(old & EXT_TE)) {
-            qemu_log_mask(LOG_UNIMP, "rx6110: the fixed-cycle timer is not "
-                          "modelled\n");
+        if (!(val & EXT_TE)) {
+            s->tf_irq = false;
         }
+        if (((old ^ val) & (EXT_TE | EXT_TSEL)) ||
+            (rx6110_tc_cycle(s) != 0) != s->tc_on) {
+            rx6110_tc_restart(s);
+        }
+        rx6110_update_irq(s);
         break;
     default:
         s->regs[reg] = val;
@@ -189,6 +425,7 @@ static int rx6110_event(I2CSlave *i2c, enum i2c_event event)
         /* fall through */
     case I2C_START_RECV:
         if (rx6110_running(s) && !s->time_dirty) {
+            rx6110_catch_up(s);
             rx6110_latch_time(s);
         }
         break;
@@ -252,13 +489,33 @@ static void rx6110_reset_hold(Object *obj, ResetType type)
         s->regs[R_WEEK] = 1 << tm.tm_wday;
         rx6110_set_offset(s);
     }
+    s->tf_irq = false;
+    s->uf_irq = false;
+    s->tc_on = false;
+    timer_del(s->tick);
+    timer_del(s->tc_timer);
+    timer_del(s->tf_release);
+    timer_del(s->uf_release);
+    s->last_eval = rx6110_secs(s);
     rx6110_latch_time(s);
+    rx6110_update_irq(s);
+}
+
+static void rx6110_realize(DeviceState *dev, Error **errp)
+{
+    RX6110State *s = RX6110(dev);
+
+    qdev_init_gpio_out_named(dev, &s->nirq, "nirq", 1);
+    s->tick = timer_new_ns(rtc_clock, rx6110_tick_cb, s);
+    s->tc_timer = timer_new_ns(rtc_clock, rx6110_tc_cb, s);
+    s->tf_release = timer_new_ns(rtc_clock, rx6110_tf_release, s);
+    s->uf_release = timer_new_ns(rtc_clock, rx6110_uf_release, s);
 }
 
 static const VMStateDescription vmstate_rx6110 = {
     .name = TYPE_RX6110,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_I2C_SLAVE(parent_obj, RX6110State),
         VMSTATE_UINT8_ARRAY(regs, RX6110State, RX6110_NREGS),
@@ -268,6 +525,14 @@ static const VMStateDescription vmstate_rx6110 = {
         VMSTATE_BOOL(powered, RX6110State),
         VMSTATE_INT64(offset, RX6110State),
         VMSTATE_UINT8(wday_offset, RX6110State),
+        VMSTATE_TIMER_PTR(tick, RX6110State),
+        VMSTATE_TIMER_PTR(tc_timer, RX6110State),
+        VMSTATE_TIMER_PTR(tf_release, RX6110State),
+        VMSTATE_TIMER_PTR(uf_release, RX6110State),
+        VMSTATE_INT64(last_eval, RX6110State),
+        VMSTATE_BOOL(tc_on, RX6110State),
+        VMSTATE_BOOL(tf_irq, RX6110State),
+        VMSTATE_BOOL(uf_irq, RX6110State),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -283,6 +548,7 @@ static void rx6110_class_init(ObjectClass *klass, const void *data)
     ResettableClass *rc = RESETTABLE_CLASS(klass);
 
     k->event = rx6110_event;
+    dc->realize = rx6110_realize;
     k->recv = rx6110_recv;
     k->send = rx6110_send;
     rc->phases.hold = rx6110_reset_hold;

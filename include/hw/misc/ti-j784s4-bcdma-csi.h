@@ -107,7 +107,8 @@ typedef struct TIBcdmaTxChan {
  * ti_bcdma_csi_frame()): the descriptor it holds between packets (@busy:
  * read from the forward ring, not yet completed; a TR marked EOP ended a
  * packet before the descriptor's last TR), its TR count, record size,
- * the next TR to run and its reload count and index (TRM Table 10-42).
+ * the next TR to run and its reload count and index (TRM Table 10-42),
+ * and the trigger events pending (global trigger 0, global 1, local).
  */
 typedef struct TIBcdmaRxChan {
     bool busy;
@@ -117,6 +118,7 @@ typedef struct TIBcdmaRxChan {
     uint32_t tr_idx;
     uint32_t reload;
     uint32_t reload_idx;
+    uint32_t trig_cnt[3];
 } TIBcdmaRxChan;
 
 typedef struct TIBcdmaRegion {
@@ -214,17 +216,20 @@ int ti_bcdma_csi_event_slot(uint32_t index, bool *rx, uint32_t *ch);
 void ti_bcdma_csi_set_event(TIJ784S4BcdmaCsiState *s, int slot,
                             uint32_t gevt);
 
+/* Fills @buf with @n bytes of a frame's packet from its byte @off on */
+typedef void TIBcdmaCsiFill(void *opaque, uint8_t *buf, size_t n,
+                            uint64_t off);
+
 /*
- * One frame of the test pattern from PSI-L thread @thread (frame number
- * @frame) into the rchan paired with it, as one PSI-L packet of @lines
- * lines of @line_bytes bytes (an EOL after each line, the EOP after the
- * last), each 32-bit group of the YUV422 data in the byte order @order
- * (the CSI_RX_IF shim's DMACNTX_j YUV422_MODE_CFG, 3: as received): false
- * if no rchan is paired, enabled, peer-enabled and given a descriptor.
+ * One frame from PSI-L thread @thread into the rchan paired with it, as
+ * one PSI-L packet of @lines lines of @line_bytes bytes (an EOL after
+ * each line, the EOP after the last), the bytes as @fill(@opaque, ...)
+ * gives them (the CSI_RX_IF shim's stored data, csi2rx_fill()): false if
+ * no rchan is paired, enabled, peer-enabled and given a descriptor.
  */
 bool ti_bcdma_csi_frame(TIJ784S4BcdmaCsiState *s, uint32_t thread,
-                        uint32_t frame, uint32_t lines,
-                        uint32_t line_bytes, unsigned order);
+                        uint32_t lines, uint32_t line_bytes,
+                        TIBcdmaCsiFill *fill, void *opaque);
 
 /*
  * PSI-L pair / unpair rchan @ch with source thread @src (its

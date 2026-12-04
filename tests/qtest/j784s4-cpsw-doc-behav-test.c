@@ -70,6 +70,7 @@
 #define NU_CONTROL      0x004
 #define   NU_VLAN_AWARE         (1u << 1)
 #define   NU_P0_ENABLE          (1u << 2)
+#define   NU_P0_RX_PAD          (1u << 14)
 #define   NU_P0_TX_CRC_REMOVE   (1u << 13)
 #define   NU_EST_ENABLE         (1u << 18)
 #define NU_STAT_PORT_EN 0x014
@@ -344,7 +345,8 @@ static bool h_up(H *h, int nfdq)
     h->qts = qtest_init(cmd);
     close(sv[1]);
 
-    wr(h, CPSW1 + NU + NU_CONTROL, NU_P0_ENABLE | NU_P0_TX_CRC_REMOVE);
+    wr(h, CPSW1 + NU + NU_CONTROL, NU_P0_ENABLE | NU_P0_RX_PAD |
+        NU_P0_TX_CRC_REMOVE);
     wr(h, CPSW1 + NU + NU_STAT_PORT_EN, 0x3);
     wr(h, CPSW1 + P1 + PN_MAC_CONTROL, MAC_UP);
     wr(h, CPSW1 + ALE + ALE_CONTROL, ALE_CLEAR_TABLE);
@@ -730,7 +732,7 @@ static int ale_find(H *h, const uint8_t *m)
 static void vlan_up(H *h, unsigned untag)
 {
     wr(h, CPSW1 + NU + NU_CONTROL,
-       NU_P0_ENABLE | NU_P0_TX_CRC_REMOVE | NU_VLAN_AWARE);
+       NU_P0_ENABLE | NU_P0_RX_PAD | NU_P0_TX_CRC_REMOVE | NU_VLAN_AWARE);
     wr(h, CPSW1 + ALE + ALE_CONTROL, ALE_ENABLE | ALE_VLAN_AWARE);
     ale_vlan(h, 0, 100, 0x3, untag);
     wr(h, CPSW1 + P0 + PN_PORT_VLAN, (3u << 13) | 100);
@@ -1549,7 +1551,7 @@ static void test_est_ts(void)
     wr(&h, CPSW1 + FETCH(1, 1), 0xff);
     wr(&h, CPSW1 + P1 + PN_CONTROL, PN_EST_PORT_EN);
     wr(&h, CPSW1 + NU + NU_CONTROL,
-       NU_P0_ENABLE | NU_P0_TX_CRC_REMOVE | NU_EST_ENABLE);
+       NU_P0_ENABLE | NU_P0_RX_PAD | NU_P0_TX_CRC_REMOVE | NU_EST_ENABLE);
     wr(&h, CPSW1 + P0 + PN_CONTROL, P0_RX_REMAP_VLAN);
     wr(&h, CPSW1 + P1 + PN_TX_PRI_MAP, 0x76543210);
     est_events(&h, ev1, dom, 8);
@@ -1660,7 +1662,8 @@ static void est_up(H *h, uint32_t pn_control, uint32_t nu_extra)
     wr(h, CPSW1 + FETCH(1, 1), 0xff);
     wr(h, CPSW1 + P1 + PN_CONTROL, PN_EST_PORT_EN | pn_control);
     wr(h, CPSW1 + NU + NU_CONTROL,
-       NU_P0_ENABLE | NU_P0_TX_CRC_REMOVE | NU_EST_ENABLE | nu_extra);
+       NU_P0_ENABLE | NU_P0_RX_PAD | NU_P0_TX_CRC_REMOVE | NU_EST_ENABLE |
+       nu_extra);
     wr(h, CPSW1 + P0 + PN_CONTROL, P0_RX_REMAP_VLAN);
     wr(h, CPSW1 + P1 + PN_TX_PRI_MAP, 0x76543210);
 }
@@ -1808,7 +1811,8 @@ static void test_directed_untag(void)
           "the directed packet keeps its tag (%d bytes, type %04x)", n,
           n >= 14 ? lduw_be_p(b + 12) : 0);
     ale_vlan(&h, 0, 100, 0x3, 0x2);
-    wr(&h, CPSW1 + NU + NU_CONTROL, NU_P0_ENABLE | NU_P0_TX_CRC_REMOVE);
+    wr(&h, CPSW1 + NU + NU_CONTROL, NU_P0_ENABLE | NU_P0_RX_PAD |
+        NU_P0_TX_CRC_REMOVE);
     wr(&h, CPSW1 + ALE + ALE_CONTROL, ALE_ENABLE);
     host_send(&h, f, 64, 1);
     n = sock_recv(&h, b, sizeof(b));

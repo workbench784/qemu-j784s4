@@ -27,6 +27,7 @@
 #define CASCADE_EN          (1u << 8)
 #define MCU_ESM0_RAW1       (0x40800000ULL + 0x400 + 0x20)
 
+#define TIOCP_CFG           0x10
 #define IRQSTATUS_RAW       0x24
 #define IRQSTATUS           0x28
 #define TCLR                0x38
@@ -53,6 +54,8 @@
 #define PT                  (1u << 12)
 #define CAPT_MODE           (1u << 13)
 #define GPO_CFG             (1u << 14)
+#define EMUFREE             (1u << 1)
+#define IDLEMODE_SMART      (2u << 2)
 
 #define US                  1000
 #define TICK_NS(k)          (((k) * 1000000000ULL + 19199999) / 19200000)
@@ -311,6 +314,34 @@ static void test_pwm_toggle(void)
     qtest_quit(qts);
 }
 
+/*
+ * TCLR GPO_CFG is the pad direction (Tables 12-500, 12-502): 0 the timer
+ * drives its TIMER_IO pin (PWM), 1 the pin is a capture input and the
+ * timer no longer drives it; capture still sees the pin.
+ */
+static void test_gpocfg_dir(void)
+{
+    QTestState *qts = qtest_init(MACHINE_ARGS);
+    uint64_t b = TIMER(2);
+
+    qtest_irq_intercept_out_named(qts, "/machine/soc", "timer-io-out");
+    qtest_writel(qts, CTRL_MMR0 + TIMERIO_CTRL(0), 2);
+    wr(qts, b, TCLR, TRG(1) | PT | SCPWM);     /* stopped: SCPWM level */
+    g_assert_true(qtest_get_irq(qts, 0));
+    wr(qts, b, TCLR, TRG(1) | PT | SCPWM | GPO_CFG);
+    g_assert_false(qtest_get_irq(qts, 0));     /* an input: not driven */
+    wr(qts, b, TCLR, TRG(1) | PT | SCPWM);
+    g_assert_true(qtest_get_irq(qts, 0));      /* driven again */
+    /* another timer on the pin is not affected by TIMER2's GPO_CFG */
+    wr(qts, TIMER(3), TCLR, TRG(1) | PT | SCPWM);
+    wr(qts, b, TCLR, TRG(1) | PT | SCPWM | GPO_CFG);
+    qtest_writel(qts, CTRL_MMR0 + TIMERIO_CTRL(0), 3);
+    g_assert_true(qtest_get_irq(qts, 0));
+    qtest_writel(qts, CTRL_MMR0 + TIMERIO_CTRL(0), 2);
+    g_assert_false(qtest_get_irq(qts, 0));
+    qtest_quit(qts);
+}
+
 /* TRG cleared while running: modulation stops at the next overflow. */
 static void test_pwm_trg_stop(void)
 {
@@ -419,6 +450,76 @@ static void test_mcu_esm(void)
     qtest_quit(qts);
 }
 
+/*
+ * TRM 12.9.3.3.11: in emulation (the timer's suspend input high, a
+ * debugger halting the core) EMUFREE 0 freezes the prescaler and counter,
+ * no overflow comes, and both resume on exit; EMUFREE 1 runs on.
+ */
+static void suspend(QTestState *qts, int level)
+{
+    qtest_set_irq_in(qts, "/machine/soc/main_timer2", "suspend", 0, level);
+}
+
+static void test_emufree(void)
+{
+    QTestState *qts = qtest_init(MACHINE_ARGS);
+    uint64_t b = TIMER(2);
+    int64_t t0;
+
+    g_assert_cmphex(rd(qts, b, TIOCP_CFG), ==, IDLEMODE_SMART);
+    t0 = clock_now(qts);
+    wr(qts, b, TCLR, ST | AR);
+    step_to(qts, t0, TICK_NS(10));
+    g_assert_cmpuint(rd(qts, b, TCRR), ==, 10);
+
+    /* EMUFREE 0 (reset): frozen while suspended. */
+    suspend(qts, 1);
+    qtest_clock_step(qts, 10 * US);
+    g_assert_cmpuint(rd(qts, b, TCRR), ==, 10);
+    g_assert_cmphex(rd(qts, b, TCLR) & ST, ==, ST);
+
+    /* EMUFREE 1: runs on while suspended. */
+    t0 = clock_now(qts);
+    wr(qts, b, TIOCP_CFG, IDLEMODE_SMART | EMUFREE);
+    g_assert_cmphex(rd(qts, b, TIOCP_CFG), ==, IDLEMODE_SMART | EMUFREE);
+    step_to(qts, t0, TICK_NS(5));
+    g_assert_cmpuint(rd(qts, b, TCRR), ==, 15);
+
+    /* Back to EMUFREE 0: frozen again; resumes when the suspend ends. */
+    wr(qts, b, TIOCP_CFG, IDLEMODE_SMART);
+    qtest_clock_step(qts, 10 * US);
+    g_assert_cmpuint(rd(qts, b, TCRR), ==, 15);
+    t0 = clock_now(qts);
+    suspend(qts, 0);
+    step_to(qts, t0, TICK_NS(3));
+    g_assert_cmpuint(rd(qts, b, TCRR), ==, 18);
+
+    /* Frozen near overflow: no overflow until the suspend ends. */
+    suspend(qts, 1);
+    wr(qts, b, TLDR, 0x100);
+    wr(qts, b, TCRR, 0xffffffff - 2);
+    qtest_clock_step(qts, 10 * US);
+    g_assert_cmphex(rd(qts, b, IRQSTATUS_RAW), ==, 0);
+    g_assert_cmphex(rd(qts, b, TCRR), ==, 0xffffffff - 2);
+    t0 = clock_now(qts);
+    suspend(qts, 0);
+    step_to(qts, t0, TICK_NS(2) - 1);
+    g_assert_cmphex(rd(qts, b, IRQSTATUS_RAW), ==, 0);
+    step_to(qts, t0, TICK_NS(2));
+    g_assert_cmphex(rd(qts, b, IRQSTATUS_RAW), ==, IRQ_OVF);
+    step_to(qts, t0, TICK_NS(3));
+    g_assert_cmphex(rd(qts, b, TCRR), ==, 0x100);
+
+    /* EMUFREE 1: an overflow comes while suspended. */
+    wr(qts, b, IRQSTATUS, IRQ_OVF);
+    wr(qts, b, TIOCP_CFG, IDLEMODE_SMART | EMUFREE);
+    suspend(qts, 1);
+    wr(qts, b, TCRR, 0xffffffff - 2);
+    qtest_clock_step(qts, 1 * US);
+    g_assert_cmphex(rd(qts, b, IRQSTATUS_RAW), ==, IRQ_OVF);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -431,9 +532,11 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-dmtimer/func/capture", test_capture);
     qtest_add_func("/j784s4-dmtimer/func/pwm-toggle", test_pwm_toggle);
     qtest_add_func("/j784s4-dmtimer/func/pwm-trg-stop", test_pwm_trg_stop);
+    qtest_add_func("/j784s4-dmtimer/func/gpocfg-dir", test_gpocfg_dir);
     qtest_add_func("/j784s4-dmtimer/func/mcu-out-sel", test_mcu_out_sel);
     qtest_add_func("/j784s4-dmtimer/func/cascade", test_cascade);
     qtest_add_func("/j784s4-dmtimer/func/mcu-esm", test_mcu_esm);
+    qtest_add_func("/j784s4-dmtimer/func/emufree", test_emufree);
 
     return g_test_run();
 }

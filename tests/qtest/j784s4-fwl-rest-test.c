@@ -13,9 +13,14 @@
  *  - 2880, the 8 regions over MAIN R5FSS0's 512 KB MSRAM at
  *    4Fh:02000000 (sheet 226, pulsar0_mem_cbass_FW at 0x452D0000);
  *  - the last ring FIFO page of 4128;
+ *  - 2465 (DEBUGSS_WRAP0) and 2468 (DEBUGSS0 SYS), logging in
+ *    CBASS_DATADEBUG0_GLB (0x45B20800);
  *  - the exception loggers NAVSS0_UDMASS_DMSC_GLB (0x45B0B000),
  *    NAVSS0_VIRTSS_DMSC_GLB (0x45B0B800) and AM_PULSAR0_MEM_CBASS0_GLB
  *    (0x45B23000);
+ *  - DMPAC0's, 5984 (its ECC aggregator), 5985 (the DMPAC top registers
+ *    at 0x0F400000) and 6016 (the SL2, 4 regions), with their logger
+ *    DMPAC0_CFG_DMSC_GLB (0x45B0D000) (sheet 84);
  *  - TISCI FWL_SET / FWL_GET / FWL_CHANGE_OWNER on a 4128 channel and on
  *    6253 (MCU NAVSS INTR0), which TI's U-Boot R5 SPL removes.
  *
@@ -61,6 +66,9 @@
 #define GLB_UDMASS      0x45b0b000ULL   /* NAVSS0_UDMASS_DMSC_GLB */
 #define GLB_VIRTSS      0x45b0b800ULL   /* NAVSS0_VIRTSS_DMSC_GLB */
 #define GLB_PULSAR0     0x45b23000ULL   /* AM_PULSAR0_MEM_CBASS0_GLB */
+#define GLB_DATADEBUG   0x45b20800ULL   /* CBASS_DATADEBUG0_GLB */
+#define GLB_DMPAC_CFG   0x45b0d000ULL   /* DMPAC0_CFG_DMSC_GLB */
+#define GLB_DMPAC_SL2   0x45b0d400ULL   /* DMPAC0_SL2_DMSC_GLB */
 #define GLB_PID         0x00
 #define HEADER0         0x24
 #define HEADER1         0x28
@@ -109,6 +117,9 @@ static const Fw fws[] = {
     { 5150, 1 },        /* PVU0 SRC_TOG config */
     { 5151, 1 },        /* PVU0 CFG_TOG config */
     { 2880, 8 },        /* pulsar0_mem_cbass0 MSRAM_512K0 */
+    { 5984, 1 },        /* DMPAC0_ECC_AGGR */
+    { 5985, 1 },        /* DMPAC0 top registers */
+    { 6016, 4 },        /* DMPAC0 SL2 */
 };
 
 static void who(QTestState *qts, int privid, bool secure, bool user)
@@ -296,6 +307,7 @@ static void test_resets(void)
         { 5150, 0, 0x30f90000, 0x30f90fff, 0 },    /* PVU0 SRC_TOG */
         { 5151, 0, 0x30f91000, 0x30f91fff, 0 },    /* PVU0 CFG_TOG */
         { 2880, 0, 0x02000000, 0x0207ffff, 0x4f }, /* MSRAM_512K0 */
+        { 6016, 0, 0x00000000, 0x0001ffff, 0 },    /* DMPAC0 SL2 */
     };
     static const uint32_t none[8] = { 0, 0, 0, 0, 0, 0, 0xfff, 0 };
     QTestState *qts = start();
@@ -309,6 +321,11 @@ static void test_resets(void)
     }
     for (int r = 1; r < 8; r++) {
         expect_words(qts, 2880, r, 8, none);
+    }
+    expect_words(qts, 5984, 0, 8, none);
+    expect_words(qts, 5985, 0, 8, none);
+    for (int r = 1; r < 4; r++) {
+        expect_words(qts, 6016, r, 8, none);
     }
     for (int r = 0; r < 16; r++) {
         expect_words(qts, 5148, r, 8, none);
@@ -498,6 +515,66 @@ static void test_msram_2880(void)
     linux_read(qts, out, false);
     linux_write(qts, a7, 0x99aabbcc, false);
     g_assert_cmphex(qtest_readl(qts, a7), ==, 0x99aabbcc);
+    qtest_quit(qts);
+}
+
+/*
+ * DMPAC0's configuration firewalls (TRM 3.2.4.2.1, sheet 84
+ * DMPAC0_CFG_DMSC_FW at 0x455D8000): their region 0 resets to
+ * 0x0-0xFFF, so enabled as it is, the DMPAC top registers at 0x0F400000
+ * are in no enabled region (code 2); set over 0x0F400000 and the DMSC's
+ * alone, Linux is refused (code 3) and the DMSC passes; each logs in
+ * DMPAC0_CFG_DMSC_GLB (PID 66003101h), none in DMPAC0_SL2_DMSC_GLB.
+ * 5984 guards DMPAC0_ECC_AGGR at 0x02A6A000 the same way.
+ */
+static void test_dmpac(void)
+{
+    static const struct { int id; uint64_t a; } g[] = {
+        { 5985, 0x0f400000 },       /* DMPAC top: REVISION */
+        { 5984, 0x02a6a000 },       /* DMPAC0_ECC_AGGR */
+    };
+    QTestState *qts = start();
+    uint64_t b;
+
+    tifs(qts);
+    g_assert_cmphex(qtest_readl(qts, GLB_DMPAC_CFG + GLB_PID), ==,
+                    0x66003101);
+    g_assert_cmphex(qtest_readl(qts, GLB_DMPAC_SL2 + GLB_PID), ==,
+                    0x66003101);
+    g_assert_cmphex(FW(5985), ==, 0x455d8400ULL);
+    for (int i = 0; i < ARRAY_SIZE(g); i++) {
+        const int id = g[i].id;
+        const uint64_t a = g[i].a;
+
+        g_test_message("firewall %d", id);
+        linux_read(qts, a, false);
+        /* the reset range, enabled: the registers are in no region */
+        tifs(qts);
+        set_perms(qts, id, 0, P_DMSC_ONLY, 0, 0);
+        qtest_writel(qts, REG(id, 0, CONTROL), CTL_EN);
+        linux_read(qts, a, true);
+        expect_log(qts, GLB_DMPAC_CFG, id, 2, a, D2_READ);
+        /* over the registers: the DMSC's alone */
+        qtest_writel(qts, REG(id, 0, START_L), (uint32_t)a);
+        qtest_writel(qts, REG(id, 0, END_L), (uint32_t)a + 0x3ff);
+        g_assert_cmphex(qtest_readl(qts, REG(id, 0, START_L)), ==, a);
+        g_assert_cmphex(qtest_readl(qts, REG(id, 0, END_L)), ==,
+                        (uint32_t)a | 0xfff);
+        linux_read(qts, a, true);
+        expect_log(qts, GLB_DMPAC_CFG, id, 3, a, D2_READ);
+        linux_write(qts, a + 0x18, 0x7, true);
+        expect_log(qts, GLB_DMPAC_CFG, id, 3, a + 0x18, D2_WRITE);
+        dmsc(qts);
+        b = blocked(qts);
+        qtest_readl(qts, a);
+        g_assert_cmpuint(blocked(qts), ==, b);
+        tifs(qts);
+        g_assert_cmphex(qtest_readl(qts, GLB_DMPAC_SL2 + HEADER0), ==, 0);
+        /* disabled again: open */
+        qtest_writel(qts, REG(id, 0, CONTROL), 0);
+        set_perms(qts, id, 0, 0, 0, 0);
+        linux_read(qts, a, false);
+    }
     qtest_quit(qts);
 }
 
@@ -1036,6 +1113,71 @@ static void test_debug(void)
     qtest_quit(qts);
 }
 
+/*
+ * The debug subsystems behind CBASS_DATADEBUG0 (TRM 13.3.12: only
+ * trusted threads reach DEBUGSS, by the firewalls; 3.2.4.2.1). As booted,
+ * 2468 (DEBUGSS0 SYS, 0x08000000) has no enabled region and 2465
+ * (DEBUGSS_WRAP0, 0x4C00000000) one open to every Priv-ID (system
+ * firmware's boot configuration), so Linux reaches both. With a region of
+ * either enabled for the DMSC alone, a Linux access is dropped and logged
+ * in CBASS_DATADEBUG0_GLB with code 3 and the firewall's ID, the DMSC's
+ * passes; the other debug firewall's space stays open.
+ */
+static void test_debugss(void)
+{
+    const uint64_t sys = 0x08000000, wrap = 0x4c00000000ULL;
+    QTestState *qts = start();
+
+    /* as booted: both open */
+    g_assert_cmphex(qtest_readl(qts, REG(2465, 0, CONTROL)) & 0xf, ==,
+                    CTL_EN);
+    g_assert_cmphex(qtest_readl(qts, REG(2465, 0, PERM0)), ==, 0xc3ffff);
+    g_assert_cmphex(qtest_readl(qts, REG(2468, 0, CONTROL)) & 0xf, ==, 0);
+    linux_read(qts, sys, false);
+    linux_read(qts, wrap, false);
+    tifs(qts);
+    g_assert_cmphex(qtest_readl(qts, GLB_DATADEBUG + HEADER0), ==, 0);
+
+    /* 2468 region 0 (its reset range, the 4 KB at 0x08000000): DMSC's */
+    set_perms(qts, 2468, 0, P_DMSC_ONLY, 0, 0);
+    qtest_writel(qts, REG(2468, 0, CONTROL), CTL_EN);
+    linux_read(qts, sys, true);
+    expect_log(qts, GLB_DATADEBUG, 2468, 3, sys, D2_READ);
+    linux_write(qts, sys + 0xffc, 0, true);
+    expect_log(qts, GLB_DATADEBUG, 2468, 3, sys + 0xffc, D2_WRITE);
+    dmsc(qts);
+    {
+        uint64_t b = blocked(qts);
+
+        qtest_readl(qts, sys);
+        g_assert_cmpuint(blocked(qts), ==, b);
+    }
+    /* the next firewall's 4 KB (2466, CCDEBUGSS1) and 2465 stay open */
+    linux_read(qts, sys + 0x4000, false);
+    linux_read(qts, wrap, false);
+
+    /* 2465's boot region narrowed to the DMSC */
+    tifs(qts);
+    set_perms(qts, 2465, 0, P_DMSC_ONLY, P_DMSC_ONLY, P_DMSC_ONLY);
+    linux_read(qts, wrap, true);
+    expect_log(qts, GLB_DATADEBUG, 2465, 3, wrap, D2_READ);
+    dmsc(qts);
+    {
+        uint64_t b = blocked(qts);
+
+        qtest_readl(qts, wrap);
+        g_assert_cmpuint(blocked(qts), ==, b);
+    }
+
+    /* both disabled: open again */
+    tifs(qts);
+    qtest_writel(qts, REG(2468, 0, CONTROL), 0);
+    qtest_writel(qts, REG(2465, 0, CONTROL), 0);
+    linux_read(qts, sys, false);
+    linux_read(qts, wrap, false);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -1046,10 +1188,12 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-fwl-rest/pids", test_pids);
     qtest_add_func("/j784s4-fwl-rest/msram-2880", test_msram_2880);
     qtest_add_func("/j784s4-fwl-rest/guards", test_guards);
+    qtest_add_func("/j784s4-fwl-rest/dmpac", test_dmpac);
     qtest_add_func("/j784s4-fwl-rest/ring-fifo", test_ring_fifo);
     qtest_add_func("/j784s4-fwl-rest/tisci-4128", test_tisci_4128);
     qtest_add_func("/j784s4-fwl-rest/tisci-6253", test_tisci_6253);
     qtest_add_func("/j784s4-fwl-rest/udmass-resets", test_udmass_resets);
     qtest_add_func("/j784s4-fwl-rest/debug", test_debug);
+    qtest_add_func("/j784s4-fwl-rest/debugss", test_debugss);
     return g_test_run();
 }

@@ -151,7 +151,6 @@
 #define P0_FLOW_ID_OFFSET 0x008
 #define P0_RX_MAXLEN    0x024
 #define P0_SRC_ID_A     0x300
-#define NU_CTL_P0_RX_PAD (1u << 14)
 
 typedef struct H {
     QTestState *qts;
@@ -322,7 +321,8 @@ static void cpsw_setup(H *h, uint32_t nuctl, int nports)
     QTestState *qts = h->qts;
     uint64_t ale = h->base + ALE_OFF;
 
-    wr(qts, h->base + NU_OFF + NU_CONTROL, NU_CTL_P0_ENABLE | nuctl);
+    wr(qts, h->base + NU_OFF + NU_CONTROL, NU_CTL_P0_ENABLE |
+        NU_CTL_P0_RX_PAD | nuctl);
     wr(qts, h->base + NU_OFF + NU_STAT_PORT_EN, 0x1ff);
     for (int p = 1; p <= nports; p++) {
         wr(qts, h->base + PN_OFF(p) + PN_MAC_CONTROL,
@@ -1143,7 +1143,7 @@ static void test_host_rx_crc(void)
            "(want 64 with CRC %08x, has %08x)", rx.len, crc,
            rx.len >= 64 ? ldl_le_p(rx.data + 60) : 0);
     wr(h.qts, h.base + NU_OFF + NU_CONTROL,
-       NU_CTL_P0_ENABLE | NU_CTL_P0_TX_CRC_REMOVE);
+       NU_CTL_P0_ENABLE | NU_CTL_P0_RX_PAD | NU_CTL_P0_TX_CRC_REMOVE);
     sock_send(&h, SLOT_9G(1), f, 60);
     EXPECT(&h, host_recv(&h, &rx) && rx.len == 60,
            "model: P0_TX_CRC_REMOVE=1: packet to host %u bytes, want 60",

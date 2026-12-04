@@ -547,6 +547,50 @@ static void test_tx_fifo_wcnt(void)
     }
 }
 
+/*
+ * The IRQSTATUS events with DMA and the FIFO: the 12.1.5.3.6.1/2 notes
+ * say the IRQSTATUS bits are not there in DMA mode, while TI's DMA flow
+ * tables read TXx_EMPTY and RXx_FULL from IRQSTATUS; the model sets them
+ * as without DMA (the HW-VERIFY mark in hw/ssi/ti-mcspi.c). Transmit:
+ * TX0_EMPTY with the request at the enable and again after AEL + 1
+ * bytes. Receive: RX0_FULL with the request once AFL + 1 bytes are in.
+ */
+static void test_irqstatus_fifo(void)
+{
+    QTestState *qts = start(false, false);
+    uint32_t conf = CONF | TX_ONLY | FFEW | DMAW;
+
+    wr(qts, IRQSTATUS, 0xffffffff);
+    wr(qts, XFERLEVEL, XFER(0, 0, 3));
+    wr(qts, CHCONF(0), conf);
+    wr(qts, CHCTRL(0), 1);
+    check(qts, 0, true, 1);
+    g_assert_cmphex(rd(qts, IRQSTATUS) & 1u, ==, 1u);   /* TX0_EMPTY */
+    wr(qts, IRQSTATUS, 1u);
+    g_assert_cmphex(rd(qts, IRQSTATUS) & 1u, ==, 0);
+    for (int i = 1; i <= 4; i++) {
+        wr(qts, TX(0), i);
+    }
+    check(qts, 0, true, 2);
+    g_assert_cmphex(rd(qts, IRQSTATUS) & 1u, ==, 1u);
+    wr(qts, CHCTRL(0), 0);
+    qtest_quit(qts);
+
+    qts = start(true, false);
+    conf = CONF | RX_ONLY | FFER | DMAR;
+    wr(qts, IRQSTATUS, 0xffffffff);
+    wr(qts, XFERLEVEL, XFER(8, 3, 0));
+    wr(qts, CHCONF(0), conf);
+    wr(qts, CHCTRL(0), 1);
+    check(qts, 0, false, 0);
+    g_assert_cmphex(rd(qts, IRQSTATUS) & 4u, ==, 0);    /* RX0_FULL */
+    wr(qts, TX(0), 0);
+    check(qts, 0, true, 1);
+    g_assert_cmphex(rd(qts, IRQSTATUS) & 4u, ==, 4u);
+    wr(qts, CHCTRL(0), 0);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -556,6 +600,7 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-mcspi/dma/tx-fifo", test_tx_fifo);
     qtest_add_func("/j784s4-mcspi/dma/tx-fifo-wcnt", test_tx_fifo_wcnt);
     qtest_add_func("/j784s4-mcspi/dma/rx-fifo", test_rx_fifo);
+    qtest_add_func("/j784s4-mcspi/dma/irqstatus-fifo", test_irqstatus_fifo);
     qtest_add_func("/j784s4-mcspi/dma/plain-timing", test_plain_timing);
     qtest_add_func("/j784s4-mcspi/dma/fifo-timing", test_fifo_timing);
     qtest_add_func("/j784s4-mcspi/dma/daf-systest-reset",

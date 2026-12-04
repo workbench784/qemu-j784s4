@@ -191,7 +191,7 @@ static void test_chan_perm(void)
 
     for (unsigned bit = 0; bit < 16; bit++) {
         if (bit % 4 > 1) {
-            continue;       /* cacheable: cache-mode; debug: no debug master */
+            continue;       /* cacheable: cache-mode; debug: chan-debug */
         }
         tifs(qts);
         set_chan(qts, 4224, 700, CTL_EN | CTL_CACHE_MODE,
@@ -242,6 +242,74 @@ static void test_chan_perm(void)
     who(qts, 1, false, true);
     qtest_readl(qts, a);
     expect_log(qts, 4224, 6, (uint32_t)a, 0x1001, 4);
+    qtest_quit(qts);
+}
+
+
+/*
+ * Debug transactions on a channel (TRM 3.2.4.2.1, 3.2.4.2.2.1; Table
+ * 3-2): 4224 channel 700 with one permission bit at a time; a debug
+ * access (other-debug) of each world and level passes only on that
+ * group's DEBUG bit, read and write alike, whatever its READ, WRITE and
+ * CACHEABLE bits; without it the slot's Priv-ID gives a debug error
+ * (code 5, DATA2 DEBUG bit 11), another Priv-ID code 3.
+ */
+static void test_chan_debug(void)
+{
+    static const struct { bool secure, user; unsigned shift; } m[] = {
+        { true, false, 0 }, { true, true, 4 },
+        { false, false, 8 }, { false, true, 12 },
+    };
+    QTestState *qts = start();
+    const uint64_t a = RING_RT(700) + 0x18;
+    uint64_t b;
+
+    /* 4288's regions over the ring pages open to everyone */
+    for (int r = 0; r < 4; r++) {
+        qtest_writel(qts, REG(4288, r, PERM2), 0xc3ffff);
+    }
+    set_chan(qts, 4224, 701, 0, 0, 0, 0);
+    for (unsigned bit = 0; bit < 16; bit++) {
+        tifs(qts);
+        set_chan(qts, 4224, 700, CTL_EN | CTL_CACHE_MODE,
+                 0x010000 | 1u << bit, 0, 0);
+        for (int k = 0; k < ARRAY_SIZE(m); k++) {
+            for (int w = 0; w < 2; w++) {
+                bool ok = bit == m[k].shift + 3;
+
+                who(qts, 1, m[k].secure, m[k].user);
+                b = blocked(qts);
+                qtest_qom_set_bool(qts, "/machine/soc/fwl", "other-debug",
+                                   true);
+                if (w) {
+                    qtest_writel(qts, a, 0);
+                } else {
+                    qtest_readl(qts, a);
+                }
+                qtest_qom_set_bool(qts, "/machine/soc/fwl", "other-debug",
+                                   false);
+                g_assert_cmpuint(blocked(qts), ==, b + !ok);
+            }
+        }
+    }
+    tifs(qts);
+    qtest_readl(qts, GLB + DATA3);
+
+    /* read permission, no DEBUG bit: code 5 */
+    set_chan(qts, 4224, 700, CTL_EN | CTL_CACHE_MODE, 0x010200, 0, 0);
+    who(qts, 1, false, false);
+    qtest_qom_set_bool(qts, "/machine/soc/fwl", "other-debug", true);
+    qtest_readl(qts, a);
+    qtest_qom_set_bool(qts, "/machine/soc/fwl", "other-debug", false);
+    expect_log(qts, 4224, 5, (uint32_t)a, 0x1201 | 0x800, 4);
+    /* the DEBUG bit in another Priv-ID's slot: code 3 */
+    tifs(qts);
+    set_chan(qts, 4224, 700, CTL_EN | CTL_CACHE_MODE, 0x02ffff, 0, 0);
+    who(qts, 1, false, false);
+    qtest_qom_set_bool(qts, "/machine/soc/fwl", "other-debug", true);
+    qtest_writel(qts, a, 0);
+    qtest_qom_set_bool(qts, "/machine/soc/fwl", "other-debug", false);
+    expect_log(qts, 4224, 3, (uint32_t)a, 0x2201 | 0x800, 4);
     qtest_quit(qts);
 }
 
@@ -511,6 +579,7 @@ int main(int argc, char **argv)
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("/j784s4-udmass-fwl/chan-decode", test_chan_decode);
     qtest_add_func("/j784s4-udmass-fwl/chan-perm", test_chan_perm);
+    qtest_add_func("/j784s4-udmass-fwl/chan-debug", test_chan_debug);
     qtest_add_func("/j784s4-udmass-fwl/cache-mode", test_cache_mode);
     qtest_add_func("/j784s4-udmass-fwl/crossing", test_crossing);
     qtest_add_func("/j784s4-udmass-fwl/enable", test_enable);

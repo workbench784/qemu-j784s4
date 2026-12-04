@@ -10,8 +10,8 @@
  * Toradex Aquila AM69 SoM on its two carriers (an abstract aquila-am69
  * between); j742s2-evm for TI's J742S2 EVM, the reduced die. Any other J784S4 board is j784s4-evm described by
  * configuration: its machine properties (console-uart, bare-kernel,
- * uboot-ram-size, ospiN-flash, cpsw*-port*-*, cpsw9g-switch-port,
- * cpsw9g-switch, gmsl,
+ * uboot-ram-size, ospiN-flash, ospiN-csM-flash, cpsw*-port*-*,
+ * cpsw9g-switch-port, cpsw9g-switch, gmsl,
  * mcan-*-trcv, wake-pads, ...), -global and -device lines, gpio-wire
  * devices for its pins (hw/core/gpio-wire.c), all of which a
  * -readconfig file can hold.
@@ -38,6 +38,8 @@ typedef struct J784S4EvmMachineState {
     char *ddr_layout;           /* ddr-layout=, BASE:SIZE[+BASE:SIZE...] */
     struct arm_boot_info bootinfo;
     char *ospi_flash[TI_J784S4_OSPI_NUM];
+    /* ospi<i>-cs<n>-flash=: the flash on chip select n (1-3), NULL none */
+    char *ospi_cs_flash[TI_J784S4_OSPI_NUM][3];
     /* MCAN buses, handed to the SoC after its instance init */
     CanBusState *mcan_bus[TI_J784S4_MCAN_NUM];
     char *dtbo;                 /* overlay files, colon-separated */
@@ -70,12 +72,18 @@ typedef struct J784S4EvmMachineState {
      */
     uint32_t rom_r5_split;
     /*
-     * OSPI boot (TRM SPRUJ52E 4.3.5): the MCU_OSPI0 chip select the ROM
-     * read its image through, -1 for another medium; its controller
-     * set-up is made again at each system reset (the ROM runs again,
-     * rom_ospi_again).
+     * OSPI, QSPI, SPI and xSPI boot (TRM SPRUJ52E 4.3.5-4.3.8): the
+     * MCU_OSPI controller set-ups the ROM read its images through, in
+     * order (the primary's, then the backup's), rom_spi_n of them; made
+     * again at each system reset (the ROM runs again, rom_ospi_again).
      */
-    int rom_ospi_cs;
+    struct {
+        int port, cs;
+        uint32_t config;        /* CONFIG MSTR_BAUD_DIV, CPOL/CPHA, DTR */
+        uint32_t rd_instr;      /* DEV_INSTR_RD_CONFIG */
+        uint32_t addr_bytes;    /* DEV_SIZE_CONFIG NUM_ADDR_BYTES */
+    } rom_spi[2];
+    int rom_spi_n;
     bool rom_ospi_again;
     /*
      * UART boot (TRM SPRUJ52E 4.6.9): the ROM stand-in's XMODEM-CRC
@@ -98,6 +106,17 @@ typedef struct J784S4EvmMachineState {
         QEMUTimer *timer;
         GByteArray *img;
     } rom_uart;
+    /*
+     * The ROM ran (tiboot3= and pins that boot): it sets the pads of the
+     * primary boot mode's interface (TRM SPRUJ52E 4.3.4-4.3.17) after
+     * each system reset, j784s4_evm_rom_pads().
+     */
+    bool rom_pads;
+    /*
+     * tiboot3=medium: the ROM booted the backup mode (TRM SPRUJ52E 4.1.2,
+     * 4.2.3): its pads are set after the primary's at each reset.
+     */
+    bool rom_backup_booted;
     /*
      * Secure boot: device-type (TI_DMSC_DEV_TYPE_*), the
      * OTP stand-ins smpkh (hex), smpkh-format spki, swrev-sbl and

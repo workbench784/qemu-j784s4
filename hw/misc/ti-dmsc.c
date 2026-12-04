@@ -731,6 +731,13 @@ void ti_dmsc_clksel_write(TIDmscState *s, unsigned int n, uint32_t value)
 #define TI_DMSC_PLL_HSDIV_RESET       (1u << 31)
 #define TI_DMSC_PLL_HSDIV_CLKOUT_EN   (1u << 15)
 
+void ti_dmsc_set_pm_bcfg_hook(TIDmscState *s, void (*fn)(void *opaque),
+                              void *opaque)
+{
+    s->pm_bcfg_hook = fn;
+    s->pm_bcfg_opaque = opaque;
+}
+
 void ti_dmsc_set_clk_regs(TIDmscState *s,
                           uint32_t (*read)(void *opaque, unsigned int dom,
                                            unsigned int slot, hwaddr offset),
@@ -864,7 +871,11 @@ static uint64_t ti_dmsc_clk_pll_ref(TIDmscState *s, uint8_t pll_dom,
 
         return idx < 0 ? 0 : s->clk_rate[idx];
     }
-    return pll_dom == TI_DMSC_REG_MCU_PLL ? m->mcu_ref1_hz : m->main_ref1_hz;
+    if (pll_dom == TI_DMSC_REG_MCU_PLL) {
+        return m->mcu_ref1_hz;
+    }
+    /* MAIN select 1: HFOSC1 where the map names its control register */
+    return m->main_ref1_hz ? m->main_ref1_hz : ti_dmsc_hfosc1_rate(s);
 }
 
 /*
@@ -984,6 +995,27 @@ uint64_t ti_dmsc_hfosc0_rate(TIDmscState *s)
     }
     return s->hfosc0_hz ? s->hfosc0_hz : s->clk_map ? s->clk_map->pll_ref_hz
                                                       : 0;
+}
+
+/*
+ * HFOSC1 (TRM SPRUJ52E 5.4.7.1.1: "By default, HFOSC1 is disabled"): the
+ * board's crystal or clock on OSC1_XI ("hfosc1-hz", 0 when the board has
+ * none) while WKUP_CTRL_MMR0 HFOSC1_CTRL PD_C (bit 7, reset 1) is 0, or
+ * with BP_C (bit 4) set: the clock driven on XI passes in bypass (sheet
+ * 76: with PD_C set "Oscillator output is tristated if bp_c=0").
+ */
+/* HW-VERIFY(clk): HFOSC1_CLK runs at the board's rate as soon as HFOSC1_CTRL PD_C is cleared (no start-up time) and, with PD_C still set, whenever BP_C is set (a clock on OSC1_XI passed through); TI: sheet 76 HFOSC1_CTRL PD_C "When set, oscillator is disabled. Oscillator output is tristated if bp_c=0", BP_C "When set oscillator is in bypass mode", 5.4.7.1.1 gives no start-up time; check: on a board with an HFOSC1 crystal, MAIN PLL7 moved to it (WKUP_CTRL_MMR0 0x430080A0 = 1, partition 2 unlocked), count a MAIN PLL7 output on a DCC with HFOSC1_CTRL 0x43008014 = 0x80, 0x00 and 0x90 */
+uint64_t ti_dmsc_hfosc1_rate(TIDmscState *s)
+{
+    const TIDmscClkMap *m = s->clk_map;
+    uint32_t ctrl;
+
+    if (!s->hfosc1_hz || !m || !m->hfosc1_ctrl || !s->clk_reg_read) {
+        return 0;
+    }
+    ctrl = s->clk_reg_read(s->clk_reg_opaque, TI_DMSC_REG_WKUP_MMR, 0,
+                           m->hfosc1_ctrl);
+    return (!(ctrl & (1u << 7)) || (ctrl & (1u << 4))) ? s->hfosc1_hz : 0;
 }
 
 static uint32_t ti_dmsc_clk_link_field(TIDmscState *s,
@@ -1477,6 +1509,7 @@ static void ti_dmsc_clk_engine_spl(TIDmscState *s)
 static size_t ti_dmsc_dev_hosts(const TIDmscState *s);
 static uint8_t *ti_dmsc_dev_host(TIDmscState *s, uint16_t id, size_t slot);
 static bool ti_dmsc_psc_driven(TIDmscState *s, uint16_t id);
+static const TIDmscPscDev *ti_dmsc_psc_dev(TIDmscState *s, uint16_t id);
 static void ti_dmsc_r5_mcu0_boot_state(TIDmscState *s);
 static void ti_dmsc_psc_sync(TIDmscState *s);
 static void ti_dmsc_psc_refresh(void *opaque);
@@ -2019,6 +2052,22 @@ bool ti_dmsc_dev_is_main(const TIDmscState *s, uint16_t id)
     return false;
 }
 
+bool ti_dmsc_dev_reset_isolated(TIDmscState *s, uint16_t id)
+{
+    const TIDmscPscDev *e;
+
+    if (!s->soc_data->devices || !ti_dmsc_psc_driven(s, id)) {
+        return false;
+    }
+    for (e = ti_dmsc_psc_dev(s, id);
+         e < s->psc_devs + s->num_psc_devs && e->dev == id; e++) {
+        if (!ti_k3_psc_module_reset_iso(s->psc[e->psc], e->lpsc)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /*
  * A MAIN-domain reset (PORz, SW_MAIN_POR, SW_MAIN_WARMRST; TRM SPRUJ52E
  * Table 5-29, 5.3.7.4): the MAIN devices' state and their clocks back to
@@ -2040,7 +2089,13 @@ void ti_dmsc_main_reset(TIDmscState *s)
     for (size_t i = 0; i < soc->num_devices; i++) {
         uint16_t id = soc->devices[i].id;
 
-        if (ti_dmsc_dev_is_main(s, id)) {
+        /*
+         * A device whose LPSCs a MAIN warm reset left alone (MDCTL.RESETISO,
+         * TRM SPRUJ52E 5.3.7.5 step 3; the PSCs reset first and keep them
+         * only then) keeps its state, hosts, flags and clocks.
+         */
+        if (ti_dmsc_dev_is_main(s, id) &&
+            !ti_dmsc_dev_reset_isolated(s, id)) {
             /* the reset takes their context (the PSCs reset with MAIN) */
             if (s->dev_was_on[id] ||
                 (!ti_dmsc_psc_driven(s, id) && s->dev_hw_state[id] ==
@@ -2059,7 +2114,8 @@ void ti_dmsc_main_reset(TIDmscState *s)
         }
     }
     for (size_t i = 0; i < soc->num_clocks; i++) {
-        if (ti_dmsc_dev_is_main(s, soc->clocks[i].dev)) {
+        if (ti_dmsc_dev_is_main(s, soc->clocks[i].dev) &&
+            !ti_dmsc_dev_reset_isolated(s, soc->clocks[i].dev)) {
             s->clk_rate[i] = soc->clocks[i].rate_hz;
             s->clk_parent[i] = soc->clocks[i].default_parent;
             s->clk_state[i] = TISCI_MSG_VALUE_CLOCK_SW_STATE_AUTO;
@@ -4460,6 +4516,10 @@ static void ti_dmsc_handle_set_device_resets(TIDmscClient *client,
             ti_dmsc_nak(client, hdr, "no such device");
             return;
         }
+        if (!ti_dmsc_r5_lrst_order_ok(s, req->id, req->resets)) {
+            ti_dmsc_nak(client, hdr, "R5 split mode reset order");
+            return;
+        }
         r5_was_on = r5 >= 0 && ti_dmsc_r5_dev_on(s, r5);
         s->dev_resets[req->id] = req->resets;
         /* bit 0 LRST, bit 1 MRST on the device's LPSCs (see above) */
@@ -5624,6 +5684,14 @@ static void ti_dmsc_handle_board_config(TIDmscClient *client, TISciMsgHdr *hdr,
         ti_dmsc_board_config_dbg(client, words, nwords);
     }
     if (hdr->type == TISCI_MSG_BOARD_CONFIG_PM) {
+        /*
+         * TISCI 12.02.03 5_soc_doc/j784s4/pll_data: the PLLs are set to
+         * their defaults when the PM board configuration is received,
+         * the "No Reinit" outputs excepted (the SoC's hook).
+         */
+        if (client->dmsc->pm_bcfg_hook) {
+            client->dmsc->pm_bcfg_hook(client->dmsc->pm_bcfg_opaque);
+        }
         ti_dmsc_board_config_pm(client, words, nwords);
     }
     if (hdr->type == TISCI_MSG_BOARD_CONFIG_RM) {
@@ -7564,6 +7632,7 @@ static const Property ti_dmsc_props[] = {
     DEFINE_PROP_ARRAY("rx-thread-proxies", TIDmscState, num_rx_thread_proxies,
                       rx_thread_proxies, qdev_prop_uint8, uint8_t),
     DEFINE_PROP_UINT32("hfosc0-hz", TIDmscState, hfosc0_hz, 0),
+    DEFINE_PROP_UINT32("hfosc1-hz", TIDmscState, hfosc1_hz, 0),
     DEFINE_PROP_ARRAY("rx-thread-hosts", TIDmscState, num_rx_thread_hosts,
                       rx_thread_hosts, qdev_prop_uint8, uint8_t),
     DEFINE_PROP_ARRAY("rx-thread-flags", TIDmscState, num_rx_thread_flags,

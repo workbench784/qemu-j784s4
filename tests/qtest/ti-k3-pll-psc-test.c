@@ -81,7 +81,9 @@ static void test_pll(void)
 
     /*
      * PLL_EN: STAT.LOCK 128 FPFD cycles later (REF_DIV 2 here: 13.3 us);
-     * CAL_EN with it: CAL_STAT.CAL_LOCK.
+     * CAL_EN with it: CAL_STAT.CAL_LOCK in integer mode only; in
+     * fractional mode (CTRL.DSM_EN) no calibration, CAL_LOCK stays 0
+     * (TRM 5.4.8.10.1.3.1).
      */
     qtest_writel(qts, p1 + 0x20, 0x80010011);
     g_assert_cmphex(qtest_readl(qts, p1 + 0x24), ==, 0);
@@ -97,7 +99,15 @@ static void test_pll(void)
     g_assert_cmphex(qtest_readl(qts, p1 + 0x24), ==, 1);
     g_assert_cmphex(qtest_readl(qts, p1 + 0x64), ==, 0);
     qtest_writel(qts, p1 + 0x60, 0x80120000);
+    g_assert_cmphex(qtest_readl(qts, p1 + 0x64), ==, 0);
+    qtest_writel(qts, p1 + 0x20, 0x80018011);
+    qtest_clock_step(qts, 20000);
+    g_assert_cmphex(qtest_readl(qts, p1 + 0x24), ==, 1);
     g_assert_cmphex(qtest_readl(qts, p1 + 0x64), ==, 0x80000000);
+    qtest_writel(qts, p1 + 0x20, 0x80018013);
+    g_assert_cmphex(qtest_readl(qts, p1 + 0x64), ==, 0);
+    qtest_writel(qts, p1 + 0x20, 0x80018011);
+    qtest_clock_step(qts, 20000);
     qtest_writel(qts, p1 + 0x60, 0x00120000);
     g_assert_cmphex(qtest_readl(qts, p1 + 0x64), ==, 0);
 

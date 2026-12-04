@@ -1163,6 +1163,36 @@ static void test_hold_transfer(void)
 }
 
 /*
+ * HOLD (TRM 12.3.2.3.13) and a STIG command: one triggered while HOLD_PIN
+ * is set waits (CMD_EXEC_STATUS 1, no data, no STIG_REQ_INT, IDLE 0) and
+ * runs when HOLD_PIN is cleared.
+ */
+static void test_hold_stig(void)
+{
+    QTestState *q = qtest_init("-machine j784s4-evm");
+
+    wr(q, IRQ_MASK, I_ALL);
+    wr(q, CONFIG, CFG_RST | CFG_HOLD);
+    /* read ID (9Fh), three bytes */
+    wr(q, CMD_CTRL, 0x9f800000 | (2u << 20) | 1);
+    g_assert_cmphex(rd(q, CMD_CTRL) & 3, ==, 3);
+    g_assert_cmphex(rd(q, RD_DATA_LO), ==, 0);
+    g_assert_cmphex(rd(q, IRQ_STS), ==, 0);
+    g_assert_cmphex(rd(q, CONFIG) & CFG_IDLE, ==, 0);
+    /* HOLD cleared: the command runs */
+    wr(q, CONFIG, CFG_RST);
+    g_assert_cmphex(rd(q, CMD_CTRL) & 3, ==, 0);
+    g_assert_cmphex(rd(q, RD_DATA_LO), ==, 0x20bb20);
+    g_assert_cmphex(rd(q, IRQ_STS), ==, I_STIG);
+    g_assert_cmphex(rd(q, CONFIG) & CFG_IDLE, ==, CFG_IDLE);
+    wr(q, IRQ_STS, I_ALL);
+    /* with HOLD clear a STIG runs at once */
+    stig(q, 0x9f800000 | (2u << 20));
+    g_assert_cmphex(rd(q, IRQ_STS), ==, I_STIG);
+    qtest_quit(q);
+}
+
+/*
  * OSPI1's flash as the EVM's MT25QU512A: the six ID bytes, the SFDP
  * signature and density, WEL cleared by the end of a page program; the
  * STIG memory bank with NB_OF_STIG_READ_BYTES 7.
@@ -1675,6 +1705,137 @@ static void test_wrap_regs(void)
     qtest_quit(q);
 }
 
+/*
+ * Data integrity (12.3.2.3.15): with CONFIG CRC_ENABLE the address CRC
+ * (XOR of the address bytes) follows the address, a write sends a TX CRC
+ * byte after each data chunk (CHUNK_SIZE 2 at reset: 16 bytes) and a
+ * write ending inside a chunk raises TX_CRC_CHUNK_BRK; a read takes two
+ * RX CRC bytes after each chunk into MODE_BIT_CONFIG 31:24 / 23:16 with
+ * RX_CRC_DATA_VAL, and RX_CRC_DATA_ERR when they differ from the XOR of the
+ * chunk (the second byte inverted under CRC_OUT_ENABLE). A STIG command
+ * sends the address CRC in place of its mode bits. The EVM's flash takes
+ * no CRC, so every CRC byte lands in or comes from its array: the cases
+ * see them there.
+ */
+#define CFG_CRC      (1u << 29)
+#define MODE_BITS    0x28
+#define I_CRC_ERR    (1u << 16)
+#define I_CRC_VAL    (1u << 17)
+#define I_CRC_BRK    (1u << 18)
+
+static void put_bytes(QTestState *q, uint32_t at, const uint8_t *b,
+                      unsigned len)
+{
+    for (unsigned i = 0; i < len; i += 4) {
+        qtest_writel(q, OSPI1_DATA + at + i,
+                     b[i] | b[i + 1] << 8 | b[i + 2] << 16 |
+                     (uint32_t)b[i + 3] << 24);
+    }
+}
+
+static void crc_read(QTestState *q, uint32_t at, uint32_t mode, uint32_t irq,
+                     uint8_t lo, uint8_t up)
+{
+    wr(q, MODE_BITS, mode);
+    wr(q, IRD_START, at);
+    wr(q, IRD_NUM, 16);
+    wr(q, IRD_CTRL, X_START);
+    g_assert_cmphex(rd(q, IRD_CTRL) & (X_STATUS | X_DONE), ==, X_DONE);
+    g_assert_cmphex(rd(q, IRQ_STS), ==, I_OP_DONE | irq);
+    g_assert_cmphex(rd(q, MODE_BITS), ==,
+                    (uint32_t)lo << 24 | (uint32_t)up << 16 | mode);
+    /* the chunk's data, after the flash byte the address CRC took */
+    for (int i = 0; i < 4; i++) {
+        g_assert_cmphex(qtest_readl(q, OSPI1_DATA), ==, patw(4 * i, 4));
+    }
+    wr(q, IRD_CTRL, X_DONE);
+    wr(q, IRQ_STS, I_ALL);
+}
+
+static void test_crc(void)
+{
+    QTestState *q = qtest_init("-machine j784s4-evm");
+    uint8_t b[24];
+    uint8_t x = 0;
+
+    wr(q, IRQ_MASK, I_ALL);
+    g_assert_cmphex(rd(q, MODE_BITS), ==, 0x200);
+
+    /* the flash: one byte for the address CRC, the chunk, its two CRCs */
+    memset(b, 0xff, sizeof(b));
+    b[0] = 0x00;
+    for (int i = 0; i < 16; i++) {
+        b[1 + i] = pat(i);
+        x ^= pat(i);
+    }
+    b[17] = x;
+    b[18] = x;
+    put_bytes(q, 0x1230, b, 20);
+    b[18] = (uint8_t)~x;
+    put_bytes(q, 0x1330, b, 20);
+
+    wr(q, CONFIG, CFG_RST | CFG_CRC);
+    /* CRC, CRC: valid; under CRC_OUT_ENABLE an error; CRC, ~CRC there ok */
+    crc_read(q, 0x1230, 0x200, I_CRC_VAL, x, x);
+    crc_read(q, 0x1230, 0x8200, I_CRC_VAL | I_CRC_ERR, x, x);
+    crc_read(q, 0x1330, 0x8200, I_CRC_VAL, x, (uint8_t)~x);
+    crc_read(q, 0x1330, 0x200, I_CRC_VAL | I_CRC_ERR, x, (uint8_t)~x);
+    wr(q, MODE_BITS, 0x200);
+
+    /* an indirect write of 20 bytes: address CRC, chunk, TX CRC, 4 more */
+    wr(q, IWR_START, 0x2340);
+    wr(q, IWR_NUM, 20);
+    wr(q, IWR_CTRL, X_START);
+    for (int i = 0; i < 20; i += 4) {
+        qtest_writel(q, OSPI1_DATA, patw(i, 4));
+    }
+    g_assert_cmphex(rd(q, IRQ_STS), ==, I_OP_DONE | I_CRC_BRK);
+    wr(q, IRQ_STS, I_ALL);
+
+    /* a direct write with 4-byte chunks: address CRC, data, TX CRC */
+    wr(q, MODE_BITS, 0x000);
+    qtest_writel(q, OSPI1_DATA + 0x4560, 0x44332211);
+    g_assert_cmphex(rd(q, IRQ_STS) & (I_CRC_BRK | I_CRC_ERR), ==, 0);
+
+    /* STIG page program, mode bits on: the address CRC in their place */
+    wr(q, MODE_BITS, 0x2a5);
+    wr(q, WR_DATA_LO, 0x44332211);
+    stig(q, 0x06000000);
+    wr(q, CMD_ADDR, 0x3450);
+    stig(q, 0x02000000 | (1u << 19) | (1u << 18) | (2u << 16) | (1u << 15) |
+         (3u << 12));
+
+    /* CRC off: what the flash holds; a STIG without CRC sends the mode */
+    wr(q, CONFIG, CFG_RST);
+    stig(q, 0x06000000);
+    wr(q, CMD_ADDR, 0x3460);
+    stig(q, 0x02000000 | (1u << 19) | (1u << 18) | (2u << 16) | (1u << 15) |
+         (3u << 12));
+    g_assert_cmphex(qtest_readl(q, OSPI1_DATA + 0x3450), ==, 0x33221164);
+    g_assert_cmphex(qtest_readl(q, OSPI1_DATA + 0x3454), ==, 0xffffff44);
+    g_assert_cmphex(qtest_readl(q, OSPI1_DATA + 0x3460), ==, 0x332211a5);
+    g_assert_cmphex(qtest_readl(q, OSPI1_DATA + 0x4560), ==, 0x33221125);
+    g_assert_cmphex(qtest_readl(q, OSPI1_DATA + 0x4564), ==, 0xffff4444);
+
+    memset(b, 0xff, sizeof(b));
+    b[0] = 0x23 ^ 0x40;
+    for (int i = 0; i < 16; i++) {
+        b[1 + i] = pat(i);
+    }
+    b[17] = x;
+    for (int i = 16; i < 20; i++) {
+        b[2 + i] = pat(i);
+    }
+    for (int i = 0; i < 24; i += 4) {
+        g_assert_cmphex(qtest_readl(q, OSPI1_DATA + 0x2340 + i), ==,
+                        b[i] | b[i + 1] << 8 | b[i + 2] << 16 |
+                        (uint32_t)b[i + 3] << 24);
+    }
+    g_assert_cmphex(rd(q, IRQ_STS) & (I_CRC_VAL | I_CRC_ERR | I_CRC_BRK),
+                    ==, 0);
+    qtest_quit(q);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -1700,6 +1861,7 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-ospi-behav/reset-dq3", test_reset_dq3);
     qtest_add_func("/j784s4-ospi-behav/polling-wel", test_polling_wel);
     qtest_add_func("/j784s4-ospi-behav/hold-transfer", test_hold_transfer);
+    qtest_add_func("/j784s4-ospi-behav/hold-stig", test_hold_stig);
     qtest_add_func("/j784s4-ospi-behav/flash-ospi1", test_flash_ospi1);
     qtest_add_func("/j784s4-ospi-behav/fss", test_fss);
     qtest_add_func("/j784s4-ospi-behav/fsas", test_fsas);
@@ -1711,5 +1873,6 @@ int main(int argc, char **argv)
                    test_fss0_boot_block);
     qtest_add_func("/j784s4-ospi-behav/fss-r5-routes", test_fss_r5_routes);
     qtest_add_func("/j784s4-ospi-behav/wrap-regs", test_wrap_regs);
+    qtest_add_func("/j784s4-ospi-behav/crc", test_crc);
     return g_test_run();
 }

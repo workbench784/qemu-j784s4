@@ -534,6 +534,72 @@ static void test_dsi_link(void)
     qtest_quit(q);
 }
 
+/*
+ * TRM 12.8.2 (Tables 12-483, 12-484), sheet 76 DPHY_TX0_CTRL / DPHY_TX1_CTRL
+ * LANE_FUNC_SEL (bits 1:0): 0 gives DPHY_TXn's PPI to DSI_n, 1 to
+ * CSI_TX_IFn, 2-3 reserved; reset 0; bit 8 and 31:2 reserved.
+ */
+#define CTRL_MMR0_KICK0         0x00105008ULL
+#define CTRL_MMR0_KICK1         0x0010500cULL
+#define DPHY_TX_CTRL(n)         (0x00104300ULL + 4 * (n))
+
+static void test_ppi_sel(void)
+{
+    QTestState *q = start();
+    uint32_t link = 0x1 | 0xf0 | 0x100 | 0x200 | (0xfu << 16) | (1u << 20);
+
+    /* reset 0: DSI mode */
+    g_assert_cmphex(qtest_readl(q, DPHY_TX_CTRL(0)), ==, 0);
+    g_assert_cmphex(qtest_readl(q, DPHY_TX_CTRL(1)), ==, 0);
+    qtest_writel(q, CTRL_MMR0_KICK0, 0x68ef3490);
+    qtest_writel(q, CTRL_MMR0_KICK1, 0xd172bc5a);
+    /* only LANE_FUNC_SEL is writable, bit 8 included in the reserved bits */
+    qtest_writel(q, DPHY_TX_CTRL(0), 0xffffffff);
+    g_assert_cmphex(qtest_readl(q, DPHY_TX_CTRL(0)), ==, 3);
+    qtest_writel(q, DPHY_TX_CTRL(0), 0x100);
+    g_assert_cmphex(qtest_readl(q, DPHY_TX_CTRL(0)), ==, 0);
+
+    /* DSI0 link up on DPHY_TX0 in DSI mode */
+    dphy_power_on(q, DPHY_TX0);
+    qtest_writel(q, DSI0 + MCTL_DPHY_CFG0, link);
+    qtest_writel(q, DSI0 + MCTL_MAIN_EN, (1 << 3) | 1 | (0xf << 4));
+    g_assert_cmphex(qtest_readl(q, DSI0 + MCTL_MAIN_STS), ==, 0x3f);
+    qtest_writel(q, DSI0 + MCTL_MAIN_STS_CLR, 0x3f);
+    qtest_writel(q, DSI0 + MCTL_MAIN_STS_CTL, 1 | (1 << 16));
+
+    /* CSI mode: the PPI goes to CSI_TX_IF0, DSI0 sees no lock or ready */
+    qtest_writel(q, DPHY_TX_CTRL(0), 1);
+    g_assert_cmphex(qtest_readl(q, DSI0 + MCTL_MAIN_STS), ==, 0);
+    g_assert_cmphex(qtest_readl(q, DSI0 + MCTL_LANE_STS) & (1u << 17), ==, 0);
+    /* the PHY itself stays locked */
+    g_assert_true(dphy_locked(q, DPHY_TX0));
+    /* the lock's falling edge flags PLL_LOCK */
+    g_assert_cmphex(qtest_readl(q, DSI0 + MCTL_MAIN_STS_FLAG) & 1, ==, 1);
+    g_assert_true(qtest_get_irq(q, DSI0_SPI));
+    qtest_writel(q, DSI0 + MCTL_MAIN_STS_CLR, 0x3f);
+    qtest_writel(q, DSI0 + MCTL_MAIN_STS_CTL, 0);
+
+    /* reserved values connect neither */
+    qtest_writel(q, DPHY_TX_CTRL(0), 2);
+    g_assert_cmphex(qtest_readl(q, DSI0 + MCTL_MAIN_STS), ==, 0);
+    qtest_writel(q, DPHY_TX_CTRL(0), 3);
+    g_assert_cmphex(qtest_readl(q, DSI0 + MCTL_MAIN_STS), ==, 0);
+
+    /* DPHY_TX1_CTRL does not touch DPHY_TX0 */
+    qtest_writel(q, DPHY_TX_CTRL(0), 0);
+    qtest_writel(q, DPHY_TX_CTRL(1), 1);
+    g_assert_cmphex(qtest_readl(q, DSI0 + MCTL_MAIN_STS), ==, 0x3f);
+    g_assert_cmphex(qtest_readl(q, DSI0 + MCTL_LANE_STS) & (1u << 17), ==,
+                    1u << 17);
+
+    /* a machine reset returns DSI mode */
+    qtest_writel(q, DPHY_TX_CTRL(0), 1);
+    qtest_system_reset(q);
+    g_assert_cmphex(qtest_readl(q, DPHY_TX_CTRL(0)), ==, 0);
+    g_assert_cmphex(qtest_readl(q, DPHY_TX_CTRL(1)), ==, 0);
+    qtest_quit(q);
+}
+
 /* TRM 12.6.4.7.4.1: edge flags, clear, enables, the FUNC line. */
 static void test_flags_irq(void)
 {
@@ -770,6 +836,7 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-dsi/dphy-store", test_dphy_store);
     qtest_add_func("/j784s4-dsi/dphy-lane-tm", test_dphy_lane_tm);
     qtest_add_func("/j784s4-dsi/link", test_dsi_link);
+    qtest_add_func("/j784s4-dsi/ppi-sel", test_ppi_sel);
     qtest_add_func("/j784s4-dsi/flags-irq", test_flags_irq);
     qtest_add_func("/j784s4-dsi/direct-cmd", test_direct_cmd);
     qtest_add_func("/j784s4-dsi/func-routes", test_func_routes);

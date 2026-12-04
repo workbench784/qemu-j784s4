@@ -2038,6 +2038,64 @@ static void hdesc_write(QTestState *qts, uint64_t d, uint32_t len,
     }
 }
 
+static void test_starve_timer(void)
+{
+    QTestState *qts = start_args(ECHO_ARGS);
+    uint8_t tx[300], rx[300];
+
+    /* Rings: TX and RX in RING mode, CQ and FDQ in MESSAGE mode. */
+    g_assert_true(ring_cfg_mode(qts, PKT_TCHAN, PKT_TXR_MEM, 16, 0));
+    g_assert_true(ring_cfg_mode(qts, PKT_CQ, PKT_CQ_MEM, 16, 1));
+    g_assert_true(ring_cfg_mode(qts, PKT_RX, PKT_RX_MEM, 16, 0));
+    g_assert_true(ring_cfg_mode(qts, PKT_FDQ, PKT_FDQ_MEM, 16, 1));
+    g_assert_true(pkt_tx_ch_cfg(qts, PKT_TCHAN, PKT_CQ));
+    g_assert_true(rx_ch_cfg(qts, PKT_RX_VALID, PKT_RCHAN, PKT, 0xffff,
+                            PKT_FLOW, 1));
+    g_assert_true(pkt_flow_cfg(qts, PKT_FLOW, PKT_RX, PKT_FDQ, 4));
+    g_assert_true(psil(qts, PSIL_PAIR, NAVSS_DEV, 0x1000 + PKT_TCHAN, EP_TX));
+    g_assert_true(psil(qts, PSIL_PAIR, NAVSS_DEV, EP_RX, 0x9000 + PKT_RCHAN));
+    /* Enable as Linux does: peer first, then the channel. */
+    qtest_writel(qts, RCHANRT(PKT_RCHAN) + RT_PEER_RT_EN, CTL_EN);
+    qtest_writel(qts, RCHANRT(PKT_RCHAN) + RT_CTL, CTL_EN);
+    qtest_writel(qts, TCHANRT(PKT_TCHAN) + RT_PEER_RT_EN, CTL_EN);
+    qtest_writel(qts, TCHANRT(PKT_TCHAN) + RT_CTL, CTL_EN);
+
+    /*
+     * TRM 10.2.3.2.4.2: the retry rate comes from one timer all channels
+     * share, its period TIMEOUT_CNT (reset 40h: 256 ns at 250 MHz); the
+     * wait is at least TIMEOUT_CNT. Starved at 100 ns, the rchan looks at
+     * its FDQ again at the shared timer's tick at 512 ns, not at 356 ns.
+     */
+    g_assert_cmpint(qtest_clock_step(qts, 100), ==, 100);
+    for (int i = 0; i < sizeof(tx); i++) {
+        tx[i] = i ^ 0x5a;
+    }
+    qtest_memwrite(qts, PKT_TXBUF, tx, sizeof(tx));
+    hdesc_write(qts, PKT_TXD, sizeof(tx), PKT_CQ, PKT_TXBUF, sizeof(tx));
+    qtest_writeq(qts, PKT_TXR_MEM, PKT_TXD);
+    qtest_writel(qts, RING_RT(PKT_TCHAN) + RING_DB, 1);
+    g_usleep(20 * 1000);
+    g_assert_cmpuint(qtest_readl(qts, RING_RT(PKT_RX) + RING_OCC), ==, 0);
+
+    hdesc_write(qts, PKT_RXD(0), 0, 0, PKT_RXBUF(0), 2024);
+    qtest_writel(qts, PKT_RXD(0) + 12, 0);
+    qtest_writeq(qts, RING_FIFO(PKT_FDQ) + FIFO_TAIL + 0x1f8, PKT_RXD(0));
+    /* 356 ns: TIMEOUT_CNT after the starvation, no tick yet */
+    g_assert_cmpint(qtest_clock_step(qts, 256), ==, 356);
+    g_usleep(20 * 1000);
+    g_assert_cmpuint(qtest_readl(qts, RING_RT(PKT_RX) + RING_OCC), ==, 0);
+    g_assert_cmpint(qtest_clock_step(qts, 155), ==, 511);
+    g_usleep(20 * 1000);
+    g_assert_cmpuint(qtest_readl(qts, RING_RT(PKT_RX) + RING_OCC), ==, 0);
+    /* 512 ns: the shared timer's tick, the packet lands */
+    g_assert_cmpint(qtest_clock_step(qts, 1), ==, 512);
+    wait_occ(qts, PKT_RX, 1);
+    wait_occ(qts, PKT_CQ, 1);
+    qtest_memread(qts, PKT_RXBUF(0), rx, sizeof(rx));
+    g_assert_cmpint(memcmp(tx, rx, sizeof(tx)), ==, 0);
+    qtest_quit(qts);
+}
+
 static void test_pkt_echo(void)
 {
     QTestState *qts = start_args(ECHO_ARGS);
@@ -2147,6 +2205,180 @@ static void test_pkt_echo(void)
                        EP_TX));
     g_assert_true(psil(qts, PSIL_UNPAIR, NAVSS_DEV, EP_RX,
                        0x9000 + PKT_RCHAN));
+    qtest_quit(qts);
+}
+
+/*
+ * PSI-L drop on a packet-mode rchan (TRM 10.2.3.2.4.1): the echo returns
+ * what tchan 4 sends (to its thread 1, drop-tx-thread) with the drop
+ * signal, what tchan 5 sends (thread 0) without. The dropped packet
+ * reaches no queue of the host and leaves the free descriptor in its
+ * free queue; the next packet is received in that same descriptor.
+ */
+static void test_pkt_drop(void)
+{
+    QTestState *qts = start_args(ECHO_ARGS ",drop-tx-thread=0xca81");
+    uint8_t tx[200], rx[200], z[200] = { 0 };
+
+    g_assert_true(ring_cfg_mode(qts, PKT_TCHAN, PKT_TXR_MEM, 16, 0));
+    g_assert_true(ring_cfg_mode(qts, PKT_TCHAN + 1, PKT_TXR_MEM + 0x800,
+                                16, 0));
+    g_assert_true(ring_cfg_mode(qts, PKT_CQ, PKT_CQ_MEM, 16, 1));
+    g_assert_true(ring_cfg_mode(qts, PKT_RX, PKT_RX_MEM, 16, 0));
+    g_assert_true(ring_cfg_mode(qts, PKT_FDQ, PKT_FDQ_MEM, 16, 1));
+    g_assert_true(pkt_tx_ch_cfg(qts, PKT_TCHAN, PKT_CQ));
+    g_assert_true(pkt_tx_ch_cfg(qts, PKT_TCHAN + 1, PKT_CQ));
+    g_assert_true(rx_ch_cfg(qts, PKT_RX_VALID, PKT_RCHAN, PKT, 0xffff,
+                            PKT_FLOW, 1));
+    g_assert_true(pkt_flow_cfg(qts, PKT_FLOW, PKT_RX, PKT_FDQ, 4));
+    g_assert_true(psil(qts, PSIL_PAIR, NAVSS_DEV, 0x1000 + PKT_TCHAN,
+                       EP_TX + 1));
+    g_assert_true(psil(qts, PSIL_PAIR, NAVSS_DEV, 0x1001 + PKT_TCHAN,
+                       EP_TX));
+    g_assert_true(psil(qts, PSIL_PAIR, NAVSS_DEV, EP_RX, 0x9000 + PKT_RCHAN));
+    qtest_writel(qts, RCHANRT(PKT_RCHAN) + RT_PEER_RT_EN, CTL_EN);
+    qtest_writel(qts, RCHANRT(PKT_RCHAN) + RT_CTL, CTL_EN);
+    for (int t = 0; t < 2; t++) {
+        qtest_writel(qts, TCHANRT(PKT_TCHAN + t) + RT_PEER_RT_EN, CTL_EN);
+        qtest_writel(qts, TCHANRT(PKT_TCHAN + t) + RT_CTL, CTL_EN);
+    }
+
+    /* one free descriptor, its buffer cleared */
+    qtest_memwrite(qts, PKT_RXBUF(0), z, sizeof(z));
+    hdesc_write(qts, PKT_RXD(0), 0, 0, PKT_RXBUF(0), 2024);
+    qtest_writel(qts, PKT_RXD(0) + 12, 0);
+    qtest_writeq(qts, RING_FIFO(PKT_FDQ) + FIFO_TAIL + 0x1f8, PKT_RXD(0));
+    g_assert_cmpuint(qtest_readl(qts, RING_RT(PKT_FDQ) + RING_OCC), ==, 1);
+
+    /* The dropped packet: sent (its Tx completion), nothing received. */
+    for (int i = 0; i < sizeof(tx); i++) {
+        tx[i] = i * 5 + 1;
+    }
+    qtest_memwrite(qts, PKT_TXBUF, tx, sizeof(tx));
+    hdesc_write(qts, PKT_TXD, sizeof(tx), PKT_CQ, PKT_TXBUF, sizeof(tx));
+    qtest_writeq(qts, PKT_TXR_MEM, PKT_TXD);
+    qtest_writel(qts, RING_RT(PKT_TCHAN) + RING_DB, 1);
+    wait_occ(qts, PKT_CQ, 1);
+    g_assert_cmphex(qtest_readq(qts, RING_FIFO(PKT_CQ) + FIFO_HEAD + 0x1f8),
+                    ==, PKT_TXD);
+    g_usleep(20 * 1000);
+    g_assert_cmpuint(qtest_readl(qts, TCHANRT(PKT_TCHAN) + RT_PCNT), ==, 1);
+    g_assert_cmpuint(qtest_readl(qts, RING_RT(PKT_RX) + RING_OCC), ==, 0);
+    g_assert_cmpuint(qtest_readl(qts, RING_RT(PKT_FDQ) + RING_OCC), ==, 1);
+    g_assert_cmpuint(qtest_readl(qts, RCHANRT(PKT_RCHAN) + RT_PCNT), ==, 0);
+    qtest_memread(qts, PKT_RXBUF(0), rx, sizeof(rx));
+    g_assert_cmpint(memcmp(rx, z, sizeof(rx)), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, RCHANRT(PKT_RCHAN) + RT_CTL), ==, CTL_EN);
+
+    /* Only that packet went: the next one lands in the same descriptor. */
+    hdesc_write(qts, PKT_TXD + 0x100, sizeof(tx), PKT_CQ, PKT_TXBUF,
+                sizeof(tx));
+    qtest_writeq(qts, PKT_TXR_MEM + 0x800, PKT_TXD + 0x100);
+    qtest_writel(qts, RING_RT(PKT_TCHAN + 1) + RING_DB, 1);
+    wait_occ(qts, PKT_RX, 1);
+    g_assert_cmphex(qtest_readq(qts, PKT_RX_MEM), ==, PKT_RXD(0));
+    g_assert_cmpuint(qtest_readl(qts, RING_RT(PKT_FDQ) + RING_OCC), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, PKT_RXD(0)) & 0x3fffff, ==, sizeof(tx));
+    g_assert_cmphex(qtest_readl(qts, PKT_RXD(0) + 12) >> 16, ==, 0x0101);
+    qtest_memread(qts, PKT_RXBUF(0), rx, sizeof(rx));
+    g_assert_cmpint(memcmp(tx, rx, sizeof(tx)), ==, 0);
+    g_assert_cmpuint(qtest_readl(qts, RCHANRT(PKT_RCHAN) + RT_PCNT), ==, 1);
+    qtest_quit(qts);
+}
+
+/*
+ * PSI-L drop on a third-party (TR-mode, type 10) rchan (TRM
+ * 10.2.3.2.5.4.2, 10.1.2.4.1.1.2): what tchan 4 sends (to the echo's
+ * drop-tx-thread) comes back with the drop signal. Its data is thrown
+ * away; at its EOP the TR it would fill completes without data, response
+ * type 2 (aborted error, byte 0 = 02h), and its descriptor goes to the
+ * return queue. The next packet (tchan 5, no drop) fills the next
+ * descriptor normally (response 0).
+ */
+#define TRD(n)              (RAM + 0x108000 + (n) * 0x100)
+
+static void trd_write(QTestState *qts, uint64_t d, uint64_t buf,
+                      uint16_t len, uint16_t ring)
+{
+    uint8_t z[0x100] = { 0 };
+
+    qtest_memwrite(qts, d, z, sizeof(z));
+    qtest_writel(qts, d, 3U << 30);             /* TR descriptor, 1 TR */
+    qtest_writel(qts, d + 4, (2U << 24) | 0x3fff);  /* 64-byte TRs */
+    qtest_writel(qts, d + 8, ring);
+    qtest_writel(qts, d + 64, 1);               /* type 1 */
+    qtest_writew(qts, d + 64 + 4, len);         /* ICNT0 */
+    qtest_writew(qts, d + 64 + 6, 1);           /* ICNT1 */
+    qtest_writeq(qts, d + 64 + 8, buf);
+    qtest_writel(qts, d + 64 + 16, len);        /* DIM1 */
+    qtest_writel(qts, d + 128, 0xffffffff);     /* its response */
+}
+
+static void test_tr_drop(void)
+{
+    QTestState *qts = start_args(ECHO_ARGS ",drop-tx-thread=0xca81");
+    uint8_t tx[200], rx[200], z[200] = { 0 };
+
+    g_assert_true(ring_cfg_mode(qts, PKT_TCHAN, PKT_TXR_MEM, 16, 0));
+    g_assert_true(ring_cfg_mode(qts, PKT_TCHAN + 1, PKT_TXR_MEM + 0x800,
+                                16, 0));
+    g_assert_true(ring_cfg_mode(qts, PKT_CQ, PKT_CQ_MEM, 16, 1));
+    g_assert_true(ring_cfg_mode(qts, PKT_RX, PKT_RX_MEM, 16, 1));
+    g_assert_true(ring_cfg_mode(qts, PKT_FDQ, PKT_FDQ_MEM, 16, 1));
+    g_assert_true(pkt_tx_ch_cfg(qts, PKT_TCHAN, PKT_CQ));
+    g_assert_true(pkt_tx_ch_cfg(qts, PKT_TCHAN + 1, PKT_CQ));
+    g_assert_true(rx_ch_cfg(qts, 0x5e1f, PKT_RCHAN, 10, PKT_RX, 0, 0));
+    g_assert_true(pkt_flow_cfg(qts, PKT_RCHAN, PKT_RX, PKT_FDQ, 4));
+    g_assert_true(psil(qts, PSIL_PAIR, NAVSS_DEV, 0x1000 + PKT_TCHAN,
+                       EP_TX + 1));
+    g_assert_true(psil(qts, PSIL_PAIR, NAVSS_DEV, 0x1001 + PKT_TCHAN,
+                       EP_TX));
+    g_assert_true(psil(qts, PSIL_PAIR, NAVSS_DEV, EP_RX, 0x9000 + PKT_RCHAN));
+    qtest_writel(qts, RCHANRT(PKT_RCHAN) + RT_PEER_RT_EN, CTL_EN);
+    qtest_writel(qts, RCHANRT(PKT_RCHAN) + RT_CTL, CTL_EN);
+    for (int t = 0; t < 2; t++) {
+        qtest_writel(qts, TCHANRT(PKT_TCHAN + t) + RT_PEER_RT_EN, CTL_EN);
+        qtest_writel(qts, TCHANRT(PKT_TCHAN + t) + RT_CTL, CTL_EN);
+    }
+
+    /* two TR descriptors of one 200-byte TR each, buffers cleared */
+    for (int n = 0; n < 2; n++) {
+        qtest_memwrite(qts, PKT_RXBUF(n), z, sizeof(z));
+        trd_write(qts, TRD(n), PKT_RXBUF(n), sizeof(tx), PKT_RX);
+        qtest_writeq(qts, RING_FIFO(PKT_FDQ) + FIFO_TAIL + 0x1f8, TRD(n));
+    }
+    g_assert_cmpuint(qtest_readl(qts, RING_RT(PKT_FDQ) + RING_OCC), ==, 2);
+
+    /* The dropped packet: its TR flushed with 02h, no data written. */
+    for (int i = 0; i < sizeof(tx); i++) {
+        tx[i] = i * 7 + 3;
+    }
+    qtest_memwrite(qts, PKT_TXBUF, tx, sizeof(tx));
+    hdesc_write(qts, PKT_TXD, sizeof(tx), PKT_CQ, PKT_TXBUF, sizeof(tx));
+    qtest_writeq(qts, PKT_TXR_MEM, PKT_TXD);
+    qtest_writel(qts, RING_RT(PKT_TCHAN) + RING_DB, 1);
+    wait_occ(qts, PKT_CQ, 1);
+    wait_occ(qts, PKT_RX, 1);
+    g_assert_cmphex(qtest_readq(qts, RING_FIFO(PKT_RX) + FIFO_HEAD + 0x1f8),
+                    ==, TRD(0));
+    g_assert_cmphex(qtest_readl(qts, TRD(0) + 128) & 0xff, ==, 0x02);
+    qtest_memread(qts, PKT_RXBUF(0), rx, sizeof(rx));
+    g_assert_cmpint(memcmp(rx, z, sizeof(rx)), ==, 0);
+    g_assert_cmpuint(qtest_readl(qts, RING_RT(PKT_FDQ) + RING_OCC), ==, 1);
+    g_assert_cmphex(qtest_readl(qts, RCHANRT(PKT_RCHAN) + RT_CTL), ==, CTL_EN);
+
+    /* The next packet is received normally in the next descriptor. */
+    hdesc_write(qts, PKT_TXD + 0x100, sizeof(tx), PKT_CQ, PKT_TXBUF,
+                sizeof(tx));
+    qtest_writeq(qts, PKT_TXR_MEM + 0x800, PKT_TXD + 0x100);
+    qtest_writel(qts, RING_RT(PKT_TCHAN + 1) + RING_DB, 1);
+    wait_occ(qts, PKT_RX, 1);
+    g_assert_cmphex(qtest_readq(qts, RING_FIFO(PKT_RX) + FIFO_HEAD + 0x1f8),
+                    ==, TRD(1));
+    g_assert_cmphex(qtest_readl(qts, TRD(1) + 128) & 0xff, ==, 0);
+    qtest_memread(qts, PKT_RXBUF(1), rx, sizeof(rx));
+    g_assert_cmpint(memcmp(tx, rx, sizeof(tx)), ==, 0);
+    g_assert_cmpuint(qtest_readl(qts, RING_RT(PKT_FDQ) + RING_OCC), ==, 0);
     qtest_quit(qts);
 }
 
@@ -2353,7 +2585,8 @@ static void test_cpsw_tx_maxlen(void)
                        CPSW1_TX));
     qtest_writel(qts, TCHANRT(PKT_TCHAN) + RT_PEER_RT_EN, CTL_EN);
     qtest_writel(qts, TCHANRT(PKT_TCHAN) + RT_CTL, CTL_EN);
-    qtest_writel(qts, CPSW1 + CPSW_NU_CONTROL, 1U << 2);   /* P0_ENABLE */
+    qtest_writel(qts, CPSW1 + CPSW_NU_CONTROL, (1U << 2) |
+        (1U << 14));   /* P0_ENABLE, P0_RX_PAD */
     qtest_writel(qts, CPSW1 + CPSW_STAT_PORT_EN, 3);
     qtest_writel(qts, CPSW1 + CPSW_P1_MAC_CONTROL, 0xa1);  /* GMII_EN */
 
@@ -2421,7 +2654,8 @@ static void test_cpsw_tx_line_rate(void)
                        CPSW1_TX));
     qtest_writel(qts, TCHANRT(PKT_TCHAN) + RT_PEER_RT_EN, CTL_EN);
     qtest_writel(qts, TCHANRT(PKT_TCHAN) + RT_CTL, CTL_EN);
-    qtest_writel(qts, CPSW1 + CPSW_NU_CONTROL, 1U << 2);   /* P0_ENABLE */
+    qtest_writel(qts, CPSW1 + CPSW_NU_CONTROL, (1U << 2) |
+        (1U << 14));   /* P0_ENABLE, P0_RX_PAD */
     qtest_writel(qts, CPSW1 + CPSW_STAT_PORT_EN, 3);
     qtest_writel(qts, CPSW1 + CPSW_P1_MAC_CONTROL, 0xa1);  /* GMII_EN */
 
@@ -2576,7 +2810,8 @@ static void test_cpsw_vlan_host(void)
     qtest_writel(qts, TCHANRT(PKT_TCHAN) + RT_PEER_RT_EN, CTL_EN);
     qtest_writel(qts, TCHANRT(PKT_TCHAN) + RT_CTL, CTL_EN);
     /* P0_ENABLE, VLAN_AWARE: egress is CPSW_CONTROL's (12.2.1.2.6.1.13) */
-    qtest_writel(qts, CPSW1 + CPSW_NU_CONTROL, (1U << 2) | (1U << 1));
+    qtest_writel(qts, CPSW1 + CPSW_NU_CONTROL, (1U << 2) | (1U << 14) |
+        (1U << 1));
     qtest_writel(qts, CPSW1 + CPSW_P1_MAC_CONTROL, 0xa1);  /* GMII_EN */
     qtest_writel(qts, CPSW1 + CPSW_P0_FLOW_ID, PKT_FLOW);
     /*
@@ -2649,7 +2884,8 @@ static void test_cpsw_csum(void)
     qtest_writel(qts, RCHANRT(PKT_RCHAN) + RT_CTL, CTL_EN);
     qtest_writel(qts, TCHANRT(PKT_TCHAN) + RT_PEER_RT_EN, CTL_EN);
     qtest_writel(qts, TCHANRT(PKT_TCHAN) + RT_CTL, CTL_EN);
-    qtest_writel(qts, CPSW1 + CPSW_NU_CONTROL, 1U << 2);   /* P0_ENABLE */
+    qtest_writel(qts, CPSW1 + CPSW_NU_CONTROL, (1U << 2) |
+        (1U << 14));   /* P0_ENABLE, P0_RX_PAD */
     qtest_writel(qts, CPSW1 + CPSW_P1_MAC_CONTROL, 0xa1);  /* GMII_EN */
     qtest_writel(qts, CPSW1 + CPSW_P0_FLOW_ID, PKT_FLOW);
     qtest_writel(qts, CPSW1 + CPSW_ALE_CONTROL, (1U << 31) | (1U << 4));
@@ -2890,6 +3126,9 @@ int main(int argc, char **argv)
     qtest_add_func("/ti-k3-udmap/pkt-cfg", test_pkt_cfg);
     qtest_add_func("/ti-k3-udmap/pkt-psil-pair", test_pkt_psil_pair);
     qtest_add_func("/ti-k3-udmap/pkt-echo", test_pkt_echo);
+    qtest_add_func("/ti-k3-udmap/starve-timer", test_starve_timer);
+    qtest_add_func("/ti-k3-udmap/pkt-drop", test_pkt_drop);
+    qtest_add_func("/ti-k3-udmap/tr-drop", test_tr_drop);
     qtest_add_func("/ti-k3-udmap/pkt-psloc", test_pkt_psloc);
     qtest_add_func("/ti-k3-udmap/cpsw-rx-tdown", test_cpsw_rx_tdown);
 #ifdef CONFIG_SLIRP

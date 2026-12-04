@@ -183,6 +183,14 @@ void ti_k3_vim_ecc_inject(TIK3VimState *s, uint32_t ctrl, uint32_t row)
     }
 }
 
+void ti_k3_vim_set_ecc_report(TIK3VimState *s,
+                              void (*fn)(void *opaque, uint32_t row),
+                              void *opaque)
+{
+    s->ecc_report = fn;
+    s->ecc_report_opaque = opaque;
+}
+
 /*
  * Vector @n as a vector load reads it: DEDVEC under a forced double-bit
  * error. @load: a real load (uses up an ERROR_ONCE force).
@@ -195,6 +203,10 @@ static uint32_t vim_vector_load(TIK3VimState *s, unsigned n, bool load)
     if (!(f & (VIM_ECC_FORCE_SEC | VIM_ECC_FORCE_DED)) ||
         (!(f & VIM_ECC_FORCE_N_ROW) && s->ecc_row != n)) {
         return s->vec[n];
+    }
+    if (load && s->ecc_report) {
+        /* logged by the aggregator: count, row, status and ESM event */
+        s->ecc_report(s->ecc_report_opaque, n);
     }
     if (load && (f & VIM_ECC_ERROR_ONCE)) {
         s->ecc_ctrl &= ~(VIM_ECC_FORCE_SEC | VIM_ECC_FORCE_DED);

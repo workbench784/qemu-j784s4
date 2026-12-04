@@ -253,6 +253,76 @@ static void test_midr_r1p0(void)
     qtest_quit(qts);
 }
 
+/*
+ * TRM 6.2.2.9.1: while an A72 core is in WFI or WFE its CPU ECC aggregator
+ * (COMPUTE_CLUSTER0_A72SSn_COREc_ECC_AGGR, TRM Table 2-1) cannot be reached,
+ * and the cluster's L2 aggregator (A72SSn_COMMON_ECC_AGGR) not while the L2
+ * is in WFI; the access ends in an error response, which reads 0 here. Their
+ * ECC_REV (+0h) otherwise reads 66A03A01h (workbook sheet 43). The busy
+ * stub stores the mailbox magic and spins (b .), the words of the stub
+ * above.
+ */
+#define A72SS_COMMON(n) (0x4d20010000ULL + 0x10000ULL * (n))
+#define A72SS_CORE(n, c) (A72SS_COMMON(n) + 0x400ULL * ((c) + 1))
+#define ECC_REV_A72     0x66a03a01u
+
+static const uint32_t busy_code[] = {
+    0xd2ae0002, 0xf2840002, 0x529e01a6, 0x72ac01a6, 0xb9000046, 0x14000000,
+};
+static char *busy_path;
+
+static QTestState *start_busy(void)
+{
+    QTestState *qts;
+    gint64 end;
+
+    qts = qtest_initf("-machine j784s4-evm -accel tcg "
+                      "-device loader,file=%s,addr=0x%" PRIx64 ",cpu-num=0",
+                      busy_path, (uint64_t)STUB_BASE);
+    end = g_get_monotonic_time() + 60 * G_USEC_PER_SEC;
+    while (qtest_readl(qts, MBOX + MB_MAGIC) != 0x600df00du) {
+        g_assert(g_get_monotonic_time() < end);
+        g_usleep(2000);
+    }
+    return qts;
+}
+
+/*
+ * A4 and P5 (6.2.2.9.1). Core 0 of A72SS0 parked in WFI, cores 1-3 and
+ * all of A72SS1 off: core 0's aggregator and A72SS0's L2 one answer with
+ * an error; core 1's (off) and A72SS1's (cluster off) answer.
+ */
+static void test_ecc_aggr_wfi(void)
+{
+    QTestState *qts = start();
+    gint64 end = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+
+    /* the stub reaches its wfi just after the magic */
+    while (qtest_readl(qts, A72SS_CORE(0, 0)) != 0) {
+        g_assert(g_get_monotonic_time() < end);
+        g_usleep(2000);
+    }
+    g_assert_cmphex(qtest_readl(qts, A72SS_COMMON(0)), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, A72SS_CORE(0, 1)), ==, ECC_REV_A72);
+    g_assert_cmphex(qtest_readl(qts, A72SS_CORE(0, 3)), ==, ECC_REV_A72);
+    g_assert_cmphex(qtest_readl(qts, A72SS_COMMON(1)), ==, ECC_REV_A72);
+    g_assert_cmphex(qtest_readl(qts, A72SS_CORE(1, 0)), ==, ECC_REV_A72);
+    qtest_quit(qts);
+}
+
+/*
+ * A4 and P5, the other side: with core 0 running (not in WFI or WFE) its
+ * aggregator and the L2 one answer.
+ */
+static void test_ecc_aggr_running(void)
+{
+    QTestState *qts = start_busy();
+
+    g_assert_cmphex(qtest_readl(qts, A72SS_CORE(0, 0)), ==, ECC_REV_A72);
+    g_assert_cmphex(qtest_readl(qts, A72SS_COMMON(0)), ==, ECC_REV_A72);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     GError *err = NULL;
@@ -263,6 +333,10 @@ int main(int argc, char **argv)
     g_assert_no_error(err);
     g_assert(write(fd, stub_code, sizeof(stub_code)) == sizeof(stub_code));
     close(fd);
+    fd = g_file_open_tmp("j784s4-a72ss-doc-busy-XXXXXX", &busy_path, &err);
+    g_assert_no_error(err);
+    g_assert(write(fd, busy_code, sizeof(busy_code)) == sizeof(busy_code));
+    close(fd);
 
     qtest_add_func("/j784s4-a72ss-doc-behav/two-quad-clusters",
                    test_two_quad_clusters);
@@ -272,7 +346,12 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-a72ss-doc-behav/gicv3-cpuif", test_gicv3_cpuif);
     qtest_add_func("/j784s4-a72ss-doc-behav/pmuv3", test_pmuv3);
     qtest_add_func("/j784s4-a72ss-doc-behav/midr-r1p0", test_midr_r1p0);
+    qtest_add_func("/j784s4-a72ss-doc-behav/ecc-aggr-wfi", test_ecc_aggr_wfi);
+    qtest_add_func("/j784s4-a72ss-doc-behav/ecc-aggr-running",
+                   test_ecc_aggr_running);
     ret = g_test_run();
+    unlink(busy_path);
+    g_free(busy_path);
     unlink(stub_path);
     g_free(stub_path);
     return ret;

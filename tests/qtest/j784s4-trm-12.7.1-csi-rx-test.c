@@ -2,7 +2,7 @@
  * Behaviour cases of TRM 12.7.1 (CSI_RX_IF) that the area's tests leave
  * open (TRM 12.7.1).
  *
- * Rows 12.7.1-2, -7, -21, -23, -35, -36, -40 and -57 (each case says
+ * Rows 12.7.1-2, -7, -8, -21, -23, -35, -36, -40 and -57 (each case says
  * which).  Row 12.7.1-7
  * (TRM 12.7.1.3.1): the 32 shim register sets DMACNTX_j map a
  * virtual channel and data type to their own PSI-L thread 0x4940 + 0x20 n
@@ -506,6 +506,103 @@ static void test_source_property(void)
     qtest_quit(q);
 }
 
+/*
+ * Row 12.7.1-8 (TRM 12.7.1.3.1: the shim re-formats the data so that it
+ * lands in memory in the organisation other IPs expect; 12.7.1.3.5
+ * Figures 12-517 to 12-523).  The source sends one channel on VC 2 in
+ * the data type under test; context 5 takes it into a type 1 TR of two
+ * 4096-byte rows that moves on at each EOL (EOL_ADV 1), so row 0 holds
+ * line 0 as stored and row 1 line 1.  The source's bytes on the link
+ * (frame 0): 80h at offset 4k, 90h at 4k + 2, (offset >> 1) & FFh at the
+ * odd ones.  Unpacked samples sit LSB-aligned, zero-extended, in 8-bit
+ * (RAW6-8), 16-bit (RAW10-16, YUV422-10, RGB444-565) or 32-bit (RAW20,
+ * RGB666/888) containers (Figures 12-518, 12-521, 12-522), from the MIPI
+ * CSI-2 packing (RAW10 bytes 80 00 90 01 80: the MSBs 80 00 90 01, LSBs
+ * 80h: samples 200h 000h 240h 006h); RAW12 with PCK12_CFG packed
+ * (Figure 12-523); YUV422 in the YUV422_MODE_CFG order (Figure 12-518).
+ */
+typedef struct UnpackCase {
+    const char *name;
+    uint32_t dt;
+    uint32_t cntx;              /* DMACNTX_5 bits besides EN, VC, DT */
+    uint32_t line;              /* bytes of a line in memory */
+    uint32_t w[2];              /* the first two 32-bit words of line 0 */
+    uint32_t l1;                /* the first word of line 1 */
+} UnpackCase;
+
+#define SIZE16          (1U << 20)
+#define SIZE32          (2U << 20)
+#define PCK12           BIT(18)
+#define YUV(m)          ((uint32_t)(m) << 26)
+
+static const UnpackCase unpack_cases[] = {
+    { "raw6",   0x28, 0,      640,  { 0x24000200, 0x00280001 }, 0x240f0200 },
+    { "raw8",   0x2a, 0,      640,  { 0x01900080, 0x03900280 }, 0x41904080 },
+    { "raw10",  0x2b, SIZE16, 1280, { 0x00000200, 0x00060240 }, 0x02400200 },
+    { "raw12",  0x2c, SIZE16, 1280, { 0x00090800, 0x08000012 }, 0x0e090800 },
+    { "raw12-packed", 0x2c, SIZE16 | PCK12, 960,
+      { 0x12009800, 0x89008000 }, 0x12e09800 },
+    { "raw14",  0x2d, SIZE16, 1280, { 0x000a2000, 0x00642400 }, 0x0c0a2000 },
+    { "raw16",  0x2e, SIZE16, 1280, { 0x01900080, 0x03900280 }, 0x81908080 },
+    { "raw20",  0x2f, SIZE32, 2560, { 0x00080000, 0x00090018 }, 0x00080200 },
+    { "rgb444", 0x20, SIZE16, 1280, { 0x00380010, 0x00780050 }, 0x08380810 },
+    { "rgb555", 0x21, SIZE16, 1280, { 0x00d00040, 0x01d00140 }, 0x40d04040 },
+    { "rgb565", 0x22, SIZE16, 1280, { 0x01900080, 0x03900280 }, 0x81908080 },
+    { "rgb666", 0x23, SIZE32, 2560, { 0x00000080, 0x00000064 }, 0x0000d080 },
+    { "rgb888", 0x24, SIZE32, 2560, { 0x00900080, 0x00028001 }, 0x0090c080 },
+    { "yuv422-10-mode11", 0x1f, SIZE16 | YUV(3), 2560,
+      { 0x00000200, 0x00060240 }, 0x00800200 },
+    { "yuv422-10-mode10", 0x1f, SIZE16 | YUV(2), 2560,
+      { 0x00000240, 0x00060200 }, 0x00800240 },
+    { "yuv422-10-mode00", 0x1f, SIZE16 | YUV(0), 2560,
+      { 0x02400000, 0x02000006 }, 0x02400080 },
+    { "yuv422-8-mode11", 0x1e, YUV(3), 1280,
+      { 0x01900080, 0x03900280 }, 0x81908080 },
+};
+
+static void test_unpack(const void *data)
+{
+    const UnpackCase *c = data;
+    QTestState *q = qtest_init("-machine j784s4-evm,offscope-alarm=off");
+    uint64_t b = CSI(2), rt = BC_RCHANRT, rr = BC_RINGRT + 16 * 0x2000;
+    uint64_t d = DDR + 0x2000, buf = DDR + 0x10000;
+    g_autofree char *src = g_strdup_printf("2:%x", c->dt);
+
+    rx_ready(q);
+    /* one type 1 TR: 2 rows of 4096 bytes, EOL_ADV 1 (next row at EOL) */
+    qtest_writel(q, d + 0x20, 1 | (1U << 28));
+    qtest_writew(q, d + 0x24, 4096);                    /* icnt0 */
+    qtest_writew(q, d + 0x26, 2);                       /* icnt1 */
+    qtest_writel(q, d + 0x30, 4096);                    /* dim1 */
+    g_assert_true(set_source(q, 2, src));
+    qtest_writel(q, b + SH_DMACNTX(5),
+                 BIT(31) | c->cntx | (2 << 6) | c->dt);
+    phy_link_up(q, 2);
+    qtest_writel(q, b + CORE_S_CTRL(0), 1);
+    qtest_writel(q, b + SH_CNTL, 1);
+    qtest_clock_step(q, 40 * 1000 * 1000);                  /* one frame */
+    g_assert_cmphex(qtest_readl(q, rr + 0x1018), ==, 1);        /* ROCC */
+    g_assert_cmphex(qtest_readl(q, rt + 0x400), ==, 1);         /* PCNT */
+    /* two lines stored, each one short of the 4096-byte row */
+    g_assert_cmphex(qtest_readl(q, rt + 0x408), ==, 2 * c->line); /* BCNT */
+    g_assert_cmphex(qtest_readl(q, d + 0x40), ==, 0x25);   /* SHORT_LINE */
+    g_assert_cmphex(qtest_readl(q, buf), ==, c->w[0]);
+    g_assert_cmphex(qtest_readl(q, buf + 4), ==, c->w[1]);
+    g_assert_cmphex(qtest_readl(q, buf + c->line), ==, 0);
+    g_assert_cmphex(qtest_readl(q, buf + 4096 + c->line), ==, 0);
+    g_assert_cmphex(qtest_readl(q, buf + 4096), ==, c->l1);
+    if (c->dt == 0x2b) {
+        /* RAW10 line 0's last group: bytes 8D 80 8E 90, LSBs 8Fh */
+        g_assert_cmphex(qtest_readl(q, buf + 1272), ==, 0x02030237);
+        g_assert_cmphex(qtest_readl(q, buf + 1276), ==, 0x02420238);
+    }
+    if (c->cntx & PCK12) {
+        /* samples 637-639 (DD8h, DEFh, 90Dh) end line 0 at byte 959 */
+        g_assert_cmphex(qtest_readl(q, buf + 956), ==, 0x90ddefdd);
+    }
+    qtest_quit(q);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -525,5 +622,12 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-trm-12.7.1-csi-rx/monitor-vc", test_monitor_vc);
     qtest_add_func("/j784s4-trm-12.7.1-csi-rx/source-property",
                    test_source_property);
+    for (size_t i = 0; i < ARRAY_SIZE(unpack_cases); i++) {
+        g_autofree char *path =
+            g_strdup_printf("/j784s4-trm-12.7.1-csi-rx/unpack/%s",
+                            unpack_cases[i].name);
+
+        qtest_add_data_func(path, &unpack_cases[i], test_unpack);
+    }
     return g_test_run();
 }

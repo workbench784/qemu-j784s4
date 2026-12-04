@@ -78,6 +78,9 @@
  *   CPSW9G): LOCK is the lock of the SERDES lane that drives the port's
  *   Q/SGMII lane, LINK and MR_AN_COMPLETE need it besides the PHY's link,
  *   so STATUS reads 0 until TI's SERDES sequence has run.
+ *   With the SoC's interface select (ti_k3_cpsw_set_rgmii_sel(), the
+ *   J784S4's CPSW2Gs): the 2G's RGMII_STATUS reads the in-band status only
+ *   while the CTRL_MMR MODE_SEL selects RGMII (since 2026-12-02).
  * - Port modes (array port-modes, TI_K3_CPSW_MODE_*; none given: as
  *   above, no checks): in sgmii, qsgmii and usxgmii STATUS's LINK, LOCK
  *   and MR_AN_COMPLETE follow the PHY's link, in rgmii and rmii it reads
@@ -256,6 +259,9 @@
  * TX checksum kept 0 unless CHECKSUM_INV (Figure 12-94).
  * Inferred, not measured: padding to 60 bytes towards the host (the TRM
  * gives the padding on egress to the wire and on host ingress only).
+ * Host ingress (TRM 12.2.1.2.8.2): a packet under 60 bytes without
+ * PASS_CRC is padded to 60 only with CPSW_CONTROL P0_RX_PAD, and dropped
+ * (port 0 RX bottom of FIFO drop from 17 bytes) without it.
  */
 
 #include "qemu/osdep.h"
@@ -323,6 +329,8 @@
 #define NU_CONTROL              0x004
 #define NU_STAT_PORT_EN         0x014
 #define NU_SOFT_IDLE            0x01c
+#define NU_VLAN_LTYPE           0x050
+#define NU_CTL_S_CN_SWITCH      (1u << 0)
 #define NU_CTL_VLAN_AWARE       (1u << 1)
 #define NU_CTL_P0_ENABLE        (1u << 2)
 #define NU_CTL_P0_TX_CRC_REMOVE (1u << 13)
@@ -376,6 +384,7 @@
 #define MDIO_CTL_ENABLE         (1u << 30)
 #define MDIO_CTL_HIGHEST_USER   (1u << 24)  /* 28:24 = 1, read-only */
 #define MDIO_CTL_FAULT          (1u << 19)
+#define MDIO_CTL_INT_TEST       (1u << 17)  /* INT_TEST_ENABLE */
 #define MDIO_CTL_RESET          0x810000ff
 #define MDIO_CTL_WMASK          0x401effff  /* ENABLE, 20:16, CLKDIV */
 #define MDIO_UA_GO              (1u << 31)
@@ -404,6 +413,7 @@
 #define ST_RXBROADCAST          (0x04 / 4)
 #define ST_RXMULTICAST          (0x08 / 4)
 #define ST_RXOVERSIZED          (0x18 / 4)
+#define ST_RXUNDERSIZED         (0x20 / 4)
 #define ST_ALE_DROP             (0x28 / 4)
 #define ST_PORTMASK_DROP        (0x88 / 4)
 #define ST_ALE_POL_MATCH        (0xc0 / 4)  /* sheet 69 STAT_n_ALE_POL_MATCH */
@@ -1258,6 +1268,12 @@ static bool cpsw_mdio_write(TIK3CpswState *s, hwaddr off, uint32_t val)
     /* HW-VERIFY(cpsw): CPSW_MDIO_LINK_INT_RAW_REG and CPSW_MDIO_LINK_INT_MASKED_REG bits clear when written 1 and keep their value when written 0; TI: sheets 70/71 give the fields as R/W with no clear rule, TRM 12.2.2.3.5.5 says only that the MDIO_LINKINT event is captured in the register; check: U-Boot on the EVM, MCU_CPSW0 with MDIO enabled: mw.l 0x46000F84 0x40 (USER_PHY_SEL_0: LINKINT_ENABLE, PHYADR_MON 0), unplug and replug the MCU RGMII cable, md.l 0x46000F10 1 shows bit 0; mw.l 0x46000F10 0 must leave it set and mw.l 0x46000F10 1 must clear it */
     case MDIO_LINK_INT_RAW:
     case MDIO_LINK_INT_MASKED:
+        if (off == MDIO_LINK_INT_RAW && (s->mdio_control & MDIO_CTL_INT_TEST)) {
+            /* HW-VERIFY(cpsw): with MDIO_CONTROL INT_TEST_ENABLE (bit 17) set, a 1 written to LINK_INT_RAW / USER_INT_RAW bit n sets that raw bit (and so the masked bit and MDIO_PEND when unmasked) instead of clearing it, and a 0 leaves it; with the enable clear, writes clear as before; TI: sheets 70/71 name bit 17 only "Interrupt test enable" and the RAW fields R/W, no rule; the model follows the classic TI MDIO text (INTTESTENB lets the host set USERINTRAW and LINKINTRAW for test purposes); check: U-Boot on the EVM, MCU_CPSW0: mw.l 0x46000F04 0x40020000 (ENABLE, INT_TEST_ENABLE), mw.l 0x46000F20 1, md.l 0x46000F20 1 must show 1; mw.l 0x46000F04 0x40000000, mw.l 0x46000F20 1 must clear it */
+            s->mdio_link_int_raw |= val & 3;
+            cpsw_mdio_update_irq(s);
+            return true;
+        }
         s->mdio_link_int_raw &= ~(val & 3);
         cpsw_mdio_update_irq(s);
         return true;
@@ -1271,6 +1287,12 @@ static bool cpsw_mdio_write(TIK3CpswState *s, hwaddr off, uint32_t val)
         return true;
     case MDIO_USER_INT_RAW:
     case MDIO_USER_INT_MASKED:
+        if (off == MDIO_USER_INT_RAW && (s->mdio_control & MDIO_CTL_INT_TEST)) {
+            /* INT_TEST_ENABLE: a written 1 sets the raw bit (HW-VERIFY above) */
+            s->mdio_user_int_raw |= val & 3;
+            cpsw_mdio_update_irq(s);
+            return true;
+        }
         s->mdio_user_int_raw &= ~(val & 3);
         cpsw_mdio_update_irq(s);
         return true;
@@ -1838,6 +1860,15 @@ static bool cpsw_host_up(TIK3CpswState *s)
     return s->nu[NU_CONTROL / 4] & NU_CTL_P0_ENABLE;
 }
 
+/* HW-VERIFY(cpsw): on MCU_CPSW0 a frame longer than 2024 bytes with its FCS is a long frame whatever a larger RX_MAXLEN (port 0 or port 1) holds: dropped and counted in RXOVERSIZEDFRAMES as for RX_MAXLEN (or, with RX_CEF_EN, cut at 2024), and RX_MAXLEN still reads back the value written; TI: 12.2.1.1.1 gives MCU_CPSW0 a "Maximum frame size of 2024 bytes" and 12.2.1.1.2 lists 9600-byte frames as not supported, while CPSW_PN_RX_MAXLEN_REG keeps its 14-bit field (sheet 69) and no text says what a larger setting does; check: on the EVM, MCU_CPSW0 port 1 (0x46022024) RX_MAXLEN = 3000, from a link partner send frames of 2024 and 2025 bytes (with FCS) and read port 1 RXGOODFRAMES (0x4603A200) and RXOVERSIZEDFRAMES (0x4603A218): 1 and 1 */
+static uint32_t cpsw_rx_maxlen(TIK3CpswState *s, unsigned port)
+{
+    uint32_t v = (port ? cpsw_pn(s, port) : s->p0)[PN_RX_MAXLEN / 4] &
+                 RX_MAXLEN_MASK;
+
+    return s->max_frame ? MIN(v, s->max_frame) : v;
+}
+
 /*
  * Insert the TX checksum psdata word 2 asks for (bytes from 1). TRM
  * §12.2.1.2.8.2 Figure 12-94 (RX Control Data Word 2): 31:24 result byte,
@@ -1886,22 +1917,33 @@ static uint16_t cpsw_fold(uint32_t sum)
  * FRAGMENT and no error; their CHECKSUM_ADD (a "count", not specified
  * further) is left 0. A frame shorter than its IP lengths, other IPv6
  * extension headers and other protocols give 0 ("nothing detected").
+ * The tags skipped are those CPSW_VLAN_LTYPE names: its inner LTYPE
+ * (15:0) always, its outer LTYPE (31:16) only while CPSW_CONTROL
+ * S_CN_SWITCH (bit 0) is set (TRM 12.2.1.2.8.3, 12.2.2.3.8.3: "the
+ * S_CN_SWITCH bit ... must be set for the Outer VLAN L type to be
+ * supported"); behind an unsupported tag nothing is detected.
  * TI Linux 11.02.18 am65-cpsw-nuss.c am65_cpsw_nuss_rx_csum() skips its
  * own check for a valid, unfragmented packet without CHECKSUM_ERROR.
+ * HW-VERIFY(cpsw): IPv6 is checked only with UDP/TCP or a fragment header
+ * as the IPv6 next header; TI: 12.2.2.3.8.3.1.3/.4 give byte 21 = 11h/06h
+ * or 2Ch and name no other extension header; check: a UDP packet behind a
+ * hop-by-hop header to the host shows word 2 = 0 in am65_cpsw_nuss_rx_csum().
  */
-static uint32_t cpsw_rx_csum_info(const uint8_t *f, size_t len)
+static uint32_t cpsw_rx_csum_info(TIK3CpswState *s, const uint8_t *f,
+                                  size_t len)
 {
+    uint32_t lt = s->nu[NU_VLAN_LTYPE / 4];
     size_t l3 = 12, l4, l4len;
     uint32_t sum, info;
     unsigned proto;
     bool frag;
 
-    for (int i = 0; i < 2 && len >= l3 + 4; i++) {
-        uint16_t t = lduw_be_p(f + l3);
-
-        if (t != 0x8100 && t != 0x88a8) {
-            break;
-        }
+    /* HW-VERIFY(cpsw): the walk takes an outer tag (only with S_CN_SWITCH) and then an inner one, in that order, and no other; TI: 12.2.1.2.8.3 and 12.2.2.3.8.3.1 say only that offsets shift with one or two VLAN tags and that S_CN_SWITCH must be set for the outer LTYPE to be supported; check: Linux on the EVM with a debug print of psdata[2] in am65_cpsw_nuss_rx_csum(): send a UDP packet behind an 88A8h tag then an 8100h tag, with bit 0 of 0x46020004 (MCU_CPSW0 CPSW_CONTROL) clear and set; word 2 without IPV4_VALID when clear and with it when set means the model is right */
+    if ((s->nu[NU_CONTROL / 4] & NU_CTL_S_CN_SWITCH) && len >= l3 + 4 &&
+        lduw_be_p(f + l3) == (lt >> 16)) {
+        l3 += 4;
+    }
+    if (len >= l3 + 4 && lduw_be_p(f + l3) == (lt & 0xffff)) {
         l3 += 4;
     }
     if (len < l3 + 2) {
@@ -2009,6 +2051,7 @@ typedef struct CpswTxMeta {
     uint32_t host_ts;           /* host: RX Control Data Word 1 (psdata 1) */
     unsigned pri;               /* switch priority (cpsw_port_send) */
     bool bad_crc;               /* host: an error CRC passed (PASS_CRC) */
+    uint8_t in_crc[4];          /* the CRC the frame came in with */
 } CpswTxMeta;
 
 typedef struct CpswHeldFrame {
@@ -2258,6 +2301,7 @@ static void cpsw_port_xmit(TIK3CpswState *s, unsigned port,
 #define MAC_CTL_FULLDUPLEX      (1u << 0)
 #define MAC_CTL_TX_FLOW_EN      (1u << 4)
 #define MAC_CTL_RX_CEF_EN       (1u << 22)
+#define MAC_CTL_RX_CSF_EN       (1u << 23)
 #define MAC_CTL_RX_CMF_EN       (1u << 24)
 #define PN_PRI_CTL_REG          0x01c
 #define PN_SA_L                 0x308
@@ -2343,14 +2387,36 @@ static uint32_t cpsw_pause_hold(TIK3CpswState *s, unsigned port, int64_t now,
  * while the idle count runs, TX_LPI (and on port 0 RX_LPI) in LPI,
  * TX_WAKE during the LPI2WAKE count, TX_FIFO_HOLD for both, TX_FIFO_EMPTY
  * an Ethernet port's transmit queue empty (no frame held), RX_FIFO_EMPTY
- * 1 (frames are taken at once). Not modelled: an Ethernet port's receive
- * LPI (the PHY's MRXER indication; RX_LPI keeps TI's reset 1), the
- * LPSC's EEE_CLKSTOP_REQ and so SUBSSYSTEM_STATUS EEE_CLKSTOP_ACK (reads
- * 0), EEE_PHY_ONLY and TX_LPI_CLKSTOP_EN (clock gating), the PHY's LPI.
+ * 1 (frames are taken at once). An Ethernet port's RX_LPI is its PHY's
+ * receive LPI indication, the GPIO in "phy-rx-lpi" (line p - 1 for port
+ * p; not wired on the J784S4 model, high from the start as TI's reset
+ * value of RX_LPI). Not modelled: TX_LPI_CLKSTOP_EN (clock gating), the
+ * LPI signalling towards the PHY.
+ *
+ * The clock stop interface (GPIO in "eee-clkstop-req", the LPSC's
+ * EEE_CLKSTOP_REQ; not wired on the J784S4 model, the PSC does not drive
+ * it): with REQ high, EEE_EN set and EEE_PHY_ONLY clear, once every port
+ * (the host port and each Ethernet port) is in LPI, EEE_CLKSTOP_ACK
+ * (SUBSSYSTEM_STATUS bit 0) is set ("When all transmit and receive ports
+ * are in the LPI state ... the EEE_CLKSTOP_ACK signal is asserted") and
+ * stays set while REQ is high. REQ falling clears ACK ("deasserted on the
+ * clock after the de-assertion of EEE_CLKSTOP_REQ") and, ACK having been
+ * set, starts every port's LPI2WAKE count ("Upon the deassertion of
+ * EEE_CLKSTOP_REQ, the Ethernet ports will" count LPI2WAKE). An Ethernet
+ * port counts as in LPI for ACK only while its PHY indicates receive LPI
+ * ("all transmit and receive ports"). With ACK set, a PHY removing its
+ * receive LPI indication asserts EEE_CLKSTOP_WAKEUP (GPIO out
+ * "eee-clkstop-wakeup", for the LPSC; not wired on the J784S4 model),
+ * which drops with ACK ("synchronously deasserted with EEE_CLKSTOP_ACK").
  */
+/* HW-VERIFY(cpsw): EEE_CLKSTOP_WAKEUP rises when, with EEE_CLKSTOP_ACK set, an Ethernet port's PHY removes its receive LPI indication, and falls with ACK (REQ falling or EEE_EN cleared); ACK is not set while a PHY indicates no receive LPI; TI: TRM SPRUJ52E 12.2.1.2.6.14 gives the wakeup, not whether WAKEUP is visible in a register, nor whether a PHY already out of receive LPI when ACK would be set holds ACK off; check: on the EVM with MCU_CPSW0 in the clock stop (ACK, see above), send a frame to its PHY from the link partner and watch the LPSC leave the clock stop (PSC MDSTAT of the MCU CPSW LPSC) */
+/* HW-VERIFY(cpsw): SUBSSYSTEM_STATUS EEE_CLKSTOP_ACK reads 1 once EEE_CLKSTOP_REQ is high and the host port and every Ethernet port are in LPI (EEE_STATUS TX_LPI), with CONTROL_REG EEE_EN set and EEE_PHY_ONLY clear, and stays 1 while REQ is high even when traffic wakes a port; REQ falling clears it and starts each port's LPI2WAKE count; TI: TRM SPRUJ52E 12.2.1.2.6.14 gives the handshake, not whether EEE_PHY_ONLY ("does not gate the clock") keeps ACK low, whether an Ethernet port's receive LPI must also be indicated, nor what host traffic does while ACK is set; check: on the EVM with MCU_CPSW0 idle in LPI (see the EEE check above), put the module's LPSC into its clock-stop request (PSC MDCTL of the MCU CPSW LPSC) and read 0x4600001C bit 0, then with 0x4600000C = 3 (EEE_PHY_ONLY) */
 /* HW-VERIFY(cpsw): the EEE counts (IDLE2LPI, LPI2WAKE) tick every EEE_PRESCALE CPPI_ICLK cycles and none ends while EEE_PRESCALE is 0; an Ethernet port enters transmit LPI after IDLE2LPI counts with no frame sent (from its last frame or from EEE_EN being set), a frame then waits LPI2WAKE counts before it leaves; EEE_STATUS reads WAIT_IDLE2LPI (bit 0) while counting, TX_LPI (2) and TX_FIFO_HOLD (4) in LPI, TX_WAKE (3) and TX_FIFO_HOLD during the wake count; TI: TRM SPRUJ52E 12.2.1.2.6.14 gives the sequence and the field names, not whether the prescaler divides by the value or by the value + 1, what an IDLE2LPI of 0 does (the model: no LPI), nor where the first idle count starts; check: on the EVM with MCU_CPSW0 linked (Linux up, then idle): devmem2 0x4602002C w 0x64 (EEE_PRESCALE 100, 1 count = 300 ns at 333 MHz), 0x46022030 w 0x100000 (IDLE2LPI ~0.31 s), 0x46022034 w 0x1000 (LPI2WAKE), 0x4600000C w 1 (EEE_EN); read 0x46022038 at once (bit 0 set), after 1 s (bits 2 and 4 set), then ping out of eth0 and time the first reply against later ones */
 #define SS_CONTROL              0x00c
 #define SS_CTL_EEE_EN           (1u << 0)
+#define SS_CTL_EEE_PHY_ONLY     (1u << 1)
+#define SS_STATUS               0x01c
+#define SS_ST_EEE_CLKSTOP_ACK   (1u << 0)
 #define NU_EEE_PRESCALE         0x02c
 #define PN_IDLE2LPI             0x030
 #define PN_LPI2WAKE             0x034
@@ -2400,8 +2466,44 @@ static bool cpsw_eee_lpi(TIK3CpswState *s, unsigned port, int64_t now)
  * Traffic on port @port at @now: in LPI the LPI2WAKE count starts; the
  * idle count starts again (an Ethernet port's when its frame goes).
  */
+/* Every port in LPI: the condition for EEE_CLKSTOP_ACK (see above). */
+static bool cpsw_eee_all_lpi(TIK3CpswState *s, int64_t now)
+{
+    if (!cpsw_eee_on(s) || (s->ss[SS_CONTROL / 4] & SS_CTL_EEE_PHY_ONLY)) {
+        return false;
+    }
+    for (unsigned p = 0; p <= s->num_ports; p++) {
+        if (!cpsw_eee_lpi(s, p, now) ||
+            (p && !(s->eee_phy_rx_lpi & (1u << (p - 1))))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* EEE_CLKSTOP_ACK, latched while EEE_CLKSTOP_REQ is high. */
+static bool cpsw_eee_clkstop_ack(TIK3CpswState *s, int64_t now)
+{
+    if (s->eee_clkstop_req && !s->eee_clkstop_ack &&
+        cpsw_eee_all_lpi(s, now)) {
+        s->eee_clkstop_ack = true;
+    }
+    return s->eee_clkstop_ack;
+}
+
+/* ACK cleared: EEE_CLKSTOP_WAKEUP drops with it. */
+static void cpsw_eee_ack_off(TIK3CpswState *s)
+{
+    s->eee_clkstop_ack = false;
+    if (s->eee_clkstop_wakeup) {
+        s->eee_clkstop_wakeup = false;
+        qemu_irq_lower(s->eee_clkstop_wakeup_irq);
+    }
+}
+
 static void cpsw_eee_activity(TIK3CpswState *s, unsigned port, int64_t now)
 {
+    cpsw_eee_clkstop_ack(s, now);       /* all in LPI before this traffic */
     if (cpsw_eee_lpi(s, port, now)) {
         s->eee_wake_ns[port] = now +
             (int64_t)((cpsw_eee_regs(s, port)[PN_LPI2WAKE / 4] & 0xffffff) *
@@ -2438,8 +2540,10 @@ static uint32_t cpsw_eee_status(TIK3CpswState *s, unsigned port)
         v &= ~EEE_ST_TX_FIFO_EMPTY;
     }
     if (port) {
-        /* the PHY's receive LPI: not modelled, TI's reset value */
-        v |= cpsw_pn(s, port)[PN_EEE_STATUS / 4] & EEE_ST_RX_LPI;
+        /* the PHY's receive LPI indication (GPIO in "phy-rx-lpi") */
+        if (s->eee_phy_rx_lpi & (1u << (port - 1))) {
+            v |= EEE_ST_RX_LPI;
+        }
     } else if (lpi) {
         v |= EEE_ST_RX_LPI;
     }
@@ -2588,7 +2692,56 @@ static void cpsw_eee_sync(TIK3CpswState *s, bool was)
         s->eee_idle_ns[p] = now;
         s->eee_wake_ns[p] = 0;
     }
+    cpsw_eee_ack_off(s);
     cpsw_est_run(s);
+}
+
+/* The LPSC's EEE_CLKSTOP_REQ (GPIO in "eee-clkstop-req"). */
+static void cpsw_eee_clkstop_req_in(void *opaque, int n, int level)
+{
+    TIK3CpswState *s = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if (level && !s->eee_clkstop_req) {
+        s->eee_clkstop_req = true;
+        cpsw_eee_clkstop_ack(s, now);
+    } else if (!level && s->eee_clkstop_req) {
+        bool ack = cpsw_eee_clkstop_ack(s, now);
+
+        s->eee_clkstop_req = false;
+        cpsw_eee_ack_off(s);
+        if (ack) {
+            for (unsigned p = 0; p <= s->num_ports; p++) {
+                cpsw_eee_activity(s, p, now);
+            }
+            cpsw_est_run(s);
+        }
+    }
+}
+
+/*
+ * Port n + 1's PHY receive LPI indication (GPIO in "phy-rx-lpi"): removed
+ * while EEE_CLKSTOP_ACK is set, EEE_CLKSTOP_WAKEUP is asserted.
+ */
+static void cpsw_eee_phy_rx_lpi_in(void *opaque, int n, int level)
+{
+    TIK3CpswState *s = opaque;
+    uint32_t bit = 1u << n;
+    bool ack;
+
+    if (level) {
+        s->eee_phy_rx_lpi |= bit;
+        return;
+    }
+    if (!(s->eee_phy_rx_lpi & bit)) {
+        return;
+    }
+    ack = cpsw_eee_clkstop_ack(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    s->eee_phy_rx_lpi &= ~bit;
+    if (ack && !s->eee_clkstop_wakeup) {
+        s->eee_clkstop_wakeup = true;
+        qemu_irq_raise(s->eee_clkstop_wakeup_irq);
+    }
 }
 
 /*
@@ -3490,7 +3643,17 @@ static void cpsw_send_ports(TIK3CpswState *s, const TIK3CpswAleRoute *r,
             out[14] = (out[14] & 0x1f) | (tag_pri & 7) << 5;
         }
         if (n < ETH_MIN_FRAME) {
-            memset(out + n, 0, ETH_MIN_FRAME - n);
+            /*
+             * the input's own zero pad (a short frame from the netdev is
+             * padded to 60 on the wire), then its CRC bytes as pad
+             * (TRM SPRUJ52E 12.2.2.3.6.4.1.2-.3), then zeros
+             */
+            size_t z = MIN(ETH_MIN_FRAME - n, MAX(len, ETH_MIN_FRAME) - len);
+            size_t c = MIN(ETH_MIN_FRAME - n - z, ETH_FCS_LEN);
+
+            memset(out + n, 0, z);
+            memcpy(out + n + z, m->in_crc, c);
+            memset(out + n + z + c, 0, ETH_MIN_FRAME - n - z - c);
             n = ETH_MIN_FRAME;
         }
         cpsw_port_send(s, p, out, n, hdr, m);
@@ -3506,6 +3669,9 @@ static void cpsw_send_ports(TIK3CpswState *s, const TIK3CpswAleRoute *r,
  */
 #define P0_PSF_PASS_CRC         (1u << 3)
 #define P0_PSF_CRC_TYPE         (1u << 2)
+#define NU_CTL_P0_RX_PAD        (1u << 14)
+/* the shortest frame an Ethernet port receives, its FCS included */
+#define CPSW_RX_MIN_WIRE        33
 #define NU_CTL_P0_RX_PASS_CRC_ERR (1u << 15)
 #define ST_RX_BOTTOM_DROP       (0x84 / 4)
 
@@ -3516,6 +3682,15 @@ static bool cpsw_host_crc(TIK3CpswState *s, const TIK3PsilPacket *pkt,
     size_t n = *len;
 
     if (!(pkt->ps_flags & P0_PSF_PASS_CRC)) {
+        /* HW-VERIFY(cpsw): a host packet without PASS_CRC that is shorter than 60 bytes and arrives while CPSW_CONTROL_REG P0_RX_PAD (bit 14, reset 0) is clear is dropped, and counted in port 0's RX bottom of FIFO drop from 17 bytes (its length without a CRC); with P0_RX_PAD set it is padded with zeros to 60 bytes (64 with the CRC the port adds); TI: 12.2.1.2.8.2 / 12.2.2.3.8.2 "Packets shorter than 60-Bytes are padded to 64-Bytes (after adding pad and CRC) if P0_RX_PAD bit ... is set and if PASS_CRC is clear, otherwise they are dropped", 12.2.1.2.6.18.1.15 counts port 0 drops of "17 to 63 bytes" without saying whether a CRC-less packet's length is taken with the 4 CRC bytes; check: on the EVM, CPSW1 (0x0C200000) with P0 statistics on and CPSW_CONTROL (0x0C220004) bit 14 clear, send a 42-byte ARP request from the host directed to port 1: nothing on the wire and 0x0C23A084 counts 1; then a 14-byte and a 13-byte packet (with the CRC, 18 and 17: both counted if the CRC is included); with bit 14 set the ARP goes out as a 64-byte frame */
+        if (n < ETH_MIN_FRAME &&
+            !(s->nu[NU_CONTROL / 4] & NU_CTL_P0_RX_PAD)) {
+            if (n >= 17) {
+                cpsw_stat_add(s, 0, ST_RX_BOTTOM_DROP, 1);
+            }
+            trace_ti_k3_cpsw_drop(cpsw_name(s), 0, "tx: short without P0_RX_PAD");
+            return false;
+        }
         return true;
     }
     if (n < ETH_MIN_FRAME + ETH_FCS_LEN) {
@@ -3527,6 +3702,7 @@ static bool cpsw_host_crc(TIK3CpswState *s, const TIK3PsilPacket *pkt,
     }
     n -= ETH_FCS_LEN;
     *len = n;
+    memcpy(m->in_crc, pkt->data + n, ETH_FCS_LEN);
     if (ldl_le_p(pkt->data + n) == (uint32_t)crc32(0, pkt->data, n)) {
         return true;
     }
@@ -3548,6 +3724,24 @@ static uint32_t cpsw_host_fcs(TIK3CpswState *s, unsigned port,
         return crc32c(0xffffffff, b, len);     /* inverts its result itself */
     }
     return crc32(0, b, len);
+}
+
+/*
+ * The CRC a frame from Ethernet port @port came in with: the port's
+ * CRC_TYPE over the frame as on the wire (zero-padded to 60).
+ * HW-VERIFY(cpsw): a VLAN-aware egress that removes the tag of a 64-67-byte input (CRC included) pads it to 64 with the input's CRC bytes for every input: frames from an Ethernet port (whose CRC passes through the switch) and host packets, with PASS_CRC (the passed bytes, good or passed in error) and without (the CRC generated on CPPI ingress), so no 60-63-byte frame leaves; TI: 12.2.2.3.6.4.1.2/.3 pad "if the PASS_CRC input bit is asserted" with "the input CRC bytes ... as the pad data" and say no pad is done otherwise (60-63-byte frames out), but 12.2.2.3.6.4.4 generates the CRC on CPPI ingress for a host packet without PASSED_CRC and 12.2.2.3.6.4.2/.3 check every Ethernet ingress CRC and every egress packet CRC, which leaves no input without its CRC; check: CPSW0 port 1 (0x0C022000) VLAN-aware with VLAN 100 untagged on port 2 (ALE VLAN entry FORCE_UNTAGGED_EGRESS bit 2), send a 64-byte frame tagged VID 100 into port 1 and capture port 2: 64 bytes whose bytes 56-59 are the input's FCS (no pad, 60 bytes, would be TI's no-PASS_CRC case); the same from the host without descriptor word 1 bit 27
+ */
+static void cpsw_in_crc(TIK3CpswState *s, unsigned port, const uint8_t *data,
+                        size_t size, CpswTxMeta *m)
+{
+    uint8_t pad[ETH_MIN_FRAME] = { 0 };
+
+    if (size < ETH_MIN_FRAME) {
+        memcpy(pad, data, size);
+        data = pad;
+        size = ETH_MIN_FRAME;
+    }
+    stl_le_p(m->in_crc, cpsw_host_fcs(s, port, data, size));
 }
 
 /* PSI-L: a packet from a TX channel (UDMAP to us). */
@@ -3613,13 +3807,17 @@ static bool cpsw_psil_receive(void *opaque, uint32_t thread,
         m.host_ts = pkt->psdata[1];
     }
     len = MAX(len, ETH_MIN_FRAME);
-    if (len + ETH_FCS_LEN > (s->p0[PN_RX_MAXLEN / 4] & RX_MAXLEN_MASK)) {
+    if (!(pkt->ps_flags & P0_PSF_PASS_CRC)) {
+        /* generated on CPPI ingress (TRM SPRUJ52E 12.2.2.3.6.4.4) */
+        stl_le_p(m.in_crc, crc32(0, buf, len));
+    }
+    if (len + ETH_FCS_LEN > cpsw_rx_maxlen(s, 0)) {
         if (!s->tx_oversize_logged) {
             s->tx_oversize_logged = true;
             qemu_log_mask(LOG_GUEST_ERROR, "%s: TX frame of %zu bytes above "
                           "P0 RX_MAXLEN %u, dropped (logged once)\n",
                           cpsw_name(s), len + ETH_FCS_LEN,
-                          s->p0[PN_RX_MAXLEN / 4] & RX_MAXLEN_MASK);
+                          cpsw_rx_maxlen(s, 0));
         }
         cpsw_stat_add(s, 0, ST_RXOVERSIZED, 1);
         trace_ti_k3_cpsw_drop(cpsw_name(s), 0, "tx: above P0 RX_MAXLEN");
@@ -4395,15 +4593,17 @@ static ssize_t cpsw_receive_frame(NetClientState *nc, const uint8_t *data,
     TIK3PsilPacket pkt;
     TIK3PsilStatus st;
     size_t wire = MAX(size, ETH_MIN_FRAME) + ETH_FCS_LEN;
+    /* an undersized frame: only with "rx-short-frames" (cpsw_receive) */
+    bool shrt = size < ETH_MIN_FRAME;
     unsigned hdr;
     CpswTxMeta m = { .src = p->num };
     uint64_t now_ts = ti_k3_cpts_now(&s->cpts);
-    uint32_t maxlen = cpsw_pn(s, p->num)[PN_RX_MAXLEN / 4] & RX_MAXLEN_MASK;
+    uint32_t maxlen = cpsw_rx_maxlen(s, p->num);
     bool fcs;
     bool trunc = false;
     bool err = false;
 
-    if (size < 14 || !cpsw_port_up(s, p->num)) {
+    if (!cpsw_port_up(s, p->num)) {
         trace_ti_k3_cpsw_drop(cpsw_name(s), p->num, "rx: port down");
         return size;
     }
@@ -4422,6 +4622,24 @@ static ssize_t cpsw_receive_frame(NetClientState *nc, const uint8_t *data,
             return size;
         }
         trunc = true;
+        err = true;
+    }
+    if (shrt) {
+        /*
+         * An undersized frame, 33-63 bytes with its FCS (TRM SPRUJ52E
+         * 12.2.1.2.6.10.10, 12.2.2.3.6.10.10): dropped unless MAC_CONTROL
+         * RX_CSF_EN forwards it "only to the host" (12.2.1.2.6.1.1: a
+         * short frame then has a normal end of packet, no learning).
+         * Counted in RX undersized frames (12.2.1.2.6.18.1.9), not as a
+         * good frame.
+         */
+        /* HW-VERIFY(cpsw): an undersized frame counts in RX undersized frames whether RX_CSF_EN passes it or not, and in no other RX statistic (good frames, octets, size buckets); TI: 12.2.1.2.6.18.1.9 counts every matched error-free frame under 64 bytes, 12.2.1.2.6.18.1.1 counts good frames from 64 bytes, neither names RX_CSF_EN; check: on the EVM, MCU_CPSW0 with statistics on, send a 40-byte frame (FCS included) from a link partner with RX_CSF_EN (bit 23 of 0x46022330) clear, then set: read port 1's RX good frames (0x4603A200) and RX undersized (0x4603A220): 0 and 1, then 0 and 2, means the model is right */
+        wire = size + ETH_FCS_LEN;
+        if (!(cpsw_pn(s, p->num)[PN_MAC_CONTROL / 4] & MAC_CTL_RX_CSF_EN)) {
+            cpsw_stat_add(s, p->num, ST_RXUNDERSIZED, 1);
+            trace_ti_k3_cpsw_drop(cpsw_name(s), p->num, "rx: undersized");
+            return size;
+        }
         err = true;
     }
     if (s->rx_blocked || cpsw_soft_idle(s)) {
@@ -4447,7 +4665,7 @@ static ssize_t cpsw_receive_frame(NetClientState *nc, const uint8_t *data,
             return size;
         }
         /* a MAC control frame MAC_CONTROL RX_CMF_EN passed on */
-        err = size >= 18 && lduw_be_p(data + 12) == 0x8808;
+        err = shrt || (size >= 18 && lduw_be_p(data + 12) == 0x8808);
     }
     /*
      * An error frame (a long frame RX_CEF_EN passed) or a passed MAC
@@ -4481,7 +4699,11 @@ static ssize_t cpsw_receive_frame(NetClientState *nc, const uint8_t *data,
         }
     }
     if (!(r.mask & 1)) {
-        cpsw_count_rx(s, p->num, data, wire);
+        if (shrt) {
+            cpsw_stat_add(s, p->num, ST_RXUNDERSIZED, 1);
+        } else {
+            cpsw_count_rx(s, p->num, data, wire);
+        }
         if (!r.mask) {
             cpsw_stat_add(s, p->num, ST_ALE_DROP, 1);
             cpsw_stat_add(s, p->num, ST_PORTMASK_DROP, 1);
@@ -4489,6 +4711,7 @@ static ssize_t cpsw_receive_frame(NetClientState *nc, const uint8_t *data,
         }
         cpsw_ts_rx(s, p, data, size, now_ts);
         cpsw_fwd_account(s, &r);
+        cpsw_in_crc(s, p->num, data, size, &m);
         cpsw_send_ports(s, &r, data, size, hdr, hdr, &m);
         return size;
     }
@@ -4566,8 +4789,9 @@ static ssize_t cpsw_receive_frame(NetClientState *nc, const uint8_t *data,
         fcs = false;
     }
     /* HW-VERIFY(cpsw): a frame that is shorter than 60 bytes when it leaves on the host port (a minimum-size VLAN-tagged frame whose tag is removed on host egress is 56 bytes) is padded with zeros to 60 bytes before the host gets it, with the FCS after the padding while CPSW_CONTROL_REG P0_TX_CRC_REMOVE (bit 13) is 0; TI: silent for this direction (the TRM gives the padding to 60 bytes on egress to the wire and on host ingress only, as the model's header comment notes); check: Linux on the EVM, CPSW9G in switch mode with a vlan_filtering=1 bridge and the CPU port an untagged member of VLAN 100 (bridge vlan add vid 100 dev br0 self untagged): from a link partner send a minimum-size frame tagged VID 100 (64 bytes on the wire with its FCS) and print the packet length of the descriptor in am65_cpsw_nuss_rx_packets(): 60 (64 if the FCS is passed up) means the model is right, 56 (60) that the host gets the stripped frame unpadded */
-    if (!trunc && (hsize < ETH_MIN_FRAME || fcs)) {
-        size_t padded = MAX(hsize, ETH_MIN_FRAME);
+    if (!trunc && ((hsize < ETH_MIN_FRAME && !shrt) || fcs)) {
+        /* an undersized frame reaches the host as it came, unpadded */
+        size_t padded = shrt ? hsize : MAX(hsize, ETH_MIN_FRAME);
         uint8_t *b = padded + ETH_FCS_LEN <= sizeof(buf) ?
                      buf : (big = g_malloc(padded + ETH_FCS_LEN));
 
@@ -4587,7 +4811,7 @@ static ssize_t cpsw_receive_frame(NetClientState *nc, const uint8_t *data,
     pkt.epib_present = true;
     pkt.psdata_words = CPSW_RX_PSDATA_WORDS;
     /* HW-VERIFY(cpsw): the receive checksum status (CPPI psdata word 2: IPV4_VALID, IPV6_VALID, TCP_UDP_N, FRAGMENT, CHECKSUM_ERROR, CHECKSUM_ADD) is filled for every IPv4/IPv6 TCP/UDP frame to the host whatever CPSW_P0_CONTROL_REG RX_CHECKSUM_EN is, and for IP fragments FRAGMENT is set with CHECKSUM_ADD 0; TI: TRM 12.2.1.2.8.3.1 and Figure 12-89 give the word's bits, name no enable for this direction (12.2.2.3.8.4 names RX_CHECKSUM_EN for the checksum insertion) and call the fragment value a count without defining it; check: Linux on the EVM with a debug print of psdata[2] in am65_cpsw_nuss_rx_csum() (am65-cpsw-nuss.c): clear bit 0 of 0x46021004 (MCU_CPSW0 P0_CONTROL) with devmem2, receive a UDP packet and a fragmented one (ping -s 3000 from the peer): word 2 still 0010FFFFh for good IPv4 UDP means the model is right, and the fragment's low 16 bits show what hardware puts there */
-    pkt.psdata[2] = cpsw_rx_csum_info(data, size);
+    pkt.psdata[2] = cpsw_rx_csum_info(s, data, size);
     if (ti_k3_cpts_host_rx_ts(&s->cpts)) {
         /* TX Status Data Words 0/1 (TRM Figures 12-87, 12-88) */
         pkt.psdata[0] = (uint32_t)now_ts;
@@ -4624,6 +4848,8 @@ static ssize_t cpsw_receive_frame(NetClientState *nc, const uint8_t *data,
     cpsw_rx_fc_release(s, p->num);
     if (trunc) {
         cpsw_stat_add(s, p->num, ST_RXOVERSIZED, 1);
+    } else if (shrt) {
+        cpsw_stat_add(s, p->num, ST_RXUNDERSIZED, 1);
     } else {
         cpsw_count_rx(s, p->num, data, wire);
     }
@@ -4634,6 +4860,7 @@ static ssize_t cpsw_receive_frame(NetClientState *nc, const uint8_t *data,
         trace_ti_k3_cpsw_drop(cpsw_name(s), p->num, "rx: UDMAP refused");
     }
     cpsw_fwd_account(s, &r);
+    cpsw_in_crc(s, p->num, data, size, &m);
     cpsw_send_ports(s, &r, data, size, hdr, hdr, &m);
     return size;
 }
@@ -4647,6 +4874,32 @@ static ssize_t cpsw_receive(NetClientState *nc, const uint8_t *data,
     unsigned i = p->num - 1;
     int64_t now;
     ssize_t r;
+    uint8_t pad[ETH_MIN_FRAME];
+
+    if (size + ETH_FCS_LEN < CPSW_RX_MIN_WIRE) {
+        /*
+         * TRM SPRUJ52E 12.2.1.2.6.10.10, 12.2.2.3.6.10.10: "Ethernet port
+         * received frames shorter than 33 bytes are dropped in all
+         * cases", whatever RX_CSF_EN and RX_CEF_EN. A netdev frame comes
+         * without its FCS, so its wire length is its size plus 4.
+         */
+        /* HW-VERIFY(cpsw): a frame of under 33 bytes (FCS included) received on an Ethernet port is counted in no statistic (not RX good, undersized or fragments); TI: 12.2.1.2.6.10.10 says only that such frames are dropped in all cases, 12.2.1.2.6.18 gives undersized and fragment counts for short frames without a lower bound; check: on the EVM, MCU_CPSW0 with statistics on, send a 32-byte frame (with its FCS) from a link partner and read port 1's RX undersized (0x4603A218) and fragments (0x4603A220): 0 means the model is right */
+        trace_ti_k3_cpsw_drop(cpsw_name(s), p->num, "rx: under 33 bytes");
+        return size;
+    }
+    if (size < ETH_MIN_FRAME && !s->rx_short_frames) {
+        /*
+         * The port asks QEMU's net layer not to pad (do_not_pad, so a
+         * runt can be told apart above); a shorter frame from a netdev
+         * stands for a padded one on the wire, as before, unless the
+         * "rx-short-frames" property makes it an undersized frame of
+         * size + 4 bytes on the wire (cpsw_receive_frame()).
+         */
+        memcpy(pad, data, size);
+        memset(pad + size, 0, ETH_MIN_FRAME - size);
+        data = pad;
+        size = ETH_MIN_FRAME;
+    }
 
     if (!s->line_rate) {
         r = cpsw_receive_frame(nc, data, size);
@@ -4902,12 +5155,26 @@ static bool cpsw_ss_read(TIK3CpswState *s, hwaddr off, uint64_t *val)
     uint32_t v = 0;
     const uint32_t rgmii = MODE_BIT(RGMII) | MODE_BIT(UNSET);
 
+    if (off == SS_STATUS) {
+        /* SUBSSYSTEM_STATUS: EEE_CLKSTOP_ACK, read-only */
+        *val = cpsw_eee_clkstop_ack(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL))
+               ? SS_ST_EEE_CLKSTOP_ACK : 0;
+        return true;
+    }
+
     if (!cpsw_is_9g(s)) {
         if (off != 0x048) {
             return false;
         }
-        /* RGMII_STATUS (sheet 69 l.196): port 1 */
-        *val = cpsw_port_link_in(s, 1, rgmii) ? 0xd : 0;
+        /*
+         * RGMII_STATUS (sheet 69 l.196): port 1, while the SoC's port
+         * mode select (CTRLMMR_MCU_ENET_CTRL / CPSW2_ENET1_CTRL MODE_SEL,
+         * TRM SPRUJ52E 12.2.1.2.2.1) picks RGMII: with RMII or a reserved
+         * value selected the RGMII receiver takes no in-band status.
+         */
+        /* HW-VERIFY(cpsw): CPSW2G RGMII_STATUS (SS + 48h) reads 0 while the port's CTRL_MMR MODE_SEL (MCU_ENET_CTRL 0x40F04040 for MCU_CPSW0, CPSW2_ENET1_CTRL 0x00104034 for CPSW1, bits 1:0) is not RGMII (2), and the PHY's in-band status (LINK, SPEED, FULLDUPLEX) once it is; TI: TRM 12.2.1.2.2.1 says only that MODE_SEL selects the RMII or RGMII interface, sheet 69 names RGMII_STATUS as the RGMII in-band status; check: Linux on the EVM with the MCU port up at 1000/full: devmem2 0x46000048 w reads 0xd; devmem2 0x40F04040 w 1 (RMII), read 0x46000048 again (0 expected), write 2 back */
+        *val = (!s->rgmii_sel || s->rgmii_sel(s->rgmii_sel_opaque, 1)) &&
+               cpsw_port_link_in(s, 1, rgmii) ? 0xd : 0;
         return true;
     }
     if (off == 0x020) {
@@ -5391,6 +5658,8 @@ static void ti_k3_cpsw_reset_hold(Object *obj, ResetType type)
 {
     TIK3CpswState *s = TI_K3_CPSW(obj);
 
+    cpsw_eee_ack_off(s);            /* REQ is the LPSC's level */
+
     if (s->age_timer) {
         timer_del(s->age_timer);
     }
@@ -5531,6 +5800,13 @@ static void ti_k3_cpsw_init(Object *obj)
     sysbus_init_irq(sbd, &s->irq_mdio);
     sysbus_init_irq(sbd, &s->irq_cpts);
     qdev_init_gpio_in_named(DEVICE(obj), cpsw_emususp_in, "emususp", 1);
+    qdev_init_gpio_in_named(DEVICE(obj), cpsw_eee_clkstop_req_in,
+                            "eee-clkstop-req", 1);
+    qdev_init_gpio_in_named(DEVICE(obj), cpsw_eee_phy_rx_lpi_in,
+                            "phy-rx-lpi", TI_K3_CPSW_MAX_PORTS);
+    qdev_init_gpio_out_named(DEVICE(obj), &s->eee_clkstop_wakeup_irq,
+                             "eee-clkstop-wakeup", 1);
+    s->eee_phy_rx_lpi = (1u << TI_K3_CPSW_MAX_PORTS) - 1;
     for (unsigned i = 0; i < TI_K3_CPSW_MAX_PORTS; i++) {
         object_initialize_child(obj, "phy[*]", &s->port[i].phy,
                                 TYPE_TI_DP83867);
@@ -5718,6 +5994,8 @@ static void ti_k3_cpsw_realize(DeviceState *dev, Error **errp)
         p->nic = qemu_new_nic(&cpsw_net_info, &p->conf,
                               object_get_typename(OBJECT(dev)), dev->id,
                               &dev->mem_reentrancy_guard, p);
+        /* short frames unpadded: runts under 33 bytes are dropped */
+        qemu_get_queue(p->nic)->do_not_pad = true;
         qemu_format_nic_info_str(qemu_get_queue(p->nic), p->conf.macaddr.a);
         cpsw_update_link(p);
     }
@@ -6052,6 +6330,45 @@ static bool cpsw_emususp_needed(void *opaque)
     return ((TIK3CpswState *)opaque)->emususp;
 }
 
+/* EEE_CLKSTOP_REQ's level and ACK, while REQ is high (added 2026-12-04) */
+static bool cpsw_eee_clkstop_needed(void *opaque)
+{
+    return ((TIK3CpswState *)opaque)->eee_clkstop_req;
+}
+
+static const VMStateDescription vmstate_ti_k3_cpsw_eee_clkstop = {
+    .name = "ti-k3-cpsw/eee-clkstop",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = cpsw_eee_clkstop_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(eee_clkstop_req, TIK3CpswState),
+        VMSTATE_BOOL(eee_clkstop_ack, TIK3CpswState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+/* A PHY out of receive LPI, or EEE_CLKSTOP_WAKEUP (added 2026-12-04) */
+static bool cpsw_eee_phy_rx_needed(void *opaque)
+{
+    TIK3CpswState *s = opaque;
+
+    return s->eee_phy_rx_lpi != (1u << TI_K3_CPSW_MAX_PORTS) - 1 ||
+           s->eee_clkstop_wakeup;
+}
+
+static const VMStateDescription vmstate_ti_k3_cpsw_eee_phy_rx = {
+    .name = "ti-k3-cpsw/eee-phy-rx",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = cpsw_eee_phy_rx_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(eee_phy_rx_lpi, TIK3CpswState),
+        VMSTATE_BOOL(eee_clkstop_wakeup, TIK3CpswState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_ti_k3_cpsw_emususp = {
     .name = "ti-k3-cpsw/emususp",
     .version_id = 1,
@@ -6142,6 +6459,8 @@ static const VMStateDescription vmstate_ti_k3_cpsw = {
         &vmstate_ti_k3_cpsw_rx_pfc,
         &vmstate_ti_k3_cpsw_pfc_rules,
         &vmstate_ti_k3_cpsw_emususp,
+        &vmstate_ti_k3_cpsw_eee_clkstop,
+        &vmstate_ti_k3_cpsw_eee_phy_rx,
         NULL
     },
 };
@@ -6155,6 +6474,17 @@ void ti_k3_cpsw_set_serdes_lock(DeviceState *dev,
     assert(!dev->realized);
     s->serdes_lock = fn;
     s->serdes_lock_opaque = opaque;
+}
+
+void ti_k3_cpsw_set_rgmii_sel(DeviceState *dev,
+                              bool (*fn)(void *opaque, unsigned port),
+                              void *opaque)
+{
+    TIK3CpswState *s = TI_K3_CPSW(dev);
+
+    assert(!dev->realized);
+    s->rgmii_sel = fn;
+    s->rgmii_sel_opaque = opaque;
 }
 
 void ti_k3_cpsw_set_ecc_aggr(DeviceState *dev, TIK3SafetyState *agg)
@@ -6187,6 +6517,13 @@ void ti_k3_cpsw_set_port_nic(DeviceState *dev, unsigned port, NICInfo *nd)
 
 static const Property ti_k3_cpsw_properties[] = {
     DEFINE_PROP_UINT32("num-ports", TIK3CpswState, num_ports, 1),
+    /*
+     * The largest frame (with FCS) the instance takes whatever RX_MAXLEN
+     * says: the machine sets 2024 on MCU_CPSW0 (TRM 12.2.1.1.1 "Maximum
+     * frame size of 2024 bytes", 12.2.1.1.2: 9600 not supported); 0 for
+     * none (cpsw_rx_maxlen()).
+     */
+    DEFINE_PROP_UINT32("max-frame", TIK3CpswState, max_frame, 0),
     DEFINE_PROP_UINT32("psil-tx-base", TIK3CpswState, psil_tx_base, 0xc640),
     /*
      * Linux's bus_freq, the CPPI clock: the machine sets the MCU CPSW's
@@ -6219,6 +6556,14 @@ static const Property ti_k3_cpsw_properties[] = {
     DEFINE_NIC_PROPERTIES(TIK3CpswState, port[0].conf),
     DEFINE_PROP_BOOL("iet-partner", TIK3CpswState, iet_partner, true),
     DEFINE_PROP_BOOL("line-rate", TIK3CpswState, line_rate, false),
+    /*
+     * A netdev frame under 60 bytes is an undersized frame on the wire
+     * (its FCS after it, no padding) rather than one the link partner
+     * padded; off, the default, keeps peers that send unpadded frames
+     * (slirp, tap) working.
+     */
+    DEFINE_PROP_BOOL("rx-short-frames", TIK3CpswState, rx_short_frames,
+                     false),
 };
 
 static void ti_k3_cpsw_class_init(ObjectClass *oc, const void *data)

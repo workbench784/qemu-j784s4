@@ -261,6 +261,12 @@ static void test_rti15_lpsc_mrst(void)
     g_assert_cmpuint(rd(qts, RTI15, RTIDWDCNTR), <, loaded(3));
 
     rti15_lpsc(qts, 0);                     /* SwRstDisable: module reset */
+    /*
+     * In reset RTI15 is behind its gasket's hardware flush (TRM 3.2.7.3:
+     * ipphy_to_rti_gpu_stog8 FLUSH.EXT_FL); read it back in Enable.
+     */
+    g_assert_cmphex(rd(qts, 0x02616000ULL, 0x10), ==, 0x80000000);
+    rti15_lpsc(qts, 3);
     g_assert_cmphex(rd(qts, RTI15, RTIDWDCTRL), ==, ctrl0);
     g_assert_cmphex(rd(qts, RTI15, RTIDWDPRLD), ==, prld0);
     g_assert_cmphex(rd(qts, RTI15, RTIDWWDRXNCTRL), ==, rxn0);
@@ -268,7 +274,6 @@ static void test_rti15_lpsc_mrst(void)
     g_assert_cmphex(rd(qts, RTI15, RTIWDSTATUS), ==, 0);
 
     /* back in Enable: the reset watchdog stays off, no violation */
-    rti15_lpsc(qts, 3);
     qtest_clock_step(qts, 10 * MS);
     g_assert_cmphex(rd(qts, RTI15, RTIDWDCTRL), ==, ctrl0);
     g_assert_cmphex(rd(qts, RTI15, RTIWDSTATUS), ==, 0);

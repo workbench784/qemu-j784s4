@@ -96,6 +96,13 @@ typedef void TIK3EccErrorFn(void *opaque, unsigned ram, uint32_t row,
 typedef bool TIK3EccRowFn(void *opaque, unsigned ram, uint32_t *row);
 
 typedef uint64_t TIK3DccClkFn(void *opaque, unsigned input, unsigned src);
+/*
+ * DCC: the cycles clock input @input from source @src gives between
+ * virtual times @ta and @tb (ns) beyond its rate's (TIK3DccClkFn) share
+ * (a spread-spectrum PLL's triangle); same opaque as the rate's.
+ */
+typedef double TIK3DccDevFn(void *opaque, unsigned input, unsigned src,
+                            int64_t ta, int64_t tb);
 
 /* An ECC aggregator endpoint of TI's appendix sheet 9 */
 typedef struct TIK3EccEndpoint {
@@ -194,6 +201,7 @@ struct TIK3SafetyState {
     /* DCC */
     QEMUTimer *timer;           /* DCC window end; MCRC timeouts */
     TIK3DccClkFn *dcc_clk;
+    TIK3DccDevFn *dcc_dev;
     void *dcc_clk_opaque;
     bool dcc_run;
     int64_t dcc_t0;             /* virtual ns of the last (re)load */
@@ -205,12 +213,14 @@ struct TIK3SafetyState {
 
     /* MCRC */
     uint32_t mcrc_hz;           /* property: FICLK */
+    int64_t mcrc_pwdn_t0;       /* virtual ns PWDN was set */
     TIK3McrcChan mcrc[TI_K3_MCRC_CHANNELS];
 };
 
 /* True if appendix sheet 9's endpoints of aggregator @name are known */
 bool ti_k3_ecc_aggr_has_endpoints(const char *name);
 void ti_k3_dcc_set_clk(TIK3SafetyState *s, TIK3DccClkFn *fn, void *opaque);
+void ti_k3_dcc_set_clk_dev(TIK3SafetyState *s, TIK3DccDevFn *fn);
 /* ECC aggregator: @mr is the RAM behind ECC wrapper endpoint @ram */
 void ti_k3_ecc_aggr_set_ram(TIK3SafetyState *s, unsigned ram,
                             MemoryRegion *mr);

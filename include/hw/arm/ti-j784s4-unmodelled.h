@@ -193,6 +193,16 @@ typedef struct TIJ784S4Who {
 void ti_j784s4_who(MemTxAttrs attrs, bool write, TIJ784S4Who *w);
 
 /*
+ * The secure bit @w issues into its ISC (before the ISC's SEC/NONSEC):
+ * an MCU R5F core's set, a MAIN R5F core's clear (the model's reading,
+ * HW-VERIFY at the definition), every other master's MemTxAttrs.secure.
+ * The one input
+ * of both the firewall and null-error path (ti_j784s4_unmod_who()) and
+ * the CLEC's MRR.S check (ti-j784s4.c ti_j784s4_clec_secure()).
+ */
+bool ti_j784s4_who_issued_secure(const TIJ784S4Who *w, MemTxAttrs attrs);
+
+/*
  * The A72 cores' Priv IDs in ti_j784s4_who() follow @cc's CPU_PRIVID
  * registers (NULL: Priv ID 1, system firmware's).
  */

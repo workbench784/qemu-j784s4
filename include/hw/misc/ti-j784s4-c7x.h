@@ -15,6 +15,15 @@
 #define TYPE_TI_J784S4_C7X "ti-j784s4-c7x"
 OBJECT_DECLARE_SIMPLE_TYPE(TIJ784S4C7xState, TI_J784S4_C7X)
 
+/*
+ * The core's event input from the CLEC: appendix sheet 2 wires
+ * C7X_COREPAC(4 + k)_EVENT_OUT_OUT_0..5 to C71SSk_CORE0
+ * MSMC_C7X_EVT_IN_0..5, a 6-bit event number; GPIO in "clec-evt" e is
+ * event number e (one pulse per event).
+ */
+#define TI_J784S4_C7X_CLEC_EVTS 64
+#define TI_J784S4_C7X_CLEC_EVT  "clec-evt"
+
 /* SPRUJ52E 6.4.2.3.2-6.4.2.3.3; TI's DT reg sizes agree. */
 #define TI_J784S4_C7X_L2_SIZE   0x80000  /* 512 KB L2 */
 #define TI_J784S4_C7X_L1D_SIZE  0xc000   /* 48 KB L1D */
@@ -138,6 +147,14 @@ struct TIJ784S4C7xState {
     TIK3DruState dru;
     MemoryRegion dru_regs;  /* alias: DRU, SET, QUEUE (+0x0-+0x9FFF) */
     MemoryRegion dru_chan;  /* alias: CHNRT to CAUSE (+0x40000-+0xFFFFF) */
+    /*
+     * MSMC_C7X_EVT_IN_0..5 (GPIO in "clec-evt", one line per 6-bit event
+     * number): the events the CLEC sent the core, counted (read-only
+     * properties "clec-events", "clec-last-event"; "clec-event-count[k]")
+     */
+    uint32_t clec_events;
+    uint32_t clec_last_evt;
+    uint32_t clec_evt_count[TI_J784S4_C7X_CLEC_EVTS];
 };
 
 /* Wire the stand-in to its mailbox queues (TI DT mboxes, ti,mbox-rx/tx). */

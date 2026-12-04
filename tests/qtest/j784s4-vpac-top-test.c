@@ -25,6 +25,8 @@
 #define CTIRQSTAT_RAW   0x002c04
 #define CTIRQSTAT       0x002c08
 #define CTIRQEN_SET     0x002c0c
+#define CTIRQEN_CLR     0x002c10
+#define SPI_VPAC1(k)    (622 + (k))
 #define INTD_EN_L(n, k) (0x004100 + (n) * 0x20 + (k) * 4)
 #define INTD_EN_P(n, k) (0x0041c0 + (n) * 0x20 + (k) * 4)
 #define INTD_ST_L(n, k) (0x004500 + (n) * 0x20 + (k) * 4)
@@ -106,6 +108,51 @@ static void test_ctset2(void)
     qtest_system_reset(q);
     g_assert_cmphex(rd(q, VPAC0, CTOWN0), ==, 0x20000000);
     g_assert_cmphex(rd(q, VPAC0, CTIRQSTAT_RAW), ==, 0);
+    qtest_quit(q);
+}
+
+/*
+ * Sheet 248 CTIRQENABLE_SET / CTIRQENABLE_CLR / CTIRQSTAT on VPAC1: one
+ * enable state read through both, CTIRQSTAT = CTIRQSTAT_RAW masked by it;
+ * clearing an enable drops the CTSET line (CTM_PULSE_INTR, INTD group 7
+ * bit 4) without clearing the raw status, and setting it again raises a
+ * new edge.  VPAC0's set keeps its own enables.
+ */
+static void test_ctset2_irq_enable(void)
+{
+    QTestState *q = start();
+
+    wr(q, VPAC1, INTD_EN_P(0, 7), BIT(4));
+    wr(q, VPAC1, CTIRQEN_SET, BIT(0) | BIT(1));
+    g_assert_cmphex(rd(q, VPAC1, CTIRQEN_SET), ==, 3);
+    g_assert_cmphex(rd(q, VPAC1, CTIRQEN_CLR), ==, 3);
+    g_assert_cmphex(rd(q, VPAC0, CTIRQEN_SET), ==, 0);
+    wr(q, VPAC1, CTIRQSTAT_RAW, BIT(0) | BIT(1));
+    g_assert_cmphex(rd(q, VPAC1, CTIRQSTAT), ==, 3);
+    g_assert_cmphex(rd(q, VPAC1, INTD_ST_P(0, 7)), ==, BIT(4));
+    g_assert_true(qtest_get_irq(q, SPI_VPAC1(0)));
+
+    wr(q, VPAC1, CTIRQEN_CLR, BIT(0));
+    g_assert_cmphex(rd(q, VPAC1, CTIRQEN_SET), ==, 2);
+    g_assert_cmphex(rd(q, VPAC1, CTIRQEN_CLR), ==, 2);
+    g_assert_cmphex(rd(q, VPAC1, CTIRQSTAT), ==, 2);
+    g_assert_cmphex(rd(q, VPAC1, CTIRQSTAT_RAW), ==, 3);
+    wr(q, VPAC1, INTD_CLR_P(0, 7), BIT(4));
+    g_assert_false(qtest_get_irq(q, SPI_VPAC1(0)));
+
+    wr(q, VPAC1, CTIRQEN_CLR, BIT(1));                  /* line drops */
+    g_assert_cmphex(rd(q, VPAC1, CTIRQSTAT), ==, 0);
+    g_assert_cmphex(rd(q, VPAC1, CTIRQSTAT_RAW), ==, 3);
+    g_assert_cmphex(rd(q, VPAC1, INTD_ST_P(0, 7)), ==, 0);
+    wr(q, VPAC1, CTIRQEN_SET, BIT(0));                  /* a new edge */
+    g_assert_cmphex(rd(q, VPAC1, CTIRQSTAT), ==, 1);
+    g_assert_cmphex(rd(q, VPAC1, INTD_ST_P(0, 7)), ==, BIT(4));
+    g_assert_true(qtest_get_irq(q, SPI_VPAC1(0)));
+    g_assert_cmphex(rd(q, VPAC0, CTIRQSTAT_RAW), ==, 0);
+
+    qtest_system_reset(q);
+    g_assert_cmphex(rd(q, VPAC1, CTIRQEN_SET), ==, 0);
+    g_assert_cmphex(rd(q, VPAC1, CTIRQSTAT_RAW), ==, 0);
     qtest_quit(q);
 }
 
@@ -259,6 +306,8 @@ int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("/j784s4-vpac-top/ctset2", test_ctset2);
+    qtest_add_func("/j784s4-vpac-top/ctset2-irq-enable",
+                   test_ctset2_irq_enable);
     qtest_add_func("/j784s4-vpac-top/intd-vector", test_intd_vector);
     qtest_add_func("/j784s4-vpac-top/hw-enable", test_hw_enable);
     qtest_add_func("/j784s4-vpac-top/hw-enable-all", test_hw_enable_all);

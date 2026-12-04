@@ -79,7 +79,8 @@ struct TIK3I2CState {
     uint8_t step;               /* the bus step the timer is running */
     QEMUTimer *timer;
     bool loopback;              /* this access runs in SYSTEST loop-back */
-    uint8_t cur_addr;           /* 7-bit target address of the open bus */
+    uint8_t cur_addr;           /* 7-bit target address of the open bus
+                                   (bit 7 set: 10-bit, 0x80 | 11110XX) */
 
     /*
      * Input "arbitration" (TRM 12.1.3.2.2.9): another controller on this
@@ -87,11 +88,18 @@ struct TIK3I2CState {
      */
     bool arb_in;
 
+    /* input "line-held" (TRM 12.1.3.2.2.10 note): SCL bit 0, SDA bit 1 */
+    uint8_t line_held;
+
     /* target mode (TRM 12.1.3.2.2.7/8, 12.1.3.3.6, 12.1.3.3.2.2) */
     uint8_t tgt;                /* target access: none, receive, transmit */
     uint8_t actoa;              /* I2C_ACTOA: the own address(es) matched */
     bool tgt_block;             /* SBLOCK: SCL held after the address */
     uint8_t tgt_match;          /* the last address match (not migrated) */
+    uint8_t tgt_match10;        /* 10-bit own addresses whose first byte
+                                   matched (not migrated) */
+    uint8_t tgt_cand10;         /* waiting for the second address byte */
+    bool tgt_ten;               /* addressed by a 10-bit own address */
     I2CSlave *port;             /* the ti-k3-i2c-target linked to it */
 
     /*

@@ -788,6 +788,39 @@ void ti_j784s4_who_set_cc_privid(TIJ7CcPrividState *cc)
     who_cc_privid = cc;
 }
 
+/*
+ * An R5F core's secure bit as it enters its ISC (CPUn_RMST/WMST, PBDG):
+ * QEMU's Cortex-R5F has no security state (MemTxAttrs.secure 0), so the
+ * bit the core drives is the model's reading of TI's software, one for
+ * every path that applies the ISC after it: the firewalls and null-error
+ * loggers (ti_j784s4_unmod_who()) and the CLEC's MRR.S check
+ * (ti-j784s4.c ti_j784s4_clec_secure()). The ISC's default region passes
+ * the bit at reset (TRM 3.2.3.1: "Assert, De-assert or pass-through
+ * secure bit"); SEC Ah or NONSEC in it override this.
+ *  - MCU R5FSS0 cores: secure. TI's R5 SPL on core 0 writes CLEC
+ *    MRR_512/513 (j784s4_init.c program_mpu_clec_events()), whose S bit
+ *    resets to 1 (workbook CLEC_EVT_CFG_MRR_j 81010000h) and which TRM
+ *    9.2.2.2.3 refuses to a non-secure access; TISCI 12.02.03's priv-id
+ *    list gives pulsar_0, dm (Priv-ID 96) and pulsar_1 (97) secure and
+ *    non-secure alike, so the firewalls pass either.
+ *  - MAIN R5FSS0-2 cores: non-secure. TI's rm-cfg.yaml (U-Boot 11.02.18)
+ *    gives their resources to the non-secure hosts 35, 37, 40, 42, 45, 47
+ *    only (hw/misc/ti-dmsc-j784s4-rm.c), which the priv-id list grants
+ *    as non-secure (main_0_r5_0_nonsecure: 212, secure False), and TI's
+ *    PDK UDMA driver on these cores (vision_apps, ETHFW) uses them.
+ */
+/* HW-VERIFY(bus): with its ISC default region at reset (neither SEC Ah nor NONSEC) an MCU R5F core's access is secure and a MAIN R5F core's non-secure, alike at the firewalls, the null-error loggers and the CLEC; TI: TRM 3.2.3.1 says only that an ISC can "Assert, De-assert or pass-through secure bit", the R5FSS chapter (6.3) is silent on the bit the core drives, and what TIFS writes to these ISCs at boot is not documented (the readings come from TI's R5 SPL writing S = 1 CLEC MRRs and from rm-cfg granting the MAIN R5F resources to non-secure hosts only); check: on a GP EVM read MCU R5FSS0 CPU0_WMST DEF_CONTROL 0x45810480 and R5FSS0 CPU0_WMST DEF_CONTROL 0x458C8480 (bits 19:16 SEC, 20 NONSEC: TIFS's setting); then from a firmware on MAIN R5FSS0 core 0 (started by Linux's remoteproc) store to the hole 0x40108000 and read MCU_CBASS0_ERR DATA2 (0x47100034): bit 8 (SECURE) clear with ROUTEID 0xA81 means the model is right; the same from the MCU R5F (CCS, at TI's R5 SPL prompt): bit 8 set with ROUTEID 0xFEC */
+bool ti_j784s4_who_issued_secure(const TIJ784S4Who *w, MemTxAttrs attrs)
+{
+    if (w->kind == TI_J784S4_WHO_CPU && g_str_has_prefix(w->name, "mcu-r5f")) {
+        return true;
+    }
+    if (w->kind == TI_J784S4_WHO_CPU && g_str_has_prefix(w->name, "main-r5f")) {
+        return false;
+    }
+    return attrs.secure;
+}
+
 void ti_j784s4_who(MemTxAttrs attrs, bool write, TIJ784S4Who *w)
 {
     CPUState *cs = current_cpu;
@@ -800,9 +833,13 @@ void ti_j784s4_who(MemTxAttrs attrs, bool write, TIJ784S4Who *w)
     if (ti_k3_routeid_get(attrs, &rid)) {
         const TIJ784S4RouteId *t = routeid_lookup(rid);
 
+        uint8_t kept;
+
         w->kind = TI_J784S4_WHO_DMA;
         w->routeid = rid;
-        w->privid = dma_privid(rid);
+        /* credentials another master kept (TI_K3_ROUTEID_CREDS) */
+        w->privid = ti_k3_routeid_creds(attrs, &kept) ? kept :
+                    dma_privid(rid);
         if (t) {
             w->module = t->module;
             w->iface = t->iface;
@@ -901,6 +938,7 @@ TIJ784S4WhoKind ti_j784s4_unmod_who(GString *line, MemTxAttrs attrs,
 {
     g_autoptr(GString) scratch = line ? NULL : g_string_new(NULL);
     TIJ784S4Who w;
+    uint8_t kept;
 
     if (!line) {
         line = scratch;
@@ -910,7 +948,7 @@ TIJ784S4WhoKind ti_j784s4_unmod_who(GString *line, MemTxAttrs attrs,
     if (w.kind == TI_J784S4_WHO_CPU) {
         w.routeid = ti_k3_cbass_isc_r5f_port(w.routeid, e->addr);
     }
-    e->secure = attrs.secure;
+    e->secure = ti_j784s4_who_issued_secure(&w, attrs);
     /* HW-VERIFY(bus): a DMA master's null error is logged with PRIV = 1 (DATA2 bit 9), and the UDMAP ports (Route IDs 168-171, 3586-3587) with PRIV_ID 0; TI: the appendix ISC and Priv ID sheet (003-isc-and-priv-id.csv) has no row for the UDMAPs (the ring accelerators have 74/82, MMCSD0/1 128/129); the PRIV bit of a DMA access is not described; check: no direct check for the UDMAP; closest observable: on the EVM make the eMMC controller (MMCSD0) do an SDMA transfer to the hole 0x800 from U-Boot by hand and read 0x02a83034 (CBASS_HC2_0_ERR DATA2, eMMC0 enters through CBASS_HC2_0): the model is right at ROUTEID 256 (write) or 257 (read), PRIV_ID 128 and bit 9 set */
     e->priv = !attrs.unspecified && !attrs.user;
     e->debug = attrs.debug;
@@ -932,16 +970,21 @@ TIJ784S4WhoKind ti_j784s4_unmod_who(GString *line, MemTxAttrs attrs,
      * the one it issues through: Priv-ID, secure and privilege as the
      * firewalls and null-error loggers downstream see them, for the
      * address in @e (0 for ti_j784s4_access_ids(): the default region,
-     * unless a region covers page 0).
+     * unless a region covers page 0). Credentials a master kept
+     * (TI_K3_ROUTEID_CREDS: a ring accelerator's ring memory access) are
+     * as its own ISC left them: no other ISC applies.
      */
-    if (w.kind == TI_J784S4_WHO_DMA || w.kind == TI_J784S4_WHO_CPU) {
+    if ((w.kind == TI_J784S4_WHO_DMA && !ti_k3_routeid_creds(attrs, &kept)) ||
+        w.kind == TI_J784S4_WHO_CPU) {
         TIK3CbassIscAttrs ia = {
             .privid = w.privid, .secure = e->secure, .priv = e->priv,
         };
+        uint16_t ch;
+        int chan = ti_k3_routeid_chan(attrs, &ch) ? ch : -1;
 
         if (ti_k3_cbass_isc_apply(unmod_isc, w.routeid, e->addr, &ia) ||
             ti_j784s4_modss_isc_apply(unmod_modss_isc, w.routeid, e->addr,
-                                      &ia)) {
+                                      chan, &ia)) {
             w.privid = e->privid = ia.privid;
             e->secure = ia.secure;
             e->priv = ia.priv;

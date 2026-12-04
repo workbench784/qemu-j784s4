@@ -6,7 +6,9 @@
  * OA1-3 with I2C_ACTOA, the general call (GC), AAS, the target RX and TX
  * FIFOs with RRDY/RDR, XRDY, ROVR and XUDF holding SCL until the host
  * serves them, SBLOCK clock blocking, a repeated START that turns the
- * target into a transmitter, and the cases where it is not addressed.
+ * target into a transmitter, and the cases where it is not addressed;
+ * 10-bit addressing (TRM 12.1.3.2.2.4.1, Figure 12-10 (b)): main_i2c1
+ * with I2C_CON XSA, main_i2c2 with a 10-bit own address (XOA0).
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -54,6 +56,7 @@
 #define CON_EN   (1 << 15)
 #define CON_MST  (1 << 10)
 #define CON_TRX  (1 << 9)
+#define CON_XSA  (1 << 8)
 #define CON_XOA0 (1 << 7)
 #define CON_STP  (1 << 1)
 #define CON_STT  (1 << 0)
@@ -313,6 +316,45 @@ static void test_transmit_leftover(void)
     qtest_quit(qts);
 }
 
+
+/*
+ * Target transmitter with a TX threshold of one byte (I2C_BUF XTRSH 0,
+ * TRM 12.1.3.4.1.1.3): the host cannot know how many bytes the bus
+ * controller will read, so it gives one byte at each XRDY/XUDF. Each byte
+ * goes out at once and SCL is held again (XUDF) until the next; after
+ * the bus controller's last byte and STOP nothing is left in the TX FIFO,
+ * so the next read starts from an empty FIFO.
+ */
+static void test_transmit_xtrsh0(void)
+{
+    QTestState *qts = init();
+
+    wr(qts, T, BUF, 0);                     /* XTRSH 0: threshold 1 */
+    m_read(qts, OWN0, 4);
+    for (int i = 0; i < 4; i++) {
+        g_assert_cmphex(rd(qts, T, IRQSTATUS_RAW) &
+                        (ST_AAS | ST_XUDF | ST_XRDY), ==,
+                        ST_AAS | ST_XUDF | ST_XRDY);
+        g_assert_cmpuint(rxstat(qts, M), ==, i);
+        wr(qts, T, DATA, 0xc0 + i);
+    }
+    g_assert_cmphex(rd(qts, T, IRQSTATUS_RAW) & (ST_AAS | ST_XUDF), ==, 0);
+    for (int i = 0; i < 4; i++) {
+        g_assert_cmphex(rd(qts, M, DATA), ==, 0xc0 + i);
+    }
+    g_assert_cmphex(rd(qts, M, IRQSTATUS_RAW) & (ST_ARDY | ST_NACK), ==,
+                    ST_ARDY);
+
+    /* nothing left over: the next read waits for the host again */
+    m_read(qts, OWN0, 1);
+    g_assert_cmphex(rd(qts, T, IRQSTATUS_RAW) & (ST_AAS | ST_XUDF), ==,
+                    ST_AAS | ST_XUDF);
+    g_assert_cmpuint(rxstat(qts, M), ==, 0);
+    wr(qts, T, DATA, 0xc4);
+    g_assert_cmphex(rd(qts, M, DATA), ==, 0xc4);
+    qtest_quit(qts);
+}
+
 /*
  * A write of the register pointer at OA3, then a repeated START for the
  * read (format (c), TRM 12.1.3.2.2.4): AAS and ACTOA stay, the target
@@ -507,6 +549,137 @@ static void test_no_clock(void)
     qtest_quit(qts);
 }
 
+/* main_i2c2's own address OA in 10-bit mode */
+#define OWN10    0x2a5
+
+static void t_own10(QTestState *qts)
+{
+    wr(qts, T, CON, CON_EN | CON_XOA0);
+    wr(qts, T, OA, OWN10);
+}
+
+/* The bus controller starts a 10-bit write of @n bytes to @addr */
+static void m_start_write10(QTestState *qts, uint16_t addr, int n, bool stop)
+{
+    wr(qts, M, BUF, BUF_RXFIFO_CLR | BUF_TXFIFO_CLR);
+    wr(qts, M, IRQSTATUS, 0xffff);
+    wr(qts, M, SA, addr);
+    wr(qts, M, CNT, n);
+    wr(qts, M, CON, CON_EN | CON_MST | CON_TRX | CON_XSA | CON_STT |
+       (stop ? CON_STP : 0));
+}
+
+static void expect_nack10(QTestState *qts, uint16_t addr)
+{
+    m_start_write10(qts, addr, 1, true);
+    g_assert_cmphex(rd(qts, M, IRQSTATUS_RAW) & (ST_NACK | ST_ARDY), ==,
+                    ST_NACK | ST_ARDY);
+    g_assert_cmphex(rd(qts, T, IRQSTATUS_RAW) & (ST_AAS | ST_GC | ST_BF),
+                    ==, 0);
+    g_assert_cmphex(rd(qts, T, ACTOA), ==, 0);
+    g_assert_cmpuint(rxstat(qts, T), ==, 0);
+}
+
+/*
+ * 10-bit write (TRM 12.1.3.2.2.4.1, Figure 12-10 (b)): the controller
+ * with XSA sends 11110XX0 and the address's last 8 bits; the target with
+ * XOA0 is addressed only when both match its OA (AAS, ACTOA 1, the data
+ * bytes in its RX FIFO, BF and ARDY at the STOP). The same low byte with
+ * other XX bits, the same XX with another low byte, and the 7-bit address
+ * of OA's low bits are NACKed and leave the target unaddressed; the 7-bit
+ * own addresses OA1-3 still answer beside it.
+ */
+static void test_ten_bit_write(void)
+{
+    QTestState *qts = init();
+    uint16_t s;
+
+    t_own10(qts);
+    expect_nack10(qts, 0x1a5);          /* XX 01: another first byte */
+    expect_nack10(qts, 0x2a4);          /* XX 10, low byte 0xA4 */
+    expect_nack10(qts, 0x0a5);
+    expect_nack(qts, OWN10 & 0x7f);     /* 7-bit 0x25 */
+
+    m_start_write10(qts, OWN10, 3, true);
+    s = rd(qts, T, IRQSTATUS_RAW);
+    g_assert_cmphex(s & (ST_AAS | ST_BB | ST_GC), ==, ST_AAS | ST_BB);
+    g_assert_cmphex(rd(qts, T, ACTOA), ==, 1);
+    g_assert_cmphex(rd(qts, M, IRQSTATUS_RAW) & ST_NACK, ==, 0);
+    for (int i = 0; i < 3; i++) {
+        wr(qts, M, DATA, 0x51 + i);
+    }
+    g_assert_cmphex(rd(qts, M, IRQSTATUS_RAW) & (ST_ARDY | ST_NACK | ST_BB),
+                    ==, ST_ARDY);
+    s = rd(qts, T, IRQSTATUS_RAW);
+    g_assert_cmphex(s & (ST_AAS | ST_BB | ST_BF | ST_ARDY), ==,
+                    ST_BF | ST_ARDY);
+    g_assert_cmphex(rd(qts, T, ACTOA), ==, 0);
+    g_assert_cmpuint(rxstat(qts, T), ==, 3);
+    for (int i = 0; i < 3; i++) {
+        g_assert_cmphex(rd(qts, T, DATA), ==, 0x51 + i);
+    }
+
+    /* a 7-bit own address beside the 10-bit one */
+    wr(qts, T, IRQSTATUS, 0xffff);
+    m_start_write(qts, OWN1, 1, true);
+    wr(qts, M, DATA, 0x66);
+    g_assert_cmphex(rd(qts, M, IRQSTATUS_RAW) & (ST_ARDY | ST_NACK), ==,
+                    ST_ARDY);
+    g_assert_cmphex(rd(qts, T, DATA), ==, 0x66);
+    qtest_quit(qts);
+}
+
+/*
+ * 10-bit read (TRM 12.1.3.2.2.4.1: with R/W_ 1 the byte after 11110XX1 is
+ * the target's data): a 10-bit write of one byte without STP, then a
+ * repeated START with TRX 0 reads the target's TX FIFO; the target keeps
+ * AAS and ACTOA through the repeated START. A 10-bit read with no 10-bit
+ * write before it (after a STOP) is NACKed.
+ */
+static void test_ten_bit_read(void)
+{
+    QTestState *qts = init();
+
+    t_own10(qts);
+    wr(qts, T, DATA, 0xd1);
+    wr(qts, T, DATA, 0xd2);
+
+    m_start_write10(qts, OWN10, 1, false);
+    wr(qts, M, DATA, 0x0c);
+    g_assert_cmphex(rd(qts, M, IRQSTATUS_RAW) & (ST_ARDY | ST_NACK), ==,
+                    ST_ARDY);
+    g_assert_cmphex(rd(qts, T, ACTOA), ==, 1);
+    g_assert_cmphex(rd(qts, T, IRQSTATUS_RAW) & (ST_AAS | ST_BB), ==,
+                    ST_AAS | ST_BB);
+    g_assert_cmpuint(rxstat(qts, T), ==, 1);
+
+    wr(qts, M, IRQSTATUS, 0xffff);
+    wr(qts, M, CNT, 2);
+    wr(qts, M, CON, CON_EN | CON_MST | CON_XSA | CON_STT | CON_STP);
+    g_assert_cmphex(rd(qts, M, DATA), ==, 0xd1);
+    g_assert_cmphex(rd(qts, M, DATA), ==, 0xd2);
+    g_assert_cmphex(rd(qts, M, IRQSTATUS_RAW) & (ST_ARDY | ST_NACK), ==,
+                    ST_ARDY);
+    g_assert_cmphex(rd(qts, T, DATA), ==, 0x0c);
+    g_assert_cmphex(rd(qts, T, IRQSTATUS_RAW) & (ST_AAS | ST_BF | ST_BB),
+                    ==, ST_BF);
+    g_assert_cmphex(rd(qts, T, ACTOA), ==, 0);
+
+    /* 11110XX1 alone, after the STOP: not addressed, NACK */
+    wr(qts, T, IRQSTATUS, 0xffff);
+    wr(qts, T, DATA, 0xd3);
+    wr(qts, M, BUF, BUF_RXFIFO_CLR | BUF_TXFIFO_CLR);
+    wr(qts, M, IRQSTATUS, 0xffff);
+    wr(qts, M, CNT, 1);
+    wr(qts, M, CON, CON_EN | CON_MST | CON_XSA | CON_STT | CON_STP);
+    g_assert_cmphex(rd(qts, M, IRQSTATUS_RAW) & (ST_NACK | ST_ARDY), ==,
+                    ST_NACK | ST_ARDY);
+    g_assert_cmpuint(rxstat(qts, M), ==, 0);
+    g_assert_cmphex(rd(qts, T, IRQSTATUS_RAW) & (ST_AAS | ST_XUDF), ==, 0);
+    g_assert_cmphex(rd(qts, T, ACTOA), ==, 0);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -516,6 +689,8 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-i2c/target/transmit", test_transmit);
     qtest_add_func("/j784s4-i2c/target/transmit-leftover",
                    test_transmit_leftover);
+    qtest_add_func("/j784s4-i2c/target/transmit-xtrsh0",
+                   test_transmit_xtrsh0);
     qtest_add_func("/j784s4-i2c/target/repeated-start", test_repeated_start);
     qtest_add_func("/j784s4-i2c/target/sblock", test_sblock);
     qtest_add_func("/j784s4-i2c/target/general-call", test_general_call);
@@ -523,5 +698,7 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-i2c/target/reset-releases", test_reset_releases);
     qtest_add_func("/j784s4-i2c/target/after-stop", test_after_stop);
     qtest_add_func("/j784s4-i2c/target/no-clock", test_no_clock);
+    qtest_add_func("/j784s4-i2c/target/ten-bit-write", test_ten_bit_write);
+    qtest_add_func("/j784s4-i2c/target/ten-bit-read", test_ten_bit_read);
     return g_test_run();
 }

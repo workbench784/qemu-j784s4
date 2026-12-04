@@ -593,6 +593,40 @@ static void test_inject(void)
     stop(q);
 }
 
+/*
+ * TRM 12.3.6.4.1.10.2: Auto CMD12 errors (timeout, CRC, end bit, index)
+ * show in AUTOCMD_ERR_STS with ERROR_INTR_STS AUTO_CMD; "inject-error"
+ * bits 17-20 give the fault. A response error leaves the CMD12 done at
+ * the card (back in transfer state); a timeout does not reach it.
+ */
+static void test_inject_acmd(void)
+{
+    static const unsigned errs[] = { 0x04, 0x08, 0x10, 0x14, 0x02 };
+    QTestState *q = start(false);
+
+    emmc_up(q);
+    for (unsigned e = 0; e < ARRAY_SIZE(errs); e++) {
+        clr(q);
+        inject(q, 0x100 | (errs[e] << 16));
+        qtest_writel(q, SD0 + BLKSIZE, 0x00010200);
+        cmd(q, 18, 0, R1 | DATA, 0x36);
+        for (int i = 0; i < 512; i += 4) {
+            qtest_readl(q, SD0 + BDATA);
+        }
+        g_assert_cmphex(qtest_readw(q, SD0 + ERRINTSTS), ==, 0x100);
+        g_assert_cmphex(qtest_readw(q, SD0 + ACMDERR), ==, errs[e]);
+        g_assert_cmphex(qtest_readw(q, SD0 + NORINTSTS) & 0x8000, ==,
+                        0x8000);
+        clr(q);
+        if (errs[e] == 0x02) {
+            cmd(q, 12, 0, R1B, 0);
+        }
+        g_assert_cmphex(card_state(q), ==, 4);
+        g_assert_cmphex(qtest_readw(q, SD0 + ACMDERR), ==, 0);
+    }
+    stop(q);
+}
+
 /* Stop At Block Gap and Continue on a PIO write (TRM 12.3.6.4.1.12.3) */
 static void test_gap_write(void)
 {
@@ -970,7 +1004,8 @@ static void test_emmc_switch_errors(void)
 
 /*
  * ERROR_INTR_STS is R/W1TC (sheets 159/160): a new command leaves an
- * earlier error set; a 1 written clears only its bit, then ERROR_INTR
+ * earlier error set (it is not even issued: Command Inhibit (CMD) is held,
+ * test_cmd_not_issued); a 1 written clears only its bit, then ERROR_INTR
  */
 static void test_err_sts_rw1c(void)
 {
@@ -981,15 +1016,89 @@ static void test_err_sts_rw1c(void)
     cmd(q, 13, 0x00010000, R1, 0);
     g_assert_cmphex(qtest_readw(q, SD0 + ERRINTSTS), ==, 0x02);
     qtest_writew(q, SD0 + NORINTSTS, 0x0001);       /* Command Complete */
-    /* the next command completes cleanly; the error stays */
-    g_assert_cmphex(cmd(q, 13, 0x00010000, R1, 0) & 0x8001, ==, 0x8001);
-    g_assert_cmphex((qtest_readl(q, SD0 + RSP0) >> 9) & 0xf, ==, 4);
+    /* the next command leaves the error set */
+    g_assert_cmphex(cmd(q, 13, 0x00010000, R1, 0) & 0x8001, ==, 0x8000);
     g_assert_cmphex(qtest_readw(q, SD0 + ERRINTSTS), ==, 0x02);
     qtest_writew(q, SD0 + ERRINTSTS, 0x01);         /* another bit: kept */
     g_assert_cmphex(qtest_readw(q, SD0 + ERRINTSTS), ==, 0x02);
     qtest_writew(q, SD0 + ERRINTSTS, 0x02);
     g_assert_cmphex(qtest_readw(q, SD0 + ERRINTSTS), ==, 0);
     g_assert_cmphex(qtest_readw(q, SD0 + NORINTSTS) & 0x8000, ==, 0);
+    stop(q);
+}
+
+/*
+ * TRM 12.3.6.4.1.10 (sheets 159/160 PRESENTSTATE[27], [0]): from
+ * Version 4.10 Command Inhibit (CMD) stays 1 while a response error status
+ * (ERROR_INTR_STS 3:0, 11), CMD_NOT_ISS_BY_ERR or AUTOCMD_ERR_STS
+ * CMD_NOT_ISSUED is set; a command written then is not issued:
+ * CMD_NOT_ISS_BY_ERR 1, no Command Complete, the card does not see it.
+ * Software Reset For CMD Line clears them all; data errors do not hold
+ * the CMD line.
+ */
+#define PS_INH_CMD      0x00000001u
+#define PS_NOT_ISS      0x08000000u     /* CMD_NOT_ISS_BY_ERR */
+#define FORCE_ACMD      0x50            /* FORCE_EVNT_ACMD_ERR_STS */
+
+static void test_cmd_not_issued(void)
+{
+    QTestState *q = start(false);
+
+    emmc_up(q);
+    g_assert_cmphex(qtest_readl(q, SD0 + PRNSTS) & (PS_INH_CMD | PS_NOT_ISS),
+                    ==, 0);
+    /* a command timeout: Command Inhibit (CMD) held, nothing else yet */
+    clr(q);
+    inject(q, 0x01);
+    cmd(q, 13, 0x00010000, R1, 0);
+    g_assert_cmphex(qtest_readw(q, SD0 + ERRINTSTS), ==, 0x01);
+    g_assert_cmphex(qtest_readl(q, SD0 + PRNSTS) & (PS_INH_CMD | PS_NOT_ISS),
+                    ==, PS_INH_CMD);
+    /* CMD7 deselect written anyway: not issued, the card stays in tran */
+    qtest_writew(q, SD0 + NORINTSTS, 0x0001);
+    g_assert_cmphex(cmd(q, 7, 0, 0, 0) & 0x8001, ==, 0x8000);
+    g_assert_cmphex(qtest_readl(q, SD0 + PRNSTS) & (PS_INH_CMD | PS_NOT_ISS),
+                    ==, PS_INH_CMD | PS_NOT_ISS);
+    /* the error cleared alone: CMD_NOT_ISS_BY_ERR still holds the line */
+    qtest_writew(q, SD0 + ERRINTSTS, 0x01);
+    g_assert_cmphex(qtest_readw(q, SD0 + ERRINTSTS), ==, 0);
+    g_assert_cmphex(qtest_readl(q, SD0 + PRNSTS) & (PS_INH_CMD | PS_NOT_ISS),
+                    ==, PS_INH_CMD | PS_NOT_ISS);
+    g_assert_cmphex(cmd(q, 13, 0x00010000, R1, 0) & 0x0001, ==, 0);
+    /* Software Reset For CMD Line frees it; the card was never deselected */
+    qtest_writeb(q, SD0 + SWRST, 0x02);
+    g_assert_cmphex(qtest_readl(q, SD0 + PRNSTS) & (PS_INH_CMD | PS_NOT_ISS),
+                    ==, 0);
+    g_assert_cmphex(card_state(q), ==, 4);
+    g_assert_cmphex(qtest_readw(q, SD0 + NORINTSTS) & 0x8001, ==, 0x0001);
+    /* Response Error (bit 11, forced) holds it too; its W1C frees it */
+    clr(q);
+    qtest_writew(q, SD0 + FORCE_ERR, 0x0800);
+    g_assert_cmphex(qtest_readl(q, SD0 + PRNSTS) & PS_INH_CMD, ==,
+                    PS_INH_CMD);
+    qtest_writew(q, SD0 + ERRINTSTS, 0x0800);
+    g_assert_cmphex(qtest_readl(q, SD0 + PRNSTS) & PS_INH_CMD, ==, 0);
+    /* Command Not Issued By Auto CMD12 Error (forced) holds it */
+    qtest_writew(q, SD0 + FORCE_ACMD, 0x0080);
+    g_assert_cmphex(qtest_readw(q, SD0 + ACMDERR), ==, 0x80);
+    g_assert_cmphex(qtest_readl(q, SD0 + PRNSTS) & PS_INH_CMD, ==,
+                    PS_INH_CMD);
+    g_assert_cmphex(cmd(q, 13, 0x00010000, R1, 0) & 0x0001, ==, 0);
+    g_assert_cmphex(qtest_readl(q, SD0 + PRNSTS) & PS_NOT_ISS, ==,
+                    PS_NOT_ISS);
+    qtest_writeb(q, SD0 + SWRST, 0x02);
+    qtest_writew(q, SD0 + ERRINTSTS, 0xffff);      /* Auto CMD Error */
+    clr(q);
+    g_assert_cmphex(cmd(q, 13, 0x00010000, R1, 0) & 0x8001, ==, 0x0001);
+    g_assert_cmphex(qtest_readw(q, SD0 + ACMDERR), ==, 0);
+    g_assert_cmphex(qtest_readl(q, SD0 + PRNSTS) & (PS_INH_CMD | PS_NOT_ISS),
+                    ==, 0);
+    /* a data error (Data Timeout, forced) leaves the CMD line free */
+    clr(q);
+    qtest_writew(q, SD0 + FORCE_ERR, 0x0010);
+    g_assert_cmphex(qtest_readl(q, SD0 + PRNSTS) & PS_INH_CMD, ==, 0);
+    g_assert_cmphex(cmd(q, 13, 0x00010000, R1, 0) & 0x0001, ==, 0x0001);
+    g_assert_cmphex((qtest_readl(q, SD0 + RSP0) >> 9) & 0xf, ==, 4);
     stop(q);
 }
 
@@ -1094,6 +1203,9 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-mmc-behav/card-queue", test_card_queue);
     qtest_add_func("/j784s4-mmc-behav/adma3", test_adma3);
     qtest_add_func("/j784s4-mmc-behav/inject-error", test_inject);
+    qtest_add_func("/j784s4-mmc-behav/inject-acmd-error", test_inject_acmd);
+    qtest_add_func("/j784s4-mmc-behav/cmd-not-issued-by-error",
+                   test_cmd_not_issued);
     qtest_add_func("/j784s4-mmc-behav/block-gap-write", test_gap_write);
     qtest_add_func("/j784s4-mmc-behav/phy-time", test_phy_time);
     qtest_add_func("/j784s4-mmc-behav/iomux-gating", test_iomux_gating);

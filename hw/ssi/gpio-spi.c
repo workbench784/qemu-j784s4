@@ -29,8 +29,7 @@
  *   peripheral returns is driven on "miso" at once: the master, which
  *   reads MISO after that edge, sees the bit the peripheral shifted out
  *   for this clock. So a peripheral on this bus must take 1-bit words (a
- *   peripheral model with a word-size property is set to 1, e.g.
- *   word-bits=1).
+ *   peripheral model with a word-size property has it set to one bit).
  * - MISO keeps the last bit driven while no chip select is low (QEMU
  *   lines have no high-impedance state).
  * - The levels the board drives in are board state: device reset leaves

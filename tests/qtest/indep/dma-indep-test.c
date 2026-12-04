@@ -1365,6 +1365,49 @@ static void test_bcopy_two_trs(void)
     stop();
 }
 
+/*
+ * TRM 3.2.6 Table 3-4: NAVSS MCU (the MCU NAVSS UDMA) has a Y path to every
+ * default-row target, here ESM0 in the MAIN domain (0x00700000, workbook
+ * ESM0: PID at 0x00, PIN_CNTR_PRE at 0x4c).  An MCU block copy TR reads
+ * ESM0's PID into DDR as the system view reads it, a second TR writes
+ * 0x1234 from DDR into PIN_CNTR_PRE, and both TRs complete without error.
+ */
+#define MAIN_ESM0               0x00700000ULL
+#define MAIN_ESM0_PID           (MAIN_ESM0 + 0x00)
+#define MAIN_ESM0_PIN_CNTR_PRE  (MAIN_ESM0 + 0x4c)
+
+static void test_bcopy_mcu_main_target(void)
+{
+    const Nav *n = &nav_mcu;
+    int c = n->chan;
+    uint32_t q = n->gp_ring;
+    uint32_t pid, pre;
+
+    start();
+    pid = rd(MAIN_ESM0_PID);
+    pre = rd(MAIN_ESM0_PIN_CNTR_PRE);
+    g_assert_cmphex(pid, !=, 0);
+    wr(BUF(0), 0x1234);
+    wr(BUF(1), 0);
+    txq_init(n, c);
+    cq_init(n, q, ES8);
+    bcopy_setup(n, c, 12, q, false);
+    trpd_write(DESC(0), 2, q, 0, 0);
+    Tr15 t0 = tr_copy(MAIN_ESM0_PID, BUF(1), 4);
+    Tr15 t1 = tr_copy(BUF(0), MAIN_ESM0_PIN_CNTR_PRE, 4);
+    tr_write(trpd_tr(DESC(0), 0), &t0);
+    tr_write(trpd_tr(DESC(0), 1), &t1);
+    txq_push(n, c, DESC(0));
+    WAIT_FOR(ring_occ(n, q) == 1);
+    g_assert_cmpuint(ring_occ(n, q), ==, 1);
+    g_assert_cmphex(trpd_resp(DESC(0), 2, 0) & 0xff, ==, 0);
+    g_assert_cmphex(trpd_resp(DESC(0), 2, 1) & 0xff, ==, 0);
+    g_assert_cmphex(rd(BUF(1)), ==, pid);
+    g_assert_cmphex(rd(MAIN_ESM0_PIN_CNTR_PRE), ==, 0x1234);
+    wr(MAIN_ESM0_PIN_CNTR_PRE, pre);
+    stop();
+}
+
 /* TI contradicts itself on a TR error without PAUSE_ON_ERR in a
  * pass by reference descriptor: 10.2.3.2.5.2.5 flushes the whole TR
  * descriptor, Table 10-91 / 10.1.3.10.1 "just that TR".  The model
@@ -1977,6 +2020,76 @@ static void test_trig_chain(void)
               "one trigger event let two TRs run; 10.1.2.3.4.4: the counter is decremented "
               "when the block starts");
     stop();
+}
+
+/*
+ * TRM 12.10.3.3.2 (TI's AUTO example without a timer) end to end with the
+ * UDMA in the DMA's place: NAVSS0_MCRC channel 1, PCOUNT 128, SCOUNT 1,
+ * BCTOPLD 0. Block copy channel A moves the sector's CRC value from a
+ * constant address to CRC_REG on the MCRC's request: the channel's DMA
+ * event (DMA_EVENT_INTR_OUT_0, 12.10.3.2.4/12.10.3.2.8.1) is NAVSS0_UDMASS
+ * INTA LEVI 0 (appendix 002-interrupts-outputs), steered by its LEVI-to-
+ * global map to A's global trigger 0 (Table 10-114, Table 5-70). Channel B
+ * moves the 1 KB sector, 128 doublewords, to PSA_SIGREG on a software
+ * request. A matching CRC value passes (no status); a wrong one gives
+ * channel 1's CRC fail (12.10.3.2.6).
+ */
+#define NAV_MCRC       0x31f70000ULL      /* NAVSS0_MCRC_0 */
+#define UDMASS_L2G(l)  (0x31100000ULL + 0x20ULL * (l))
+
+static uint32_t mcrc_auto_udma_run(uint64_t crc)
+{
+    const Nav *n = &nav_main;
+    TrigCh a, b;
+    uint8_t zero[1024] = { 0 };
+
+    start();
+    qtest_memwrite(qts, BUF(0), zero, sizeof(zero));
+    wr64(BUF(1), crc);
+    tch_setup(&b, n, 11, 601, 1, NO_EVENT);
+    tch_setup(&a, n, 10, 600, 0, NO_EVENT);
+    /* LEVI 0 (MCRC channel 1's DMA event) -> A's global trigger 0 */
+    wr64(UDMASS_L2G(0), (1ULL << 31) | trig_event(n, 10, 0));
+    /* A: the CRC value, 8 bytes, on each trigger */
+    Tr15 ta = tr_copy(BUF(1), NAV_MCRC + 0x40 + 0x28, 8);
+    ta.flags |= TRF_TRIG0(TRIG_GLOBAL0) | TRF_TRIG0T(TT_ALL);
+    tch_queue(&a, DESC(0), &ta);
+    /* B: 128 doublewords, all to PSA_SIGREG */
+    Tr15 tb = tr_copy(BUF(0), NAV_MCRC + 0x40 + 0x20, 8);
+    tb.icnt1 = 128;
+    tb.dim1 = 8;
+    tb.dicnt1 = 128;
+    tb.ddim1 = 0;
+    tb.flags |= TRF_TRIG0(TRIG_GLOBAL0) | TRF_TRIG0T(TT_ALL);
+    tch_queue(&b, DESC(1), &tb);
+    run(20);
+    g_assert_cmpuint(tch_done(&a), ==, 0);
+    wr(NAV_MCRC + 0x40, 128);             /* CH1 PCOUNT */
+    wr(NAV_MCRC + 0x44, 1);               /* CH1 SCOUNT */
+    wr(NAV_MCRC + 0x18, 0x1f);            /* INTS: all of channel 1 */
+    qtest_writeb(qts, NAV_MCRC + 0x10, 1); /* CTRL2: channel 1 AUTO */
+    WAIT_FOR(tch_done(&a) == 1);
+    g_test_message("CRC_REG after the MCRC's request 0x%016" PRIx64,
+                   rd64(NAV_MCRC + 0x40 + 0x28));
+    /* 12.10.3.2.4: AUTO mode requests the first CRC value by DMA */
+    g_assert_cmphex(rd64(NAV_MCRC + 0x40 + 0x28), ==, crc);
+    g_assert_cmpuint(tch_done(&b), ==, 0);
+    swtrig(&b);
+    WAIT_FOR(tch_done(&b) == 1);
+    run(20);
+    uint32_t st = rd(NAV_MCRC + 0x28);
+    g_test_message("crc 0x%016" PRIx64 ": STATUS 0x%08x BUSY 0x%08x", crc, st,
+                   rd(NAV_MCRC + 0x38));
+    stop();
+    return st;
+}
+
+static void test_mcrc_auto_udma(void)
+{
+    /* 12.10.3.3.2: zeros (signature 0) against CRC value 0 pass */
+    g_assert_cmphex(mcrc_auto_udma_run(0), ==, 0);
+    /* 12.10.3.2.6: a signature unlike the loaded CRC value: CRC fail */
+    g_assert_cmphex(mcrc_auto_udma_run(0x1234567890abcdefULL) & 0x02, ==, 0x02);
 }
 
 /* Table 10-114: event 2B + 1 is channel B's global trigger 1; Table 10-52
@@ -2775,6 +2888,47 @@ static void test_pkt_truncate(void)
     stop();
 }
 
+/* 10.2.3.1.1: data buffers up to 4 MB.  A Tx host descriptor with a 4 MB
+ * buffer and packet length 3FFFFEh (truncation, the longest length that
+ * is not "all buffers") into a free descriptor whose buffer is 4 MB: the
+ * Rx descriptor and its buffer descriptor say 3FFFFEh, the first, middle
+ * and last bytes land, the byte after the packet stays */
+#define BIG_TX  (MEM + 0x1000000ULL)
+#define BIG_RX  (MEM + 0x1800000ULL)
+static void test_pkt_buf_4m(void)
+{
+    const Nav *n = &nav_main;
+    const uint32_t len = 0x3ffffe;
+    Pkt p;
+
+    start();
+    pkt_setup(n, &p, 0);
+    hpd_write(DESC(8), 0, 0, 0, BIG_RX, 0x400000);
+    fq_push(n, &p, DESC(8));
+    qtest_memset(qts, BIG_TX, 0x5a, 0x400000);
+    qtest_writeb(qts, BIG_TX, 0x11);
+    qtest_writeb(qts, BIG_TX + 0x200000, 0x22);
+    qtest_writeb(qts, BIG_TX + len - 1, 0x33);
+    qtest_writeb(qts, BIG_TX + len, 0x44);
+    qtest_memset(qts, BIG_RX, 0xee, 0x400000);
+    hpd_write(DESC(0), len, 0x3fff, p.tq, BIG_TX, 0x400000);
+    txq_push(n, p.tc, DESC(0));
+    WAIT_FOR(ring_occ(n, p.rq) == 1);
+    EXPECT_TI(ring_occ(n, p.rq) == 1, "a packet of 3FFFFEh bytes from a 4 MB buffer "
+              "does not reach a 4 MB free buffer (10.2.3.1.1 data buffers up to 4 MB)");
+    g_assert_cmpuint(ring_occ(n, p.tq), ==, 1);
+    g_assert_cmphex(rd(trt(n, p.tc)) & CTL_ERROR, ==, 0);
+    g_assert_cmphex(qtest_readl(qts, DESC(8)) & 0x3fffff, ==, len);
+    g_assert_cmphex(qtest_readl(qts, DESC(8) + 32) & 0x3fffff, ==, len);
+    g_assert_cmphex(qtest_readb(qts, BIG_RX), ==, 0x11);
+    g_assert_cmphex(qtest_readb(qts, BIG_RX + 1), ==, 0x5a);
+    g_assert_cmphex(qtest_readb(qts, BIG_RX + 0x200000), ==, 0x22);
+    g_assert_cmphex(qtest_readb(qts, BIG_RX + len - 2), ==, 0x5a);
+    g_assert_cmphex(qtest_readb(qts, BIG_RX + len - 1), ==, 0x33);
+    g_assert_cmphex(qtest_readb(qts, BIG_RX + len), ==, 0xee);
+    stop();
+}
+
 /* 10.2.3.2: receive operations follow the order in which packets come on
  * the Rx PSI-L interface: two packets, two free descriptors, the first
  * packet in the first descriptor on the destination queue */
@@ -3521,6 +3675,61 @@ static void test_split_tr(void)
     stop();
 }
 
+/* 10.2.3.2.5.3.2, 10.1.3.19: an Rx channel passing by value
+ * (RCFG.RX_CHAN_TYPE 11) takes its TR record itself from the Rx TR queue
+ * (the flow's FDQ0, an element of 64 bytes) with no descriptor, and its
+ * TR response (4 bytes, CMD ID in 23:16, Table 10-85) goes to the
+ * completion queue (the flow's DEST_QNUM), not into a descriptor.  The
+ * same split Tx channel then feeds a type 10 Rx channel (pass by
+ * reference): the response is in the descriptor, the queue gets the
+ * descriptor pointer. */
+static void test_split_rx_pbv(void)
+{
+    const Nav *n = &nav_main;
+    int tc = n->chan, rc = n->chan + 1;
+    uint32_t tq = n->gp_ring, rq = n->gp_ring + 1, fq = n->gp_ring + 2;
+
+    start();
+    txq_init(n, tc);
+    cq_init(n, tq, ES8);
+    ring_setup(n, rq, RINGMEM(4), QM_RING, ES4, 64);
+    ring_setup(n, fq, RINGMEM(5), QM_RING, ES64, 8);
+    wr(rflow(n, rc) + 0x00, rq);
+    wr(rflow(n, rc) + 0x0c, (fq << 16) | fq);
+    wr(rflow(n, rc) + 0x10, (fq << 16) | fq);
+    wr(tcfg(n, tc) + 0x00, (10u << 16) | (1u << 10) | 16);
+    wr(tcfg(n, tc) + 0x14, tq);
+    wr(tcfg(n, tc) + 0x68, (n->psil_base + rc) | 0x8000);
+    wr(rcfg(n, rc) + 0x00, (11u << 16) | (1u << 10) | 16);
+    wr(rcfg(n, rc) + 0x14, rq);
+    wr(rcfg(n, rc) + 0x68, n->psil_base + tc);
+    psil_pair(n, n->psil_base + tc, (n->psil_base + rc) | 0x8000);
+    g_assert_cmphex((rd(rcfg(n, rc) + 0x00) >> 16) & 0xf, ==, 11);
+    wr(rrt(n, rc), CTL_EN);
+    wr(trt(n, tc), CTL_EN);
+
+    fill(BUF(0), 64, 9);
+    qtest_memset(qts, BUF(1), 0xee, 128);
+    /* the Rx TR record itself on the FDQ0 ring, CMD ID 0x5a */
+    tr1_write(RINGMEM(5), BUF(1), 32, 2, 32);
+    qtest_writel(qts, RINGMEM(5), TRF_TYPE(1) | TRF_CMDID(0x5a));
+    ring_db(n, fq, 1);
+    trpd_write(DESC(0), 1, tq, 0, 0);
+    tr1_write(trpd_tr(DESC(0), 0), BUF(0), 32, 2, 32);
+    txq_push(n, tc, DESC(0));
+    WAIT_FOR(ring_occ(n, tq) == 1 && ring_occ(n, rq) == 1);
+    g_assert_cmpuint(ring_occ(n, tq), ==, 1);
+    g_assert_cmpuint(ring_occ(n, rq), ==, 1);
+    g_assert_cmpuint(ring_occ(n, fq), ==, 0);
+    g_test_message("Rx completion queue element 0x%08x",
+                   qtest_readl(qts, RINGMEM(4)));
+    g_assert_cmphex(qtest_readl(qts, RINGMEM(4)), ==, 0x005a0000);
+    g_assert_cmphex(trpd_resp(DESC(0), 1, 0) & 0xf, ==, 0);
+    g_assert_true(same(BUF(0), BUF(1), 64));
+    g_assert_cmphex(qtest_readb(qts, BUF(1) + 64), ==, 0xee);
+    stop();
+}
+
 /* 10.2.3.1.1 lists TR types 0-4 and 15, UDMAP_CAP0 (reset B800Fh) gives
  * TYPE4 = 0 and CAP1 (reset 0) no FMTFLAGS feature: the model follows the
  * capability registers (HW-VERIFY in tr_step()), a type 4 TR on a split
@@ -3583,6 +3792,77 @@ static void test_split_tr_type4(void)
     g_assert_cmpuint(ring_occ(n, rq), ==, 1);
     g_assert_cmphex(trpd_resp(DESC(1), 1, 0) & 0xff, ==, 0);
     g_assert_true(same(BUF(0), BUF(1), 64));
+    stop();
+}
+
+/* 10.2.3.2.5.4.1: the Rx (third-party write) side walks up to 4 nested
+ * loop levels.  A type 3 Rx TR, ICNT0 8, ICNT1 2 (DIM1 16), ICNT2 2
+ * (DIM2 64), ICNT3 2 (DIM3 256), takes a linear 64-byte packet: byte
+ * 8*k + j of it lands at j + 16*(k%2) + 64*((k/2)%2) + 256*(k/4), the
+ * gaps between stay untouched; response 00h */
+static void test_split_rx_type3(void)
+{
+    const Nav *n = &nav_main;
+    int tc = n->chan, rc = n->chan + 1;
+    uint32_t tq = n->gp_ring, rq = n->gp_ring + 1, fq = n->gp_ring + 2;
+    uint64_t a;
+    uint8_t src[64], dst[512];
+
+    start();
+    txq_init(n, tc);
+    cq_init(n, tq, ES8);
+    ring_setup(n, rq, RINGMEM(4), QM_RING, ES8, 64);
+    ring_setup(n, fq, RINGMEM(5), QM_RING, ES8, 64);
+    wr(rflow(n, rc) + 0x00, rq);
+    wr(rflow(n, rc) + 0x0c, (fq << 16) | fq);
+    wr(rflow(n, rc) + 0x10, (fq << 16) | fq);
+    wr(tcfg(n, tc) + 0x00, (10u << 16) | (1u << 10) | 16);
+    wr(tcfg(n, tc) + 0x14, tq);
+    wr(tcfg(n, tc) + 0x68, (n->psil_base + rc) | 0x8000);
+    wr(rcfg(n, rc) + 0x00, (10u << 16) | (1u << 10) | 16);
+    wr(rcfg(n, rc) + 0x14, rq);
+    wr(rcfg(n, rc) + 0x68, n->psil_base + tc);
+    psil_pair(n, n->psil_base + tc, (n->psil_base + rc) | 0x8000);
+    wr(rrt(n, rc), CTL_EN);
+    wr(trt(n, tc), CTL_EN);
+
+    fill(BUF(0), 64, 11);
+    qtest_memset(qts, BUF(1), 0xee, 512);
+    trpd_write(DESC(8), 1, rq, 0, 0);
+    a = trpd_tr(DESC(8), 0);
+    tr1_write(a, BUF(1), 8, 2, 16);
+    qtest_writel(qts, a + 0, TRF_TYPE(3));
+    qtest_writel(qts, a + 20, 2 | (2u << 16));
+    qtest_writel(qts, a + 24, 64);
+    qtest_writel(qts, a + 28, 256);
+    qtest_writeq(qts, RINGMEM(5), DESC(8));
+    ring_db(n, fq, 1);
+    trpd_write(DESC(0), 1, tq, 0, 0);
+    tr1_write(trpd_tr(DESC(0), 0), BUF(0), 64, 1, 0);
+    txq_push(n, tc, DESC(0));
+    WAIT_FOR(ring_occ(n, tq) == 1 && ring_occ(n, rq) == 1);
+    EXPECT_TI(ring_occ(n, rq) == 1, "a type 3 TR on a third party Rx channel does not "
+              "complete (10.2.3.2.5.4.1: up to 4 nested loops on the Rx side)");
+    g_assert_cmphex(trpd_resp(DESC(0), 1, 0) & 0xff, ==, 0);
+    g_assert_cmphex(trpd_resp(DESC(8), 1, 0) & 0xff, ==, 0);
+    qtest_memread(qts, BUF(0), src, sizeof(src));
+    qtest_memread(qts, BUF(1), dst, sizeof(dst));
+    for (int i = 0; i < 512; i++) {
+        int k = -1;
+
+        for (int b = 0; b < 64; b++) {
+            int kk = b / 8;
+
+            if ((b % 8) + 16 * (kk % 2) + 64 * ((kk / 2) % 2) + 256 * (kk / 4) == i) {
+                k = b;
+            }
+        }
+        if (k >= 0) {
+            g_assert_cmphex(dst[i], ==, src[k]);
+        } else {
+            g_assert_cmphex(dst[i], ==, 0xee);
+        }
+    }
     stop();
 }
 
@@ -4298,6 +4578,7 @@ int main(int argc, char **argv)
     qtest_add_func("/dma-indep/main/udma/split-rx-trigger", test_split_rx_trigger);
     qtest_add_func("/dma-indep/main/udma/pkt-sg-unlimited", test_pkt_sg_unlimited);
     qtest_add_func("/dma-indep/main/udma/split-tr-type4", test_split_tr_type4);
+    qtest_add_func("/dma-indep/main/udma/split-rx-type3", test_split_rx_type3);
     qtest_add_func("/dma-indep/main/udma/tr-error-flush-one", test_tr_error_flush_one);
     add_nav("udma/pause-enable", test_chan_pause_enable);
     add_nav("udma/tx-teardown", test_tx_teardown);
@@ -4310,6 +4591,7 @@ int main(int argc, char **argv)
     qtest_add_func("/dma-indep/main/udma/tr-reload", test_tr_reload);
     qtest_add_func("/dma-indep/main/udma/tr-swtrig", test_tr_swtrig);
     qtest_add_func("/dma-indep/main/udma/trig/chain", test_trig_chain);
+    qtest_add_func("/dma-indep/main/udma/trig/mcrc-auto", test_mcrc_auto_udma);
     qtest_add_func("/dma-indep/main/udma/trig/chain-global1", test_trig_chain_global1);
     qtest_add_func("/dma-indep/main/udma/trig/both", test_trig_both);
     qtest_add_data_func("/dma-indep/main/udma/trig/type-icnt1", &trig_types[0], test_trig_type);
@@ -4324,6 +4606,8 @@ int main(int argc, char **argv)
     qtest_add_func("/dma-indep/main/udma/trig/event-size-chain", test_trig_event_size_chain);
     qtest_add_func("/dma-indep/main/udma/trig/ftdown", test_trig_ftdown);
     qtest_add_func("/dma-indep/mcu/udma/trig/chain", test_trig_chain_mcu);
+    qtest_add_func("/dma-indep/mcu/udma/bcopy-main-target",
+                   test_bcopy_mcu_main_target);
     qtest_add_func("/dma-indep/main/udma/trig/main-to-mcu", test_trig_chain_main_to_mcu);
     add_nav("udma/pkt-host", test_pkt_host);
     qtest_add_func("/dma-indep/main/udma/pkt-host-multibuf", test_pkt_host_multibuf);
@@ -4332,6 +4616,7 @@ int main(int argc, char **argv)
     qtest_add_func("/dma-indep/main/udma/pkt-starve-drop", test_pkt_starve_drop);
     qtest_add_func("/dma-indep/main/udma/pkt-starve-retry", test_pkt_starve_retry);
     qtest_add_func("/dma-indep/main/udma/pkt-truncate", test_pkt_truncate);
+    qtest_add_func("/dma-indep/main/udma/pkt-buf-4m", test_pkt_buf_4m);
     qtest_add_func("/dma-indep/main/udma/pkt-order", test_pkt_order);
     qtest_add_func("/dma-indep/main/udma/pkt-starve-return", test_pkt_starve_return);
     qtest_add_func("/dma-indep/main/udma/pkt-starve-timeout", test_pkt_starve_timeout);
@@ -4360,6 +4645,7 @@ int main(int argc, char **argv)
     qtest_add_func("/dma-indep/main/udma/pkt-size-thresh", test_pkt_size_thresh);
     qtest_add_func("/dma-indep/main/udma/pkt-mono-rx", test_pkt_mono_rx);
     qtest_add_func("/dma-indep/main/udma/split-tr", test_split_tr);
+    qtest_add_func("/dma-indep/main/udma/split-rx-pbv", test_split_rx_pbv);
     qtest_add_func("/dma-indep/main/udma/split-rx-err-pause", test_split_rx_err_pause);
     qtest_add_func("/dma-indep/main/psil/tisci-pair", test_tisci_psil_pair);
     qtest_add_func("/dma-indep/bcdma/pause", test_bcdma_pause);

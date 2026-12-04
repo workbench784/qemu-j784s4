@@ -112,8 +112,8 @@
  *   threads' PSI-L configuration registers (psil_cfg()) and PEERn.
  * - External UTC channels (echans, CAP2 ECHAN_CNT): Tx channel numbers
  *   after the tchans, type 10/11; each TR goes whole over PSI-L to the
- *   UTC thread GCFG UTC_CTRL maps it to (ti_k3_udmap_utc_register(), the
- *   DRU0 model), the echan waits for its Transfer Response, writes it as
+ *   UTC thread GCFG UTC_CTRL maps it to (ti_k3_udmap_utc_register(): on the
+ *   J784S4 DRU0 and the VPAC / DMPAC UTC DRUs), the echan waits for its Transfer Response, writes it as
  *   its own and counts TCHAN_TCREDIT down and up (utc_step() in
  *   ti-k3-udmap-engine.c).
  * - The Tx scheduler: TCHAN_TST_SCHED_j's four bins, strict priority
@@ -2043,6 +2043,16 @@ TIK3PsilStatus ti_k3_udmap_psil_send_tr(TIK3UdmapState *s,
                                         const uint8_t *data, uint32_t len,
                                         uint32_t *taken, bool eop, bool eol)
 {
+    return ti_k3_udmap_psil_send_tr_drop(s, src_thread, data, len, taken,
+                                         eop, eol, false);
+}
+
+TIK3PsilStatus ti_k3_udmap_psil_send_tr_drop(TIK3UdmapState *s,
+                                             uint32_t src_thread,
+                                             const uint8_t *data,
+                                             uint32_t len, uint32_t *taken,
+                                             bool eop, bool eol, bool drop)
+{
     TIK3PsilStatus st;
 
     if (ti_k3_udmap_suspended(s) &&
@@ -2051,7 +2061,21 @@ TIK3PsilStatus ti_k3_udmap_psil_send_tr(TIK3UdmapState *s,
         return TI_K3_PSIL_NO_DESC;      /* again on the resume's space */
     }
     st = ti_k3_udmap_engine_psil_send_tr(&s->eng, src_thread, data, len,
-                                         taken, eop, eol);
+                                         taken, eop, eol, drop);
+
+    ti_k3_udmap_clkstop_update(s);
+    return st;
+}
+
+TIK3PsilStatus ti_k3_udmap_psil_eol(TIK3UdmapState *s, uint32_t src_thread)
+{
+    TIK3PsilStatus st;
+
+    if (ti_k3_udmap_suspended(s) &&
+        ti_k3_udmap_engine_psil_peer_mode(&s->eng, src_thread) >= 0) {
+        return TI_K3_PSIL_NO_DESC;      /* again on the resume's space */
+    }
+    st = ti_k3_udmap_engine_psil_eol(&s->eng, src_thread);
 
     ti_k3_udmap_clkstop_update(s);
     return st;
@@ -2170,16 +2194,18 @@ static void ti_k3_udmap_ep_space(void *opaque, uint32_t thread)
  * external UTC" (sheet 209): echan k sends its TRs to thread
  * UTC_CHAN_START + k, a destination thread (bit 15 forced: the UTC's
  * channels are PSI-L destinations, Table 5-71 MSMC DRU 0x4800-0x481F with
- * their 0xC800 twins).
- * HW-VERIFY(dma): echan k of the main UDMA (Tx channel number 85 + k, TCHAN/TCHANRT registers and Tx ring after the 85 tchans) sends its TRs to PSI-L destination thread (UTC_CHAN_START | 8000h) + k; TI: workbook UTC_CTRL maps logical to physical thread IDs and holds the external UTC's first PSI-L thread number, CAP2 ECHAN_CNT 256; whether the start is written as the source (4800h) or destination (C800h) number, and which Tx channel numbers the echans have, is not said (Linux k3-udma.c counts the rings tchan, echan, rchan); check: UTC_CTRL (0x3115001C) = 0xC800, DRU0 channel 0 CHNRT CFG OWNER (bit 19) and CHRT_CTL ENABLE set, TCHAN_TCFG of Tx channel 85 = type 11, TCREDIT = 1, TCHANRT_CTL EN, push a type 8 TR (64 bytes) to Tx ring 85 and see the data move and a response on the TCQ; repeat with UTC_CTRL = 0x4800
+ * their 0xC800 twins). TI's PDK numbers the echans the same way
+ * (udma_soc.h UDMA_UTC_START_CH_<utc> = the UTC's first thread - 4800h:
+ * DRU0 echans 0-31, VPAC/DMPAC UTCs 32-255 at threads 4820h-48FFh).
+ * HW-VERIFY(dma): echan k of the main UDMA (Tx channel number 85 + k, TCHAN/TCHANRT registers and Tx ring after the 85 tchans) sends its TRs to PSI-L destination thread (UTC_CHAN_START | 8000h) + k; TI: workbook UTC_CTRL "mapping of logical to physical thread IDs", "starting PSI-L thread number for the external UTC", CAP2 ECHAN_CNT 256; whether the start is written as the source (4800h) or destination (C800h) number, and which Tx channel numbers the echans have, is not said (Linux k3-udma.c counts the rings tchan, echan, rchan); check: UTC_CTRL (0x3115001C) = 0xC800, DRU0 channel 0 CHNRT CFG OWNER (bit 19) and CHRT_CTL ENABLE set, TCHAN_TCFG of Tx channel 85 = type 11, TCREDIT = 1, TCHANRT_CTL EN, push a type 8 TR (64 bytes) to Tx ring 85 and see the data move and a response on the TCQ; repeat with UTC_CTRL = 0x4800
  */
 static uint32_t ti_k3_udmap_utc_base(TIK3UdmapState *s)
 {
     return (s->utc_ctrl & 0xffff) | TI_K3_PSIL_DST_THREAD;
 }
 
-static bool ti_k3_udmap_utc_send(void *opaque, uint32_t echan,
-                                 const uint8_t *tr)
+static int ti_k3_udmap_utc_send(void *opaque, uint32_t echan,
+                                const uint8_t *tr)
 {
     TIK3UdmapState *s = opaque;
     uint32_t thread = ti_k3_udmap_utc_base(s) + echan;
@@ -2194,13 +2220,13 @@ static bool ti_k3_udmap_utc_send(void *opaque, uint32_t echan,
     qemu_log_mask(LOG_GUEST_ERROR, "ti-k3-udmap: echan %u: no UTC on PSI-L "
                   "thread 0x%04x (UTC_CTRL 0x%04x), the TR waits\n", echan,
                   thread, s->utc_ctrl);
-    return false;
+    return TI_K3_UTC_TR_HELD;
 }
 
 bool ti_k3_udmap_utc_register(TIK3UdmapState *s, uint32_t first,
                               uint32_t count,
-                              bool (*tr)(void *opaque, uint32_t thread,
-                                         const uint8_t *tr),
+                              int (*tr)(void *opaque, uint32_t thread,
+                                        const uint8_t *tr),
                               void *opaque)
 {
     if (s->num_utc >= TI_K3_UDMAP_MAX_UTCS || !count || !tr) {
@@ -2459,6 +2485,22 @@ static int ti_k3_udmap_post_load(void *opaque, int version_id)
     return 0;
 }
 
+static bool ti_k3_udmap_chan_rx_drop_needed(void *opaque)
+{
+    return ((TIK3UdmapChan *)opaque)->rx_drop;
+}
+
+static const VMStateDescription vmstate_ti_k3_udmap_chan_rx_drop = {
+    .name = "ti-k3-udmap/chan/rx-drop",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ti_k3_udmap_chan_rx_drop_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(rx_drop, TIK3UdmapChan),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static bool ti_k3_udmap_chan_rx_in_pkt_needed(void *opaque)
 {
     return ((TIK3UdmapChan *)opaque)->rx_in_pkt;
@@ -2547,6 +2589,7 @@ static const VMStateDescription vmstate_ti_k3_udmap_chan = {
     },
     .subsections = (const VMStateDescription * const []) {
         &vmstate_ti_k3_udmap_chan_rx_in_pkt,
+        &vmstate_ti_k3_udmap_chan_rx_drop,
         NULL
     },
 };

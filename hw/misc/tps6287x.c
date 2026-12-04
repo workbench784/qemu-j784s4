@@ -57,7 +57,11 @@
  *    a VSET written meanwhile applies after it (7.3.6.2).
  *  - PG (GPIO out "pg", 1 = high impedance, pulled up; 0 = low): high
  *    only when on, out of soft start, not in hiccup and the output inside
- *    the window (Table 7-7, 7.3.14.1).
+ *    the window (Table 7-7, 7.3.14.1). A window fault (PBUV / PBOV
+ *    from "output-uv" / "output-ov" while regulating) pulls PG low only
+ *    after it has lasted td(PG) = 40 us (6.5, the PG deglitch on the
+ *    falling edge); one gone sooner leaves PG high (its STATUS flag still
+ *    latches). PG rises at once when the cause has gone.
  *  - Faults from the board side, QOM properties settable at run time:
  *    "temperature" (junction, degC, default 25): TWARN above 150, gone
  *    below 130; TSHUT above 170 (stops switching, PG low), gone below 150
@@ -76,14 +80,22 @@
  * address, repeated start, data) of Figures 7-20 / 7-21.
  * HW-VERIFY(tps6287x): further bytes of one transfer go to / come from the same register (no address auto-increment), a read without an address byte reads the register last addressed, and a write to a reserved address or bit is ignored; TI: SLVSFJ3E/SLVSGC5E 7.5.2 give only the single-byte formats and "reserved addresses read 0x00", TI's U-Boot and Linux drivers use single-register transfers only; check: on the EVM i2c dev (wkup_i2c0), i2c md 0x40 0 5 against five single reads i2c md 0x40 <n> 1
  *
- * Not modelled: VIN (UVLO, OVLO, the 1.4 V register reset), the DVS ramp
- * (VRAMP; a new VSET applies at once, so PGBLNKDVS has nothing to blank),
- * the 40 us PG deglitch on fault edges, the EN pin's open-drain pull-down
- * (SINGLE = 0, at faults) and the I2C silence for td(EN)2 after RESET,
- * MODE/SYNC, FSEL, SSC, output discharge (DISCHEN), stacked operation
- * (SYNC_OUT, PG as an input), the variants with I2C addresses outside
- * Table 7-5 (Q1 Y6, Y7, Y9) and those without I2C (N0-N3). SSCEN, FPWMEN,
- * DISCHEN, VRAMP, SINGLE and PGBLNKDVS are stored only.
+ * DVS (7.3.6.4, Table 7-6): a VSET written while the converter regulates,
+ * or one written during soft start once it ends (7.3.6.2), ramps the
+ * output ("microvolt") linearly from where it is at the VRAMP slew rate
+ * (10, 5, 1.25, 0.5 mV/us); a new VSET mid-ramp ramps on from the present
+ * voltage. With PGBLNKDVS = 1, PG is high (high impedance) for the ramp
+ * (7.3.14.1, Table 8-6); the STATUS flags still latch.
+ *
+ * Not modelled: VIN (UVLO, OVLO, the 1.4 V register reset), the PG
+ * deglitch on the falling edges of EN, SWEN, thermal shutdown, hiccup and
+ * RESET (PG falls at once there, see HW-VERIFY at tps6287x_update()), the
+ * EN pin's open-drain pull-down (SINGLE = 0, at faults) and the I2C
+ * silence for td(EN)2 after RESET, MODE/SYNC, FSEL, SSC, output discharge
+ * (DISCHEN), stacked operation (SYNC_OUT, PG as an input), the variants
+ * with I2C addresses outside Table 7-5 (Q1 Y6, Y7, Y9) and those without
+ * I2C (N0-N3). SSCEN, FPWMEN,
+ * DISCHEN and SINGLE are stored only.
  */
 
 #include "qemu/osdep.h"
@@ -106,6 +118,7 @@ enum { R_VSET, R_CONTROL1, R_CONTROL2, R_CONTROL3, R_STATUS, R_NUM };
 #define CONTROL1_RESET_BIT  0x80
 #define CONTROL1_SWEN       0x20
 #define CONTROL1_HICCUPEN   0x04
+#define CONTROL3_PGBLNKDVS  0x01
 #define CONTROL2_RESET_VAL  0x09        /* VRANGE 10b, SSTIME 01b */
 #define STATUS_RESET_VAL    0x02
 
@@ -118,10 +131,14 @@ enum { R_VSET, R_CONTROL1, R_CONTROL2, R_CONTROL3, R_STATUS, R_NUM };
 
 /* SLVSGC5E 6.5 */
 #define TD_EN2_NS   (100 * SCALE_US)    /* EN high to switching, VIN up */
+#define TD_PG_NS    (40 * SCALE_US)     /* td(PG): PG falling-edge deglitch */
 #define TW_RISE     150                 /* degC, hysteresis 20 */
 #define TW_FALL     130
 #define TSD_RISE    170                 /* degC, hysteresis 20 */
 #define TSD_FALL    150
+
+/* Table 7-6: DVS slew rate per VRAMP, in uV per us */
+static const uint32_t vramp_uv_per_us[4] = { 10000, 5000, 1250, 500 };
 
 static const int64_t td_ramp_ns[4] = {
     500 * SCALE_US, 1000 * SCALE_US, 2000 * SCALE_US, 4000 * SCALE_US,
@@ -187,6 +204,11 @@ struct TPS6287xState {
     uint32_t load_ma;
     bool out_uv, out_ov;
     QEMUTimer *ss_timer;
+    QEMUTimer *pg_timer;    /* td(PG): a window fault not yet on the pin */
+    bool dvs;               /* a DVS ramp is under way */
+    uint32_t dvs_from_uv, dvs_to_uv, dvs_rate;  /* rate in uV per us */
+    int64_t dvs_start_ns;
+    QEMUTimer *dvs_timer;   /* the end of the DVS ramp */
     qemu_irq pg_irq;
 
     /* properties */
@@ -212,7 +234,46 @@ uint32_t tps6287x_microvolt(TPS6287xState *s)
     if (s->soft_start) {
         return tps6287x_uv(s->ss_range, s->ss_vset);
     }
+    if (s->dvs) {
+        uint64_t d = (uint64_t)(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) -
+                                s->dvs_start_ns) * s->dvs_rate / 1000;
+
+        if (s->dvs_to_uv >= s->dvs_from_uv) {
+            return MIN(s->dvs_from_uv + d, s->dvs_to_uv);
+        }
+        return d >= s->dvs_from_uv - s->dvs_to_uv ? s->dvs_to_uv
+                                                   : s->dvs_from_uv - d;
+    }
     return tps6287x_uv(s->range, s->regs[R_VSET]);
+}
+
+static void tps6287x_dvs_stop(TPS6287xState *s)
+{
+    s->dvs = false;
+    timer_del(s->dvs_timer);
+}
+
+/*
+ * Ramp from @from_uv to the VSET target (7.3.6.4).
+ * HW-VERIFY(tps6287x): the ramp is linear at the VRAMP rate read when it starts (a VRAMP write mid-ramp counts from the next VSET write), a VSET written mid-ramp ramps on from the present output voltage, and the output reaches the target at |delta| / rate; TI: SLVSGC5E 7.3.6.4 and Table 7-6 give the slew rates (and 0.5/1/5/10 us per step) but not the step size, nor what a VRAMP or VSET write during a ramp does; check: on a board with VRAMP 11b write VSET 50 mV up, then again 50 mV up 50 us later, and scope VOUT: 25 mV, then 125 us more to the second target
+ */
+static void tps6287x_dvs_start(TPS6287xState *s, uint32_t from_uv)
+{
+    uint32_t to_uv = tps6287x_uv(s->range, s->regs[R_VSET]);
+    uint32_t delta = to_uv > from_uv ? to_uv - from_uv : from_uv - to_uv;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if (!delta) {
+        tps6287x_dvs_stop(s);
+        return;
+    }
+    s->dvs = true;
+    s->dvs_from_uv = from_uv;
+    s->dvs_to_uv = to_uv;
+    s->dvs_rate = vramp_uv_per_us[extract32(s->regs[R_CONTROL1], 0, 2)];
+    s->dvs_start_ns = now;
+    timer_mod(s->dvs_timer,
+              now + DIV_ROUND_UP((uint64_t)delta * 1000, s->dvs_rate));
 }
 
 static bool tps6287x_overload(TPS6287xState *s)
@@ -267,9 +328,27 @@ static bool tps6287x_want_on(TPS6287xState *s)
     return s->en && (s->regs[R_CONTROL1] & CONTROL1_SWEN) && !s->tsd_hot;
 }
 
+static void tps6287x_set_pg(TPS6287xState *s, bool pg)
+{
+    timer_del(s->pg_timer);
+    if (pg != s->pg) {
+        s->pg = pg;
+        qemu_set_irq(s->pg_irq, pg);
+    }
+}
+
+/* td(PG) ran out with the window fault still there */
+static void tps6287x_pg_deglitch_done(void *opaque)
+{
+    TPS6287xState *s = opaque;
+
+    tps6287x_set_pg(s, tps6287x_pg(s));
+}
+
 /*
  * Re-evaluate the mode, the flags and PG after any change; @delay_ns is
  * the enable delay if the change switches the converter on.
+ * HW-VERIFY(tps6287x): the 40 us PG deglitch applies to a window fault (PBUV / PBOV while the converter regulates); PG falls at once when the converter stops regulating (EN low, SWEN 0, thermal shutdown, hiccup, RESET) and rises at once when the cause has gone; TI: SLVSGC5E 6.5 gives td(PG) 40 us as the deglitch on PG's falling edge without naming the causes it applies to, 7.3.14.1 says PG goes low when the device is disabled or in those faults; check: on a board scope PG and EN: drive EN low and measure EN falling to PG falling (under 40 us if the model is right), then pull the output 10 % low for 20 us with an electronic load: PG must stay high
  */
 static void tps6287x_update(TPS6287xState *s, int64_t delay_ns)
 {
@@ -287,13 +366,27 @@ static void tps6287x_update(TPS6287xState *s, int64_t delay_ns)
         s->on = false;
         s->soft_start = false;
         timer_del(s->ss_timer);
+        tps6287x_dvs_stop(s);
     }
     s->status |= tps6287x_conditions(s);
     pg = tps6287x_pg(s);
-    if (pg != s->pg) {
-        s->pg = pg;
-        qemu_set_irq(s->pg_irq, pg);
+    /*
+     * HW-VERIFY(tps6287x): with PGBLNKDVS = 1 a window fault during the ramp leaves PG high, and one still there when the ramp ends pulls PG low td(PG) after the end; TI: SLVSGC5E 7.3.14.1 says the device ignores the window comparator for the ramping time and PG again reflects it afterwards, without saying whether the deglitch counts from the fault or from the ramp's end; check: on a board with PGBLNKDVS = 1 and VRAMP 11b, step VSET 100 mV while holding the output 10 % low with a load, and scope PG: high for 200 us, low 40 us after
+     */
+    if (s->dvs && tps6287x_regulating(s) &&
+        (s->regs[R_CONTROL3] & CONTROL3_PGBLNKDVS)) {
+        tps6287x_set_pg(s, true);
+        return;
     }
+    if (!pg && s->pg && tps6287x_regulating(s)) {
+        /* a window fault: PG stays high for td(PG) first */
+        if (!timer_pending(s->pg_timer)) {
+            timer_mod(s->pg_timer,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + TD_PG_NS);
+        }
+        return;
+    }
+    tps6287x_set_pg(s, pg);
 }
 
 static void tps6287x_soft_start_done(void *opaque)
@@ -301,6 +394,16 @@ static void tps6287x_soft_start_done(void *opaque)
     TPS6287xState *s = opaque;
 
     s->soft_start = false;
+    /* a VSET written during soft start: ramp to it now (7.3.6.2) */
+    tps6287x_dvs_start(s, tps6287x_uv(s->ss_range, s->ss_vset));
+    tps6287x_update(s, 0);
+}
+
+static void tps6287x_dvs_done(void *opaque)
+{
+    TPS6287xState *s = opaque;
+
+    s->dvs = false;
     tps6287x_update(s, 0);
 }
 
@@ -360,8 +463,16 @@ static int tps6287x_send(I2CSlave *i2c, uint8_t data)
     }
     switch (s->ptr) {
     case R_VSET:
-        s->regs[R_VSET] = data;
-        s->range = extract32(s->regs[R_CONTROL2], 2, 2);
+        if (s->on && !s->soft_start) {
+            uint32_t from_uv = tps6287x_microvolt(s);
+
+            s->regs[R_VSET] = data;
+            s->range = extract32(s->regs[R_CONTROL2], 2, 2);
+            tps6287x_dvs_start(s, from_uv);
+        } else {
+            s->regs[R_VSET] = data;
+            s->range = extract32(s->regs[R_CONTROL2], 2, 2);
+        }
         break;
     case R_CONTROL1:
         if (data & CONTROL1_RESET_BIT) {
@@ -370,6 +481,7 @@ static int tps6287x_send(I2CSlave *i2c, uint8_t data)
             s->on = false;
             s->soft_start = false;
             timer_del(s->ss_timer);
+            tps6287x_dvs_stop(s);
             tps6287x_update(s, TD_EN2_NS);
             return 0;
         }
@@ -521,6 +633,8 @@ static void tps6287x_reset_hold(Object *obj, ResetType type)
     s->ptr = 0;
     s->have_ptr = false;
     timer_del(s->ss_timer);
+    timer_del(s->pg_timer);
+    tps6287x_dvs_stop(s);
     s->soft_start = false;
     s->on = tps6287x_want_on(s);
     s->status |= tps6287x_conditions(s);
@@ -536,8 +650,8 @@ static void tps6287x_reset_exit(Object *obj, ResetType type)
 
 static const VMStateDescription vmstate_tps6287x = {
     .name = TYPE_TPS6287X,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 3,
+    .minimum_version_id = 3,
     .fields = (const VMStateField[]) {
         VMSTATE_I2C_SLAVE(parent_obj, TPS6287xState),
         VMSTATE_UINT8_ARRAY(regs, TPS6287xState, R_NUM),
@@ -558,6 +672,13 @@ static const VMStateDescription vmstate_tps6287x = {
         VMSTATE_BOOL(out_uv, TPS6287xState),
         VMSTATE_BOOL(out_ov, TPS6287xState),
         VMSTATE_TIMER_PTR(ss_timer, TPS6287xState),
+        VMSTATE_TIMER_PTR(pg_timer, TPS6287xState),
+        VMSTATE_BOOL(dvs, TPS6287xState),
+        VMSTATE_UINT32(dvs_from_uv, TPS6287xState),
+        VMSTATE_UINT32(dvs_to_uv, TPS6287xState),
+        VMSTATE_UINT32(dvs_rate, TPS6287xState),
+        VMSTATE_INT64(dvs_start_ns, TPS6287xState),
+        VMSTATE_TIMER_PTR(dvs_timer, TPS6287xState),
         VMSTATE_END_OF_LIST()
     },
 };
@@ -576,6 +697,9 @@ static void tps6287x_init(Object *obj)
     s->temperature = 25;
     s->ss_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
                                tps6287x_soft_start_done, s);
+    s->pg_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                               tps6287x_pg_deglitch_done, s);
+    s->dvs_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, tps6287x_dvs_done, s);
     qdev_init_gpio_in_named(DEVICE(obj), tps6287x_set_en, "en", 1);
     qdev_init_gpio_out_named(DEVICE(obj), &s->pg_irq, "pg", 1);
     object_property_add(obj, "microvolt", "uint32", &uint32_type_info,
@@ -597,6 +721,8 @@ static void tps6287x_finalize(Object *obj)
     TPS6287xState *s = TPS6287X(obj);
 
     timer_free(s->ss_timer);
+    timer_free(s->pg_timer);
+    timer_free(s->dvs_timer);
 }
 
 static void tps6287x_class_init(ObjectClass *oc, const void *data)

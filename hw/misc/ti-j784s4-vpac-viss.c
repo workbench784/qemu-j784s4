@@ -35,6 +35,8 @@
  *   enabled channels active during the frame; the debug status events
  *   (SOF/SOL/EOL/EOF, VS/VE/HS/HE) that their DBG_CTL enables; GLBCE
  *   filtering (FILT_START, FILT_DONE) after each frame with GLBCE on.
+ * - GLBCE one-shot (sheet 248 GLBCE_MODE.OST): with OST set GLBCE turns
+ *   itself off after each frame (CONTROL0.ONOFF cleared at frame end).
  * - LSE DST_BUF_CFG_j.CH_DISABLED of a chroma channel whose luma channel
  *   has YUV422_OUT_EN set.
  * - LSE STATUS_ERROR VM_RD_ERR / VM_WR_ERR (sheet 248 STATUS_ERROR, "last
@@ -79,6 +81,7 @@
 #define LSE_STATUS_ERROR        0x100404
 #define LSE_STATUS_IDLE_MODE    0x100408
 #define LSE_SRC_VPIN_CFG        0x100414
+#define LSE_SRC_FRAME_SIZE      0x100418
 #define LSE_SRC_BUF_BA(j)       (0x100420 + (j) * 4)
 #define LSE_DST_BUF_CFG(j)      (0x100450 + (j) * 0x10)
 #define   DST_YUV422_OUT_EN     BIT(28)
@@ -89,12 +92,24 @@
 
 /* GLBCE core registers and statistics memory */
 #define GLBCE_LO                0x103800
+#define GLBCE_MODE              0x103804
+#define   GLBCE_MODE_OST        BIT(0)
+#define GLBCE_CONTROL0          0x103808
+#define   GLBCE_ONOFF           BIT(0)
 #define GLBCE_HI                0x108000
 
 /* RAWFE */
 #define RAWFE_INT_STAT          0x120198
 #define RAWFE_DBG_CTL           0x120200
+#define   RAWFE_XY_EN_HALT      BIT(1)
+#define   RAWFE_XY_EN_EVENT     BIT(2)
+#define   RAWFE_LSE_SLV_STALL   BIT(7)
+#define RAWFE_DBG_HWBP          0x120204
 #define RAWFE_DBG_STAT1         0x120208
+#define   RAWFE_XY_HALT         BIT(1)
+#define   RAWFE_XY_EVENT        BIT(2)
+#define RAWFE_DBG_STAT2         0x12020c
+#define   RAWFE_POS_MASK        0x1fff1fff
 #define H3A_PCR                 0x120404
 #define   H3A_AF_EN             BIT(0)
 #define   H3A_BUSYAF            BIT(15)
@@ -617,6 +632,47 @@ static void viss_hist_check(TIJ784S4VpacState *s, uint32_t track,
     }
 }
 
+/*
+ * RAWFE debug events of the frame start that depend on the frame:
+ * X_Y_EVENT / X_Y_HALT for a DBG_HWBP position inside the frame and
+ * LSE_SLV_STALL for a frame with no LSE input.
+ *
+ * HW-VERIFY(vpac-viss): a VISS frame reaches the DBG_HWBP pixel when X_POS < SRC_FRAME_SIZE.WIDTH and Y_POS < HEIGHT (LSE SRC_FRAME_SIZE, both non-zero); with RAWFE_DBG_CTL.DBG_EN and X_Y_EN_EVENT it sets DBG_STAT1.X_Y_EVENT, with X_Y_EN_HALT it sets X_Y_HALT, DBG_STAT2 reads the HWBP position and the frame does not end until X_Y_EN_HALT is cleared (then it runs on to its done); with no halt DBG_STAT2 reads the frame's last pixel after the frame; TI: TRM 6.7.3.2.3.2 Table 6-137 X_Y_EVENT_MATCH "x-y pixel position has reached the start of rawfe pipeline", sheet 248 DBG_CTL X_Y_EN_HALT "Halts Pipe, clear this bit to resume", DBG_STAT2 "current x,y position in frame", which frame size RAWFE counts and STAT2 between frames are silent; check: on an EVM set RAWFE_DBG_HWBP (0x03920204) = 0x00100020, RAWFE_DBG_CTL (0x03920200) = 0x3, run a 64x32 VISS m2m frame, read DBG_STAT1 (0x03920208, 0x2 expected) and DBG_STAT2 (0x0392020C, 0x00100020) while no frame done comes, then write DBG_CTL = 0x1: the frame done follows
+ * HW-VERIFY(vpac-viss): a VISS frame with no LSE input (no SRC_BUF_BA_j.ENABLE, no SRC_VPIN_CFG.VPORT_EN) is one in which the LSE sends no pixel data: with DBG_EN and LSE_SLV_STALL_EN_EVENT it sets DBG_STAT1.LSE_SLV_STALL_EVENT at its start; the LSE master/target stalls and DPC_OTF never occur (no back-pressure, no pixels); TI: TRM 6.7.3.2.3.2 Table 6-137 LSE_INTERFACE_IDLE "no data within a frame", sheet 248 LSE_SLV_STALL "lse not sending data in frame on pixel I/F", what counts as no data is silent; check: on an EVM with all LSE input channels disabled set RAWFE_DBG_CTL (0x03920200) = 0x81, start the VISS HTS pipeline and read DBG_STAT1 (0x03920208) bit 7
+ */
+static void viss_rawfe_dbg_start(TIJ784S4VpacState *s)
+{
+    uint32_t ctl = viss_rd(s, RAWFE_DBG_CTL);
+    uint32_t size = viss_rd(s, LSE_SRC_FRAME_SIZE);
+    uint32_t bp = viss_rd(s, RAWFE_DBG_HWBP) & RAWFE_POS_MASK;
+    uint32_t w = extract32(size, 0, 13), h = extract32(size, 16, 13);
+    bool match = w && h && extract32(bp, 0, 13) < w &&
+                 extract32(bp, 16, 13) < h;
+
+    if (!(ctl & DBG_EN)) {
+        return;
+    }
+    if (!(viss_lse_active(s) & (BIT(4) | BIT(5) | BIT(6) | BIT(11)))) {
+        viss_set(s, RAWFE_DBG_STAT1, ctl & RAWFE_LSE_SLV_STALL);
+    }
+    if (!match) {
+        return;
+    }
+    viss_set(s, RAWFE_DBG_STAT1,
+             (ctl & RAWFE_XY_EN_EVENT) ? RAWFE_XY_EVENT : 0);
+    if (ctl & RAWFE_XY_EN_HALT) {
+        viss_set(s, RAWFE_DBG_STAT1, RAWFE_XY_HALT);
+        *ti_vpac_word(s, RAWFE_DBG_STAT2) = bp;
+        s->viss_xy_halt = 1;
+    }
+}
+
+/* The VISS frame is halted at the DBG_HWBP pixel (X_Y_EN_HALT still set) */
+bool ti_vpac_viss_held(TIJ784S4VpacState *s)
+{
+    return s->viss_xy_halt && (viss_rd(s, RAWFE_DBG_CTL) & RAWFE_XY_EN_HALT);
+}
+
 void ti_vpac_viss_frame(TIJ784S4VpacState *s, bool start)
 {
     uint32_t pcr = viss_rd(s, H3A_PCR);
@@ -627,6 +683,7 @@ void ti_vpac_viss_frame(TIJ784S4VpacState *s, bool start)
                              ((pcr & H3A_AEW_EN) ? H3A_BUSYAEAWB : 0));
         *ti_vpac_word(s, LSE_STATUS_IDLE_MODE) = viss_lse_active(s);
         viss_dbg_events(s, true);
+        viss_rawfe_dbg_start(s);
         /* HW-VERIFY(vpac-viss): at each VISS frame start with HIST_CTRL.HIST_EN the datapath's raw-histogram bank is cleared to 0 (the model counts no pixels, so it stays 0), the MMR bank is untouched; TI: TRM 6.7.3.1.8.3 sets a smallest frame width of 128 because the histogram memory is initialised when a frame starts, the value it is initialised to is silent; check: on an EVM write 0x1234 to HIST_0 (0x03940800), flip HIST_CTRL (0x039405F0) BANK, run one VISS frame with HIST_EN and a black image, flip BANK back and read HIST_0 (0 means cleared) */
         if (viss_blk_on(s, BLK_RAWHIST)) {
             memset(s->viss_hist_bank, 0, sizeof(s->viss_hist_bank));
@@ -643,6 +700,15 @@ void ti_vpac_viss_frame(TIJ784S4VpacState *s, bool start)
     viss_clr(s, H3A_PCR, H3A_BUSYAF | H3A_BUSYAEAWB);
     *ti_vpac_word(s, LSE_STATUS_IDLE_MODE) = 0;
     viss_dbg_events(s, false);
+    s->viss_xy_halt = 0;
+    {
+        uint32_t size = viss_rd(s, LSE_SRC_FRAME_SIZE);
+
+        if (extract32(size, 0, 13) && extract32(size, 16, 13)) {
+            *ti_vpac_word(s, RAWFE_DBG_STAT2) = (size - 0x10001) &
+                                                RAWFE_POS_MASK;
+        }
+    }
     /* HW-VERIFY(vpac-viss): the RAWFE_H3A_AEW and _AF events fire at the end of each frame their engine (PCR AEW_EN / AF_EN) is on, and RAWFE_H3A with either; TI: TRM 6.7.3.2.4.6.8 "an interrupt event at the end of processing each frame", how the three INTD bits split it is silent; check: on an EVM with only AEW_EN run one VISS frame and read STATUS_REG_LEVEL_VPAC_OUT_0_0 (0x03804500) bits 1-3 */
     if (pcr & H3A_AEW_EN) {
         ti_vpac_event(s, EV_VISS, EV_H3A_AEW);
@@ -658,6 +724,10 @@ void ti_vpac_viss_frame(TIJ784S4VpacState *s, bool start)
         viss_set(s, GLBCE_INT_STAT, GLBCE_FILT_START | GLBCE_FILT_DONE);
         ti_vpac_event(s, EV_VISS, EV_GLBCE_FILT_START);
         ti_vpac_event(s, EV_VISS, EV_GLBCE_FILT_DONE);
+        /* HW-VERIFY(vpac-viss): one-shot mode turns GLBCE off by clearing CONTROL0.ONOFF at the frame's end, MODE.OST itself stays set and the statistics are kept; TI: sheet 248 GLBCE_MODE.OST "One shot mode turns itself off after each frame ... only controls the enable signal", whether the ONOFF bit reads back 0 is silent; check: on an EVM with GLBCE_EN, GLBCE_MODE (0x03903804) = 1 and GLBCE_CONTROL0 (0x03903808) = 9 run one VISS frame and read CONTROL0: 8 means the model is right */
+        if (viss_rd(s, GLBCE_MODE) & GLBCE_MODE_OST) {
+            viss_clr(s, GLBCE_CONTROL0, GLBCE_ONOFF);
+        }
     }
     /* HW-VERIFY(vpac-viss): the raw histogram and its LUT count as in use with NSF4VCORE_HIST_CTRL.HIST_EN (the LUT also with LUT_EN), whatever VISS_CNTL.NSF4V_EN; TI: TRM 6.7.3.1.8.3 (Figure 6-57) DWB and RawHistogram enable independently of NSF4V, sheet 248 NSF4V_INT_STAT LUT_CFG_ERR "while NSF data path using LUT" and HIST_CTRL LUT_EN, whether NSF4V_EN 0 also stops the histogram is silent; check: on an EVM with VISS_CNTL (0x03900010) = 0 and HIST_CTRL (0x039405F0) = 0x2101 write RAWHIST LUT 0 (0x03941000) mid-frame and read NSF4V_INT_STAT (0x03900180) bit 1 */
     /* HW-VERIFY(vpac-viss): a raw-histogram read begun at HIST_0 and not finished at HIST_127 is an error at the first frame end after it began; TI: sheet 248 NSF4V_INT_STAT RAWHIST_CFG_ERR "before end of next frame", which frame counts as next when the read begins mid-frame is silent; check: on an EVM read only RAWHIST HIST_0 (0x03940800), run one VISS frame with NSF4V_EN and read NSF4V_INT_STAT (0x03900180) bit 2 */
@@ -675,6 +745,7 @@ void ti_vpac_viss_reset(TIJ784S4VpacState *s)
     s->viss_track = 0;
     s->viss_h3a_key = 0;
     s->viss_hist_hw = 0;
+    s->viss_xy_halt = 0;
     memset(s->viss_hist_bank, 0, sizeof(s->viss_hist_bank));
 }
 
@@ -717,7 +788,7 @@ void ti_vpac_viss_realize(TIJ784S4VpacState *s)
 
 const VMStateDescription vmstate_ti_vpac_viss = {
     .name = "ti-j784s4-vpac/viss",
-    .version_id = 3,
+    .version_id = 4,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(viss_track, TIJ784S4VpacState),
@@ -725,6 +796,7 @@ const VMStateDescription vmstate_ti_vpac_viss = {
         VMSTATE_UINT32_V(viss_hist_hw, TIJ784S4VpacState, 3),
         VMSTATE_UINT32_ARRAY_V(viss_hist_bank, TIJ784S4VpacState,
                                TI_VPAC_VISS_HIST_WORDS, 3),
+        VMSTATE_UINT32_V(viss_xy_halt, TIJ784S4VpacState, 4),
         VMSTATE_END_OF_LIST()
     },
 };

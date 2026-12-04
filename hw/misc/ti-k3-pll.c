@@ -30,8 +30,13 @@
  * returns; while the reference is stopped the slot's "lockloss" output,
  * the PLL's lock-loss line to an ESM (5.4.8.4.1.2.2; J784S4 appendix:
  * PLLFRACF2_SSMOD_16FFTn_LOCKLOSS), is high if CTRL.PLL_EN is set.
- * CAL_STAT.CAL_LOCK reads CAL_CTRL.CAL_EN with PLL_EN: the calibration
- * completes at once.
+ * CAL_STAT.CAL_LOCK reads CAL_CTRL.CAL_EN with PLL_EN in integer mode:
+ * the calibration completes at once. In fractional mode (CTRL.DSM_EN)
+ * there is no calibration (TRM 5.4.8.10.1.3.1, 5.4.8.4.2): CAL_LOCK
+ * stays 0 and CAL_EN with DSM_EN is a guest error.
+ * Turning a PLL on (CTRL.PLL_EN) with dividers outside TI's rules
+ * (POST_DIV1 >= POST_DIV2, 1-7; REF_DIV 1-63; VCO 1500-3200 MHz) is a
+ * guest error (ti_k3_pll_rules_check()).
  *
  * The DMSC model's clock engine reads these registers for its rates:
  * FREQ_CTRL0/1, DIV_CTRL, the HSDIV dividers, CTRL BYPASS_EN /
@@ -42,10 +47,10 @@
  * enabled, not bypassed and in fractional mode (CTRL.DSM_EN). Its mean
  * effect on the output rate is modelled (ti_k3_pll_ss_hz(): down spread,
  * DOWNSPREAD_EN, spans SPREAD * 0.2 % below the rate, so its mean is
- * SPREAD * 0.1 % below; center spread keeps the mean), which is what a
- * DCC (the SoC's clock comparator) counts over a window of many
- * modulation periods. Not modelled: the triangle itself and its rate
- * (MOD_DIV, fm = fref / (4 * MOD_DIV)); the external wave table
+ * SPREAD * 0.1 % below; center spread keeps the mean), and the triangle
+ * around that mean at fm = fref / (4 * MOD_DIV) for a clock counted over
+ * a window shorter than its period (ti_k3_pll_ss_dev_cycles(), the DCC's
+ * counts read while it runs). Not modelled: the external wave table
  * (WAVE_SEL, WV_TBLE_MAXADDR), absent on these PLLs (CFG.SSM_WVTBL 0).
  * Limits (a stub for these, logged under -d unimp on the write that turns
  * each on): the calibration, HSDIV SYNC_DIS. U-Boot notes CAL_CTRL "does not readback the
@@ -304,10 +309,51 @@ static void ti_k3_pll_ss_check(const TIK3Pll *p, uint32_t cfg, hwaddr addr)
                       "spectrum and calibration enabled together (TRM "
                       "5.4.8.4.2: not allowed)\n", TYPE_TI_K3_PLL, addr);
     }
-    if (ti_k3_pll_ss_on(p)) {
-        qemu_log_mask(LOG_UNIMP, "%s: 0x%" HWADDR_PRIx " SSMOD on: the mean "
-                      "rate is modelled, not the triangle (MOD_DIV %u)\n",
-                      TYPE_TI_K3_PLL, addr, PLL_SS_MOD_DIV(sp));
+}
+
+/*
+ * The rules TI gives for a PLL's dividers, logged as guest errors on the
+ * write that turns the PLL on (CTRL.PLL_EN 0 -> 1, the point of TRM Table
+ * 5-55's sequence where the dividers must be right): POST_DIV1 and
+ * POST_DIV2 take 1-7 and POST_DIV1 >= POST_DIV2 (TRM SPRUJ52E
+ * 5.4.8.4.1.2.1 note; sheets 219/220 DIV_CTRL: 0 "reserved (do not
+ * use)"), REF_DIV 1-63 (0 reserved), and the VCO, FOUTP = FREF / REF_DIV
+ * x (FB_DIV_INT + FB_DIV_FRAC / 2^24) (Table 5-44, FRAC only with
+ * CTRL.DSM_EN), within 1500-3200 MHz (Table 5-54, every PLL). FREF is
+ * the board's HFOSC0 ("fref-hz"), as for the lock time (a MAIN PLL
+ * moved to HFOSC1 or EXT_REFCLK1 is judged on HFOSC0 too). The rates are
+ * still computed from what was written (ti-dmsc.c: a POST_DIV of 0 gives
+ * 0 Hz).
+ */
+/* HW-VERIFY(clk): a PLL enabled with POST_DIV1 < POST_DIV2, a POST_DIV or REF_DIV of 0, or a VCO outside 1500-3200 MHz still runs at the rate its dividers give (FOUTPOSTDIV = FOUTP / (POST_DIV1 x POST_DIV2), 0 Hz for a divider of 0) and its LOCK still rises; TI: TRM SPRUJ52E 5.4.8.4.1.2.1 ("to ensure correct operation, POSTDIV1 must always be programmed to a value equal to or greater than POSTDIV2"), Table 5-54 (1500-3200 MHz) and sheets 219/220 (0 reserved) give the rules, not what the PLL does outside them; check: on MAIN PLL14 (0x0068E000, unlocked: mw.l 0x0068E010 0x68EF3490; mw.l 0x0068E014 0xD172BC5A) with an HSDIV5 output on a DCC, clear CTRL bit 15, write DIV_CTRL 0x0068E038 = 0x02010001 (POST_DIV2 2 > POST_DIV1 1), set bit 15 again, read STAT 0x0068E024 and count the output: LOCK 1 and FOUTP / 2 / (HSDIV + 1) mean the model is right */
+static void ti_k3_pll_rules_check(TIK3PllState *s, const TIK3Pll *p,
+                                  hwaddr addr)
+{
+    uint32_t div = p->regs[R(PLL_DIV_CTRL)];
+    unsigned ref_div = div & 0x3f;
+    unsigned pd1 = (div >> 16) & 7, pd2 = (div >> 24) & 7;
+    uint64_t fb, vco;
+
+    if (!pd1 || !pd2 || pd1 < pd2) {
+        qemu_log_mask(LOG_GUEST_ERROR, "%s: 0x%" HWADDR_PRIx " PLL enabled "
+                      "with POST_DIV1 %u, POST_DIV2 %u (TRM 5.4.8.4.1.2.1: "
+                      "1-7, POST_DIV1 >= POST_DIV2)\n", TYPE_TI_K3_PLL,
+                      addr, pd1, pd2);
+    }
+    if (!ref_div) {
+        qemu_log_mask(LOG_GUEST_ERROR, "%s: 0x%" HWADDR_PRIx " PLL enabled "
+                      "with REF_DIV 0 (reserved)\n", TYPE_TI_K3_PLL, addr);
+        return;
+    }
+    fb = (uint64_t)(p->regs[R(PLL_FREQ_CTRL0)] & 0xfff) << 24;
+    if (p->regs[R(PLL_CTRL)] & PLL_CTRL_DSM_EN) {
+        fb += p->regs[R(PLL_FREQ_CTRL1)] & 0xffffff;
+    }
+    vco = muldiv64(fb, s->fref_hz, (uint32_t)ref_div << 24);
+    if (vco < 1500000000ull || vco > 3200000000ull) {
+        qemu_log_mask(LOG_GUEST_ERROR, "%s: 0x%" HWADDR_PRIx " PLL enabled "
+                      "with its VCO at %" PRIu64 " Hz (TRM Table 5-54: "
+                      "1500-3200 MHz)\n", TYPE_TI_K3_PLL, addr, vco);
     }
 }
 
@@ -341,6 +387,65 @@ uint64_t ti_k3_pll_ss_hz(TIK3PllState *s, unsigned slot, uint64_t hz)
     return ppb ? muldiv64(hz, 1000000000 + ppb, 1000000000) : hz;
 }
 
+/*
+ * The integral over [0, r] of (1/2 - w), w the unit triangle rising from
+ * 0 at r = 0 to 1 at r = 1/2 and back to 0 at r = 1: 0 at r = 0 and 1.
+ */
+static double ti_k3_pll_ss_tri_int(double r)
+{
+    return r <= 0.5 ? r / 2 - r * r : r * r - 1.5 * r + 0.5;
+}
+
+/* Where virtual time @t is in the triangle: [0, 1) */
+static double ti_k3_pll_ss_phase(const TIK3Pll *p, uint64_t fref,
+                                 uint64_t period, int64_t t)
+{
+    /*
+     * (t - ss_t0) x FREF modulo the period 4 MOD_DIV x 10^9 (ns x Hz),
+     * kept exact in integers (FREF under 150 MHz), so that windows of a
+     * whole number of periods see the same phase at both ends.
+     */
+    uint64_t dt = t > p->ss_t0 ? t - p->ss_t0 : 0;
+
+    return (double)((dt % period) * fref % period) / period;
+}
+
+/*
+ * The SSMOD's 128-point triangle (TRM SPRUJ52E 5.4.8.4.2, Table 5-46,
+ * SS_CTRL.WAVE_SEL 0; every J784S4 PLL has no external table) at fm =
+ * FREF / (4 x MOD_DIV), over a span of 2 x SPREAD x 0.1 % of the rate:
+ * from the rate down to rate x (1 - 2 x SPREAD x 0.1 %) with
+ * DOWNSPREAD_EN, centred on the rate without. Either way the rate is
+ * mean + rate x span x (1/2 - w(t)), w the unit triangle, so a clock
+ * counted over [ta, tb] gives rate x span x (4 MOD_DIV / FREF) x
+ * (I(tb) - I(ta)) cycles beyond the mean (I: ti_k3_pll_ss_tri_int()).
+ */
+/* HW-VERIFY(clk): the triangle starts at its top (the unmodulated rate for down spread) when the SSMOD starts (SS_CTRL BYPASS_EN and RESET cleared on a PLL running in fractional mode), its period is 4 x MOD_DIV FREF cycles of the board's HFOSC0 (not FREF / REF_DIV), center spread spans +-SPREAD x 0.1 %, and the 128 steps are taken as a straight line; TI: TRM 5.4.8.4.2 gives fm = FREF / (4 x MOD_DIV) and the spread depths, not the phase at start, the FREF meant, nor the step shape; check: on MAIN PLL14 (0x0068E000, unlocked, CTRL 0x8013, HSDIV0 0x8003, SS_SPREAD 0x000F001F) with MAIN_DCC4 (CLKSRC1 5) against CLK_12M_RC, clear SS_CTRL to 0x10 and start the DCC in the same store sequence; read COUNT1 after 0.625 us and after 1.875 us: the first above the mean-rate count by about rate x 6.2 % x 3.125 us x 0.06, the second below it by rate x 6.2 % x 3.125 us x 0.04, means the model is right */
+double ti_k3_pll_ss_dev_cycles(TIK3PllState *s, unsigned slot, uint64_t hz,
+                               int64_t ta, int64_t tb)
+{
+    const TIK3Pll *p;
+    uint32_t sp;
+    uint64_t period;
+    double span;
+
+    if (slot >= s->num_cfg || !s->cfg[slot] || !hz || !s->fref_hz) {
+        return 0;
+    }
+    p = &s->pll[slot];
+    if (!ti_k3_pll_ss_on(p)) {
+        return 0;
+    }
+    sp = p->regs[R(PLL_SS_SPREAD)];
+    period = 4ull * PLL_SS_MOD_DIV(sp) * NANOSECONDS_PER_SECOND;
+    span = 2e-3 * (sp & PLL_SS_SPREAD_MASK);
+    return (double)hz * span * 4 * PLL_SS_MOD_DIV(sp) / s->fref_hz *
+           (ti_k3_pll_ss_tri_int(ti_k3_pll_ss_phase(p, s->fref_hz, period,
+                                                    tb)) -
+            ti_k3_pll_ss_tri_int(ti_k3_pll_ss_phase(p, s->fref_hz, period,
+                                                    ta)));
+}
+
 static uint64_t ti_k3_pll_read(void *opaque, hwaddr addr, unsigned size)
 {
     TIK3PllState *s = opaque;
@@ -365,7 +470,8 @@ static uint64_t ti_k3_pll_read(void *opaque, hwaddr addr, unsigned size)
     case PLL_STAT:
         return ti_k3_pll_locked(s, addr / TI_K3_PLL_STRIDE) ? PLL_STAT_LOCK
                                                              : 0;
-    /* HW-VERIFY(clk): PLL_CFG CAL_STAT.CAL_LOCK (bit 31, offset 64h) reads 1 at once while CTRL.PLL_EN and CAL_CTRL.CAL_EN are set; LOCK_CNT reads 0 and CAL_OUT reads 0 unless CAL_BYP; TI: sheet 219/220 call CAL_LOCK "reserved for future use", TRM 5.4.8.10.1.3.1 has the calibration sequence, no timing; check: at the U-Boot prompt after TI's R5 SPL locked the PLLs, md.l 0x00680064 1 (MAIN PLL0 CAL_STAT) and md.l 0x00680060 1 (CAL_CTRL): with CAL_CTRL bit 31 set the model expects CAL_STAT bit 31 set; note the CAL_OUT value (bits 11:0), which the model reads as 0 */
+    /* HW-VERIFY(clk): PLL_CFG CAL_STAT.CAL_LOCK reads 0 while CTRL.DSM_EN (fractional mode) is set, whatever CAL_EN; TI: 5.4.8.10.1.3.1 and 5.4.8.4.2 say calibration is not done ("cannot be enabled") in fractional mode, not what CAL_LOCK then reads; check: on MAIN PLL14 (0x0068E000, unlocked as below) with CTRL bit 1 set and CAL_CTRL 0x80120000, md.l 0x0068E064 1: bit 31 clear means the model is right */
+    /* HW-VERIFY(clk): PLL_CFG CAL_STAT.CAL_LOCK (bit 31, offset 64h) reads 1 at once while CTRL.PLL_EN and CAL_CTRL.CAL_EN are set (integer mode); LOCK_CNT reads 0 and CAL_OUT reads 0 unless CAL_BYP; TI: sheet 219/220 call CAL_LOCK "reserved for future use", TRM 5.4.8.10.1.3.1 has the calibration sequence, no timing; check: at the U-Boot prompt after TI's R5 SPL locked the PLLs, md.l 0x00680064 1 (MAIN PLL0 CAL_STAT) and md.l 0x00680060 1 (CAL_CTRL): with CAL_CTRL bit 31 set the model expects CAL_STAT bit 31 set; note the CAL_OUT value (bits 11:0), which the model reads as 0 */
     case PLL_CAL_STAT:
         /*
          * CAL_OUT 11:0, sheets 219/220: with CAL_BYP 1 it mirrors CAL_IN
@@ -373,6 +479,7 @@ static uint64_t ti_k3_pll_read(void *opaque, hwaddr addr, unsigned size)
          * else the calibration's result, not modelled: 0.
          */
         return ((ti_k3_pll_locked(s, addr / TI_K3_PLL_STRIDE) &&
+                 !(p->regs[R(PLL_CTRL)] & PLL_CTRL_DSM_EN) &&
                  (p->regs[R(PLL_CAL_CTRL)] & PLL_CAL_EN)) ? PLL_CAL_LOCK : 0) |
                ((p->regs[R(PLL_CAL_CTRL)] & (1u << 15)) ?
                 p->regs[R(PLL_CAL_CTRL)] & 0xfff : 0);
@@ -399,6 +506,7 @@ static void ti_k3_pll_write(void *opaque, hwaddr addr, uint64_t val,
     TIK3PllState *s = opaque;
     hwaddr off;
     uint32_t cfg, mask, old;
+    bool ss_was;
     TIK3Pll *p = ti_k3_pll_slot(s, addr, &off, &cfg, true);
 
     if (!p) {
@@ -442,7 +550,11 @@ static void ti_k3_pll_write(void *opaque, hwaddr addr, uint64_t val,
         return;
     }
     old = p->regs[R(off)];
+    ss_was = ti_k3_pll_ss_on(p);
     p->regs[R(off)] = val & mask;
+    if (!ss_was && ti_k3_pll_ss_on(p)) {
+        p->ss_t0 = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    }
     if ((off == PLL_CTRL && (val & ~old & PLL_CTRL_PLL_EN)) ||
         ((off == PLL_FREQ_CTRL0 || off == PLL_FREQ_CTRL1 ||
           off == PLL_DIV_CTRL) && (val & mask) != old &&
@@ -451,6 +563,9 @@ static void ti_k3_pll_write(void *opaque, hwaddr addr, uint64_t val,
     }
     if (off == PLL_CTRL) {
         ti_k3_pll_lockloss_update(s, addr / TI_K3_PLL_STRIDE);
+        if (val & ~old & PLL_CTRL_PLL_EN) {
+            ti_k3_pll_rules_check(s, p, addr);
+        }
     }
     if (off == PLL_SS_CTRL || off == PLL_SS_SPREAD || off == PLL_CTRL ||
         off == PLL_CAL_CTRL) {
@@ -462,6 +577,14 @@ static void ti_k3_pll_write(void *opaque, hwaddr addr, uint64_t val,
      * FAST_CAL, CAL_BYP; CAL_STAT LOCK_CNT reads 0, CAL_OUT CAL_IN with
      * CAL_BYP else 0, CAL_LOCK at once) and the HSDIV SYNC_DIS (Figure 5-19: output phase alignment).
      */
+    if ((off == PLL_CAL_CTRL || off == PLL_CTRL) &&
+        (p->regs[R(PLL_CAL_CTRL)] & PLL_CAL_EN) &&
+        (p->regs[R(PLL_CTRL)] & PLL_CTRL_DSM_EN)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "%s: 0x%" HWADDR_PRIx " calibration "
+                      "(CAL_EN) in fractional mode (DSM_EN): not done, "
+                      "CAL_LOCK stays 0 (TRM 5.4.8.10.1.3.1)\n",
+                      TYPE_TI_K3_PLL, addr);
+    }
     if (off == PLL_CAL_CTRL && (val & PLL_CAL_EN)) {
         qemu_log_mask(LOG_UNIMP, "%s: 0x%" HWADDR_PRIx " CAL_CTRL 0x%" PRIx64
                       ": calibration not modelled (CAL_LOCK at once, "
@@ -499,12 +622,17 @@ void ti_k3_pll_set_reg(TIK3PllState *s, unsigned slot, hwaddr off,
                        uint32_t value, uint32_t mask)
 {
     uint32_t *r;
+    bool ss_was;
 
     if (slot >= TI_K3_PLL_MAX || off >= TI_K3_PLL_NREGS * 4) {
         return;
     }
     r = &s->pll[slot].regs[R(off)];
+    ss_was = ti_k3_pll_ss_on(&s->pll[slot]);
     *r = (*r & ~mask) | (value & mask);
+    if (!ss_was && ti_k3_pll_ss_on(&s->pll[slot])) {
+        s->pll[slot].ss_t0 = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    }
     if (off == PLL_CTRL) {
         ti_k3_pll_lockloss_update(s, slot);
     }
@@ -601,13 +729,14 @@ static int ti_k3_pll_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_ti_k3_pll_one = {
     .name = TYPE_TI_K3_PLL "/pll",
-    .version_id = 2,
-    .minimum_version_id = 2,
+    .version_id = 3,
+    .minimum_version_id = 3,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, TIK3Pll, TI_K3_PLL_NREGS),
         VMSTATE_BOOL(kick0_ok, TIK3Pll),
         VMSTATE_BOOL(unlocked, TIK3Pll),
         VMSTATE_INT64(lock_at, TIK3Pll),
+        VMSTATE_INT64(ss_t0, TIK3Pll),
         VMSTATE_END_OF_LIST()
     },
 };
@@ -630,11 +759,11 @@ static const VMStateDescription vmstate_ti_k3_pll_ref = {
 
 static const VMStateDescription vmstate_ti_k3_pll = {
     .name = TYPE_TI_K3_PLL,
-    .version_id = 2,
-    .minimum_version_id = 2,
+    .version_id = 3,
+    .minimum_version_id = 3,
     .post_load = ti_k3_pll_post_load,
     .fields = (const VMStateField[]) {
-        VMSTATE_STRUCT_ARRAY(pll, TIK3PllState, TI_K3_PLL_MAX, 1,
+        VMSTATE_STRUCT_ARRAY(pll, TIK3PllState, TI_K3_PLL_MAX, 3,
                              vmstate_ti_k3_pll_one, TIK3Pll),
         VMSTATE_END_OF_LIST()
     },

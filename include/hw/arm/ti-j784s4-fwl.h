@@ -12,6 +12,7 @@
 #include "hw/core/sysbus.h"
 #include "qom/object.h"
 #include "hw/misc/ti-dmsc.h"
+#include "hw/misc/ti-k3-cbass-isc.h"
 
 #define TYPE_TI_J784S4_FWL "ti-j784s4-fwl"
 OBJECT_DECLARE_SIMPLE_TYPE(TIJ784S4Fwl, TI_J784S4_FWL)
@@ -22,6 +23,7 @@ enum {
     TI_J784S4_FWL_PATH_NAVSS0,  /* NAVSS0's own masters (UDMAP, rings) */
     TI_J784S4_FWL_PATH_A72SS0,  /* initiator firewall: A72 cluster 0 */
     TI_J784S4_FWL_PATH_A72SS1,
+    TI_J784S4_FWL_PATH_DRU0,    /* initiator firewall: DRU0 */
 };
 
 typedef struct TIJ784S4FwlCover {
@@ -112,5 +114,14 @@ void ti_j784s4_fwl_set_bypass(TIJ784S4Fwl *s, bool bypass);
  */
 MemTxResult ti_j784s4_fwl_access(void *opaque, hwaddr a, unsigned size,
                                  bool write, MemTxAttrs attrs);
+
+/*
+ * The credentials (Priv-ID, secure, privilege) the firewalls see for an
+ * access with @attrs at @a, as its master's ISC leaves them: false for a
+ * master the firewalls do not check (qtest unless check-other). @opaque:
+ * the TIJ784S4Fwl (a TIK3RingCreds).
+ */
+bool ti_j784s4_fwl_creds(void *opaque, MemTxAttrs attrs, bool write,
+                         hwaddr a, TIK3CbassIscAttrs *c);
 
 #endif

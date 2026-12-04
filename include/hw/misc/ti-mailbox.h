@@ -13,6 +13,7 @@
 #define TI_MAILBOX_H
 
 #include "qemu/fifo32.h"
+#include "qemu/timer.h"
 #include "hw/core/sysbus.h"
 #include "qom/object.h"
 
@@ -53,6 +54,9 @@ struct TIMailboxState {
     uint8_t fifo_depth;
     uint8_t mailbox_id;
     uint32_t revision;
+    /* IRQ_STATUS_RAW_j test write: the forced bits drop when this ends */
+    QEMUTimer *raw_timer;
+    uint32_t raw_pulse_ns;
     TIMailboxMsgHook msg_hook[TI_MAILBOX_NUM_MBOX];
     void *msg_hook_opaque[TI_MAILBOX_NUM_MBOX];
     /* the hook's core does not read the queue now (it is off): words stay */

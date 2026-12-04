@@ -10,7 +10,9 @@
  * error interrupt to ESM0 / MCU_ESM0 (seen in the ESM's raw status), a
  * transaction timeout in a gasket's target window (TIMEOUT 1, as TI SDL's
  * self-test does) with its logged information and the service sequence of
- * 3.2.7.3.3.1 (re-issue while a count is left), flush mode, and TIMER.
+ * 3.2.7.3.3.1 (re-issue while a count is left), flush mode, TIMER, and
+ * unexpected responses (a timed-out target answering late, property
+ * late-response).
  */
 
 #include "qemu/osdep.h"
@@ -45,6 +47,16 @@
 #define STOG1           0x0260a000ULL   /* ipphy_to_ipphy_stog1 */
 #define STOG1_TARGET    0x02200000ULL   /* RTI0_CFG, Table 5-197 */
 #define STOG1_EVENT     401
+#define STOG8           0x02616000ULL   /* ipphy_to_rti_gpu_stog8 */
+#define STOG8_TARGET    0x022f0000ULL   /* RTI15_CFG, Table 5-197 */
+#define STOG8_EVENT     411
+#define PSC0            0x00400000ULL
+#define PSC_PTCMD       0x120
+#define PSC_PDCTL(n)    (0x300 + 4 * (n))
+#define PSC_MDSTAT(n)   (0x800 + 4 * (n))
+#define PSC_MDCTL(n)    (0xa00 + 4 * (n))
+#define RTI15_PD        20
+#define RTI15_LPSC      86
 #define B3              0x40736000ULL   /* MCU_TIMEOUT_64B3 */
 #define B3_TARGET       0x50000000ULL   /* MCU_FSS0 data, Table 5-197 */
 #define B3_EVENT        48
@@ -269,6 +281,107 @@ static void test_timeout(void)
     wr(qts, b, TIMEOUT, 0x10000000);
     qtest_readl(qts, STOG1_TARGET);
     g_assert_cmpint(qom_u32(qts, "ipphy-stog1", "timed-out-count"), ==, 5);
+    /* by default no target answers late: no unexpected response */
+    qtest_clock_step(qts, 1000);
+    g_assert_cmphex(rd(qts, b, ERR_UN_INFO), ==, 0);
+    g_assert_cmpint(qom_u32(qts, "ipphy-stog1", "unexpected-count"), ==, 0);
+    qtest_quit(qts);
+}
+
+/*
+ * Unexpected responses (3.2.7.3.2.3, 3.2.7.3.3.2, 3.2.7.3.1): with
+ * property late-response on, the target of a timed-out transaction still
+ * answers, 64 gasket clocks (256 ns) after the access; the gasket holds
+ * no transaction for it: ERR.UNEXP, ERR_UN_INFO, and the information
+ * (ERR_VAL TYP 1, ERR_BYT) when no interrupt is outstanding. A second
+ * while one is pending only counts; the service subtracts and re-issues;
+ * in flush mode a late response is discarded, and a command flushed
+ * (not forwarded) gets none.
+ */
+static void test_unexpected(void)
+{
+    QTestState *qts = qtest_init(MACHINE_ARGS
+                                 " -global ti-k3-stog.late-response=on");
+    uint64_t b = STOG1;
+
+    wr(qts, b, TIMEOUT, 1);
+    wr(qts, b, ENABLE, 0xf);
+    g_assert_cmphex(qtest_readl(qts, STOG1_TARGET + 0x10), ==, 0);
+    g_assert_cmphex(rd(qts, b, ERR_RAW), ==, 1);        /* TIMEOUT */
+    g_assert_cmphex(rd(qts, b, ERR_UN_INFO), ==, 0);
+    /* service the timeout before the late response comes */
+    wr(qts, b, ERR_TM_INFO, 1);
+    wr(qts, b, ERR, 1);
+    g_assert_cmphex(rd(qts, b, ERR_RAW), ==, 0);
+    esm_clear(qts, ESM0, STOG1_EVENT);
+    qtest_clock_step(qts, 100);                         /* not yet */
+    g_assert_cmphex(rd(qts, b, ERR_RAW), ==, 0);
+
+    qtest_clock_step(qts, 1000);
+    g_assert_cmphex(rd(qts, b, ERR_RAW), ==, 2);        /* UNEXP */
+    g_assert_cmphex(rd(qts, b, ERR), ==, 2);
+    g_assert_cmphex(rd(qts, b, ERR_UN_INFO), ==, 1);
+    g_assert_cmphex(rd(qts, b, ERR_TM_INFO), ==, 0);
+    g_assert_cmphex(rd(qts, b, ERR_VAL) & 7, ==, 3);    /* VAL, TYP, read */
+    g_assert_cmphex(rd(qts, b, ERR_TAG), ==, 0);
+    g_assert_cmphex(rd(qts, b, ERR_BYT), ==, 4);
+    /* the address is not part of an unexpected response's record */
+    g_assert_cmphex(rd(qts, b, ERR_ADDR_L), ==, STOG1_TARGET + 0x10);
+    g_assert_true(esm_raw(qts, ESM0, STOG1_EVENT));
+    g_assert_cmpint(qom_u32(qts, "ipphy-stog1", "unexpected-count"), ==, 1);
+
+    /* a timeout and its late response while UNEXP is pending: lost */
+    qtest_writew(qts, STOG1_TARGET + 0x20, 0x1234);
+    g_assert_cmphex(rd(qts, b, ERR_RAW), ==, 3);
+    g_assert_cmphex(rd(qts, b, ERR_TM_INFO), ==, 1);
+    g_assert_cmphex(rd(qts, b, ERR_ADDR_L), ==, STOG1_TARGET + 0x10);
+    qtest_clock_step(qts, 1000);
+    g_assert_cmphex(rd(qts, b, ERR_UN_INFO), ==, 2);
+    g_assert_cmphex(rd(qts, b, ERR_VAL) & 7, ==, 3);    /* still the read */
+    g_assert_cmphex(rd(qts, b, ERR_BYT), ==, 4);
+    g_assert_cmpint(qom_u32(qts, "ipphy-stog1", "unexpected-count"), ==, 2);
+
+    /* 3.2.7.3.3.2: service one, the clear re-issues; then the rest */
+    wr(qts, b, ERR_UN_INFO, 1);
+    g_assert_cmphex(rd(qts, b, ERR_UN_INFO), ==, 1);
+    wr(qts, b, ERR, 2);
+    g_assert_cmphex(rd(qts, b, ERR), ==, 3);
+    wr(qts, b, ERR_UN_INFO, 3);                         /* floor 0 */
+    g_assert_cmphex(rd(qts, b, ERR_UN_INFO), ==, 0);
+    wr(qts, b, ERR, 2);
+    g_assert_cmphex(rd(qts, b, ERR_RAW), ==, 1);        /* TIMEOUT left */
+    wr(qts, b, ERR_TM_INFO, 1);
+    wr(qts, b, ERR, 1);
+    g_assert_cmphex(rd(qts, b, ERR_RAW), ==, 0);
+
+    /* a write's late response, logged: DIR 1 */
+    qtest_writel(qts, STOG1_TARGET + 0x8, 1);
+    wr(qts, b, ERR_TM_INFO, 1);
+    wr(qts, b, ERR, 1);
+    qtest_clock_step(qts, 1000);
+    g_assert_cmphex(rd(qts, b, ERR_RAW), ==, 2);
+    g_assert_cmphex(rd(qts, b, ERR_VAL) & 7, ==, 7);    /* VAL, TYP, write */
+    wr(qts, b, ERR_UN_INFO, 1);
+    wr(qts, b, ERR, 2);
+    g_assert_cmphex(rd(qts, b, ERR_RAW), ==, 0);
+
+    /* 3.2.7.3.1: a late response arriving in flush mode is discarded */
+    qtest_readl(qts, STOG1_TARGET);
+    wr(qts, b, FLUSH, 0xf);
+    qtest_clock_step(qts, 1000);
+    g_assert_cmphex(rd(qts, b, ERR_RAW), ==, 1);        /* no UNEXP */
+    g_assert_cmphex(rd(qts, b, ERR_UN_INFO), ==, 0);
+    g_assert_cmpint(qom_u32(qts, "ipphy-stog1", "discarded-count"), ==, 1);
+    wr(qts, b, ERR_TM_INFO, 1);
+    wr(qts, b, ERR, 1);
+    /* in flush mode the command is not forwarded: no late response */
+    qtest_readl(qts, STOG1_TARGET);
+    g_assert_cmphex(rd(qts, b, ERR_RAW), ==, 1);
+    wr(qts, b, FLUSH, 0);
+    qtest_clock_step(qts, 1000);
+    g_assert_cmphex(rd(qts, b, ERR_RAW), ==, 1);
+    g_assert_cmpint(qom_u32(qts, "ipphy-stog1", "unexpected-count"), ==, 3);
+    g_assert_cmpint(qom_u32(qts, "ipphy-stog1", "discarded-count"), ==, 1);
     qtest_quit(qts);
 }
 
@@ -301,6 +414,95 @@ static void test_flush(void)
     qtest_readl(qts, STOG1_TARGET);
     g_assert_cmpint(qom_u32(qts, "ipphy-stog1", "flushed-count"), ==, 2);
     g_assert_cmpint(qom_u32(qts, "ipphy-stog1", "timed-out-count"), ==, 1);
+    qtest_quit(qts);
+}
+
+/*
+ * Hardware flush (3.2.7.3, 3.2.7.3.4.2): the flush input from the
+ * unprotected side's reset ("ext-flush") sets FLUSH.EXT_FL; while it is
+ * high every access to the target is flushed by the gasket, with no
+ * interrupt, whatever FL holds; FL stays software's; the input falling
+ * ends the flush.
+ */
+static void test_ext_flush(void)
+{
+    QTestState *qts = qtest_init(MACHINE_ARGS);
+    uint64_t b = STOG1;
+
+    g_assert_cmphex(rd(qts, b, FLUSH), ==, 0);
+    qtest_set_irq_in(qts, "/machine/soc/ipphy-stog1", "ext-flush", 0, 1);
+    g_assert_cmphex(rd(qts, b, FLUSH), ==, 0x80000000);
+    g_assert_cmphex(qtest_readl(qts, STOG1_TARGET), ==, 0);
+    qtest_writel(qts, STOG1_TARGET, 1);
+    g_assert_cmpint(qom_u32(qts, "ipphy-stog1", "flushed-count"), ==, 2);
+    g_assert_cmphex(rd(qts, b, ERR_RAW), ==, 0);
+    g_assert_false(esm_raw(qts, ESM0, STOG1_EVENT));
+    /* EXT_FL is read-only; FL is software's and does not end it */
+    wr(qts, b, FLUSH, 0xf);
+    g_assert_cmphex(rd(qts, b, FLUSH), ==, 0x8000000f);
+    wr(qts, b, FLUSH, 0);
+    g_assert_cmphex(rd(qts, b, FLUSH), ==, 0x80000000);
+    qtest_readl(qts, STOG1_TARGET);
+    g_assert_cmpint(qom_u32(qts, "ipphy-stog1", "flushed-count"), ==, 3);
+    /* the input falls: accesses reach the target again */
+    qtest_set_irq_in(qts, "/machine/soc/ipphy-stog1", "ext-flush", 0, 0);
+    g_assert_cmphex(rd(qts, b, FLUSH), ==, 0);
+    qtest_readl(qts, STOG1_TARGET);
+    g_assert_cmpint(qom_u32(qts, "ipphy-stog1", "flushed-count"), ==, 3);
+    qtest_quit(qts);
+}
+
+/* RTI15's LPSC (MAIN PSC0 86, power domain 20) to state @next by a GO */
+static void rti15_lpsc(QTestState *qts, uint32_t next)
+{
+    wr(qts, PSC0, PSC_MDCTL(RTI15_LPSC), next);
+    wr(qts, PSC0, PSC_PTCMD, 1u << RTI15_PD);
+    g_assert_cmphex(rd(qts, PSC0, PSC_MDSTAT(RTI15_LPSC)) & 0x1f, ==, next);
+}
+
+/*
+ * The flush input wired to the unprotected side's reset (3.2.7.3):
+ * ipphy_to_rti_gpu_stog8's target RTI15 is on LPSC_gpucom (PSC0 LPSC 86,
+ * Table 5-11). Out of a machine reset FLUSH reads 0; while the LPSC holds
+ * the module reset (SwRstDisable or SyncReset, entered from Enable or
+ * Disable) EXT_FL reads 1 and accesses to RTI15 are flushed, with no
+ * error logged and no ESM event; leaving reset (Disable, Enable) ends it.
+ */
+static void test_ext_flush_lpsc(void)
+{
+    QTestState *qts = qtest_init(MACHINE_ARGS);
+    uint64_t b = STOG8;
+    const char *g = "ipphy-to-rti-gpu-stog8";
+
+    g_assert_cmphex(rd(qts, PSC0, PSC_MDSTAT(RTI15_LPSC)) & 0x1f, ==, 0);
+    g_assert_cmphex(rd(qts, b, FLUSH), ==, 0);
+    wr(qts, PSC0, PSC_PDCTL(RTI15_PD), 1);
+    rti15_lpsc(qts, 3);
+    g_assert_cmphex(rd(qts, b, FLUSH), ==, 0);
+    qtest_readl(qts, STOG8_TARGET);
+    g_assert_cmpint(qom_u32(qts, g, "flushed-count"), ==, 0);
+
+    rti15_lpsc(qts, 0);                     /* SwRstDisable: module reset */
+    g_assert_cmphex(rd(qts, b, FLUSH), ==, 0x80000000);
+    qtest_readl(qts, STOG8_TARGET);
+    qtest_writel(qts, STOG8_TARGET + 0x90, 0);
+    g_assert_cmpint(qom_u32(qts, g, "flushed-count"), ==, 2);
+    g_assert_cmphex(rd(qts, b, ERR_RAW), ==, 0);
+    g_assert_false(esm_raw(qts, ESM0, STOG8_EVENT));
+
+    rti15_lpsc(qts, 2);                     /* Disable: reset released */
+    g_assert_cmphex(rd(qts, b, FLUSH), ==, 0);
+    qtest_readl(qts, STOG8_TARGET);
+    g_assert_cmpint(qom_u32(qts, g, "flushed-count"), ==, 2);
+
+    rti15_lpsc(qts, 1);                     /* SyncReset: reset again */
+    g_assert_cmphex(rd(qts, b, FLUSH), ==, 0x80000000);
+    rti15_lpsc(qts, 3);
+    g_assert_cmphex(rd(qts, b, FLUSH), ==, 0);
+    qtest_readl(qts, STOG8_TARGET);
+    g_assert_cmpint(qom_u32(qts, g, "flushed-count"), ==, 2);
+    /* the other gaskets' inputs are not wired: still 0 */
+    g_assert_cmphex(rd(qts, STOG1, FLUSH), ==, 0);
     qtest_quit(qts);
 }
 
@@ -515,7 +717,10 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-stog/esm", test_esm);
     qtest_add_func("/j784s4-stog/timeout", test_timeout);
     qtest_add_func("/j784s4-stog/flush", test_flush);
+    qtest_add_func("/j784s4-stog/unexpected", test_unexpected);
     qtest_add_func("/j784s4-stog/cmd-timeout", test_cmd_timeout);
+    qtest_add_func("/j784s4-stog/ext-flush", test_ext_flush);
+    qtest_add_func("/j784s4-stog/ext-flush-lpsc", test_ext_flush_lpsc);
     qtest_add_func("/j784s4-stog/mcu", test_mcu);
     qtest_add_func("/j784s4-stog/timer", test_timer);
     qtest_add_func("/j784s4-stog/mtog", test_mtog);

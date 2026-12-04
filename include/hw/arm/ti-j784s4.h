@@ -604,6 +604,8 @@ struct TIJ784S4State {
     qemu_irq timerio_out[TI_J784S4_TIMERIO_NUM + TI_J784S4_MCU_TIMERIO_NUM];
     bool timerio_in[TI_J784S4_TIMERIO_NUM + TI_J784S4_MCU_TIMERIO_NUM];
     bool timer_pwm[TI_J784S4_TIMER_NUM];
+    /* each timer's TCLR GPO_CFG (timer_gpocfg): 1 = its pad is an input */
+    bool timer_gpocfg[TI_J784S4_TIMER_NUM];
     /*
      * The CPTS GENF lines a timer's CLK_SEL can pick as its clock (main
      * TIMERn_CLKSEL 12-15, MCU_TIMERn_CLKSEL 6), their levels, and each
@@ -629,8 +631,12 @@ struct TIJ784S4State {
     DeviceState *pvu[2];        /* NAVSS0_PVU_0/1, ti-k3-pvu */
     DeviceState *cbass_qos_ac;  /* CBASS_AC_NONSAFE0's QoS (LDC reads) */
     DeviceState *cbass_qos_rc;  /* CBASS_RC0's QoS (MMCSD1's DMA) */
-    /* MMCSD1's DMA view: its CBASS_RC0 QoS maps (ATYPE 1 via a PVU) */
-    IOMMUMemoryRegion mmcsd1_dma;
+    DeviceState *cbass_qos_hc2; /* CBASS_HC2_0's QoS (MMCSD0's DMA) */
+    /*
+     * MMCSD0's and MMCSD1's DMA views: their CBASS_HC2_0 / CBASS_RC0 QoS
+     * maps (ATYPE 1 via a PVU)
+     */
+    IOMMUMemoryRegion mmcsd_dma[TI_J784S4_SDHCI_NUM];
     /*
      * Port n's PHY of CPSW c (TI_J784S4_CPSW_MCU, _MAIN1, _9G) in
      * cpsw_phy[c][n - 1]: set by instance_init to the EVM's (MCU_CPSW0
@@ -888,6 +894,13 @@ extern const VMStateDescription vmstate_ti_j784s4_pok;
  */
 uint32_t ti_j784s4_pgd_cmp(TIJ784S4State *s, int i);
 void ti_j784s4_gldtc_changed(TIJ784S4State *s);
+
+/*
+ * The fused MAC address (MCU CTRL_MMR0 MAC_ID1 bytes 0-1, MAC_ID0 bytes
+ * 2-5) into @mac, as the fuses give it (the -nic MAC, efuse=); all zero
+ * when none is fused.
+ */
+void ti_j784s4_efuse_mac(TIJ784S4State *s, uint8_t mac[6]);
 extern const VMStateDescription vmstate_ti_j784s4_pgd;
 
 /* The board tells the DDRSS model of an SDRAM bank it mapped at @base */

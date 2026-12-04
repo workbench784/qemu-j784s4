@@ -48,11 +48,12 @@
  *  - 0x400 STATIC_TR: BURST 31 (X-Y burst addressing), ACC32 30 (32-bit
  *    FIFO accesses), X 26:24, Y 11:0; the rest reads 0. 0x401
  *    STATIC_TR_Z (source only): EOL 31, Z 11:0.
- *  - 0x402 DEBUG_1 (Y 15:0 the elements left of the event in service: 0
- *    here, an event is served in one step; source: Z 31:16 the FIFO
- *    completions of the open packet), 0x403 DEBUG_2 (source: INEVENT 31
- *    while read data is held, TDOWN 30 while a teardown is in progress,
- *    PAUSE 29, SPACE 28 and XSPACE 27 while the hold buffer is empty,
+ *  - 0x402 DEBUG_1 (Y 15:0 the elements left of the event in service;
+ *    source: Z 31:16 the FIFO completions of the open packet), 0x403
+ *    DEBUG_2 (source: INEVENT 31 while an event is in service or read
+ *    data is held, TDOWN 30 while a teardown is in progress, PAUSE 29,
+ *    SPACE 28 while the Rx FIFO has room, XSPACE 27 while it has room to
+ *    start an event (pdma_rx_xspace()),
  *    BUFFER 26 the MCAN Rx buffer of the next event, EVENTCNT 19:16 the
  *    pending request;
  *    destination: FLUSH 30, PAUSE 29), 0x40f DEBUG_3 (source: Z, full
@@ -105,10 +106,14 @@
  * bytes is read as one 32-bit access, its low X bytes kept (the ADC's DMA
  * port takes 32-bit accesses only, TRM §12.1.1.1.2; my reading of how
  * the PDMA's 2-byte reads land there), an 8-byte one as two. Bytes the
- * rchan can't take (no free TR descriptor) are held and sent when it has
- * space, and no new burst starts meanwhile (the PDMA's RX channelized
- * FIFO, §10.3.1.2.5.3: here one burst deep). A teardown request drops
- * them and is answered at once.
+ * rchan can't take (no free TR descriptor) stay in the channel's Rx FIFO
+ * of 128 bytes ("8 x 128-bit data FIFO per source channel", 10.3.1.1.1)
+ * and are sent when it has space; meanwhile reads go on while the FIFO
+ * has room: an event starts only with room for its Y elements (an event
+ * larger than the FIFO: an empty FIFO), its elements are read one by one
+ * while there is room for the next (DEBUG_1 Y the rest), the packet and
+ * line boundaries inside the held data kept (pdma_mark()). A teardown
+ * request drops them and is answered at once.
  *
  * Generalised for every X-Y channel ("src-fifo", "dst-fifo" the data FIFO
  * addresses of TRM 10.3.2; element accesses at pdma_fifo_access()): the
@@ -148,10 +153,18 @@
  *
  * End of line: with STATIC_TR_Z EOL the burst that completes Z carries
  * an EOL instead of the EOP (Table 10-168; Z 0: no packet end), passed
- * to a TR-mode rchan with the data (ti_k3_udmap_psil_send_tr() @eol).
- * Not modelled: AASRC transfers (no J784S4 PDMA has an AASRC channel, 10.3.1.1.1),
- * emulation suspend (FREE is
- * stored); a packet-mode rchan gets a packet only when it is closed (the
+ * to a TR-mode rchan with the data (ti_k3_udmap_psil_send_tr() @eol); a
+ * packet-mode rchan takes it as TRM Table 10-92's "EOL Asserted
+ * Prematurely" on a packet channel: an error, the open packet flushed
+ * (ti_k3_udmap_psil_eol()).
+ * Emulation suspend (10.3.1.2.2.3; pdma_halted()): with the emulation
+ * control input ("emususp", GPIO in) high, a channel whose RT_ENABLE.FREE
+ * is 0 starts no new X-Y transfer (Rx burst, Tx event, MCAN buffer) and
+ * acts as if paused: request edges are still counted, the transfer in
+ * service ends at its X-Y boundary first; FREE 1 runs on. The input low:
+ * the channels go on. The SoC drives no debug suspend into the input.
+ * Not modelled: AASRC transfers (no J784S4 PDMA has an AASRC channel, 10.3.1.1.1);
+ * a packet-mode rchan gets a packet only when it is closed (the
  * hardware streams it into the descriptor as it goes). The PDMA's own
  * register regions are elsewhere: the PSI-L config proxy
  * (hw/dma/ti-k3-navss-regs.c) and the PDMA5-7 ECC aggregators
@@ -217,7 +230,7 @@ bool ti_k3_pdma_paired(TIK3PdmaState *s, uint32_t thread, uint32_t *peer)
  * taken into an empty FIFO: the UDMAP model hands over up to 4 KiB, or a
  * whole packet, at once).
  */
-#define PDMA_CHAN_FIFO          128
+#define PDMA_CHAN_FIFO          TI_K3_PDMA_CHAN_FIFO
 /* an open packet towards a packet-mode rchan is closed at this size */
 #define PDMA_PKT_MAX            (1U << 20)
 /*
@@ -250,6 +263,16 @@ static const uint8_t es_of_x[8] = { 1, 2, 3, 4, 8, 0, 0, 0 };
  * registers at their reset values, nothing held.
  * HW-VERIFY(dma): the AASRC ORDER_TABLE0/1 registers reset to 76543210h / FEDCBA98h and exist (as storage) on a PDMA without AASRC channels; TI: SPRUJ52E Tables 10-178/10-180/10-202/10-204 give the ENTRYn resets 0h-Fh while the register headings (10.3.1.3.1.10 etc.) say "[reset = 0h]", and 10.3.1.1.1 says no J784S4 PDMA supports AASRC; check: PSILCFG proxy (0x31F78000: CMDB 0x104 = F0000406h, CMDA 0x100 = C0004700h, RDATA 0x140) read of word 0x406 / 0x407 of thread 0x4700 after reset, then write 0 and read back
  */
+/*
+ * PAUSE, or emulation suspend on a channel that honours it (FREE 0).
+ * HW-VERIFY(dma): a channel suspended by EMUSUSP keeps counting its DMA request edges (as under PAUSE) and serves them on the resume, and its RT_ENABLE and DEBUG_2 read as before the suspend (no PAUSE bit set); TI: TRM SPRUJ52E 10.3.1.2.2.3 "stop processing receive and transmit TRs for each channel at the next TR boundary", a TR in flight halts "at its next FIFO boundary as configured through the 'X' and 'Y' parameters", silent on events and on register state while suspended; check: halt the core whose debug suspend feeds the PDMA with a debugger while a McSPI drives PDMA thread 0x4600 (FREE 0) in DMA mode: the rchan's BCNT stays, DEBUG_2 EVENTCNT (PSILCFG proxy word 0x403 bits 19:16) rises to 3, and the counted bursts arrive on the resume
+ */
+static bool pdma_halted(TIK3PdmaState *s, TIK3PdmaThread *t)
+{
+    return (t->rt_enable & TI_K3_PDMA_RT_ENABLE_PAUSE) ||
+           (s->emususp && !(t->rt_enable & TI_K3_PDMA_RT_ENABLE_FREE));
+}
+
 static void pdma_channel_reset(TIK3PdmaThread *t)
 {
     t->static_tr = 0;
@@ -264,6 +287,7 @@ static void pdma_channel_reset(TIK3PdmaThread *t)
     t->hold_eop = false;
     t->hold_eol = false;
     t->hold_wait = false;
+    t->n_marks = 0;
     t->y_left = 0;
     t->evcnt = 0;
     t->tdown_pending = false;
@@ -287,6 +311,7 @@ static void pdma_drop_held(TIK3PdmaState *s, TIK3PdmaThread *t,
     t->hold_eop = false;
     t->hold_eol = false;
     t->hold_wait = false;
+    t->n_marks = 0;
     t->y_left = 0;
     t->mcan_off = 0;
     t->mcan_given = false;
@@ -485,14 +510,68 @@ static void pdma_fifo_access(TIK3PdmaState *s, TIK3PdmaThread *t,
 }
 
 /*
- * An open packet (towards a packet-mode rchan) goes to the rchan: false if
- * it has no free descriptor yet (the packet waits for ops->space).
+ * Source threads: the held data as segments, each up to the next packet
+ * or line boundary (mark), the last one open. pdma_mark() closes the held
+ * data with a boundary; pdma_seg() is the first segment's length and
+ * flags; pdma_take() removes @n bytes from the front (a mark reached is
+ * gone with them).
+ */
+static void pdma_mark(TIK3PdmaThread *t, uint8_t flags)
+{
+    if (t->n_marks && t->mark_end[t->n_marks - 1] == t->hold_len) {
+        t->mark_flags[t->n_marks - 1] = flags;
+        return;
+    }
+    if (t->n_marks < TI_K3_PDMA_MAX_MARKS && t->hold_len) {
+        t->mark_end[t->n_marks] = t->hold_len;
+        t->mark_flags[t->n_marks++] = flags;
+    }
+}
+
+static uint32_t pdma_seg(TIK3PdmaThread *t, uint8_t *flags)
+{
+    *flags = t->n_marks ? t->mark_flags[0] : 0;
+    return t->n_marks ? t->mark_end[0] : t->hold_len;
+}
+
+static void pdma_take(TIK3PdmaThread *t, uint32_t n)
+{
+    uint32_t k = 0;
+
+    n = MIN(n, t->hold_len);
+    memmove(t->hold, t->hold + n, t->hold_len - n);
+    t->hold_len -= n;
+    for (uint32_t i = 0; i < t->n_marks; i++) {
+        if (t->mark_end[i] > n) {
+            t->mark_end[k] = t->mark_end[i] - n;
+            t->mark_flags[k++] = t->mark_flags[i];
+        }
+    }
+    t->n_marks = k;
+}
+
+/* Nothing held any more (a teardown, a drop) */
+static void pdma_src_clear(TIK3PdmaThread *t)
+{
+    t->hold_len = 0;
+    t->n_marks = 0;
+    t->hold_eop = false;
+    t->hold_eol = false;
+    t->hold_wait = false;
+}
+
+/*
+ * The first packet held (towards a packet-mode rchan) goes to the rchan:
+ * false if it has no free descriptor yet (the packet waits for
+ * ops->space).
  */
 static bool pdma_pkt_send(TIK3PdmaState *s, TIK3PdmaThread *t,
                           uint32_t thread)
 {
+    uint8_t flags;
+    uint32_t len = pdma_seg(t, &flags);
     TIK3PsilPacket pkt = {
-        .data = t->hold, .len = t->hold_len,
+        .data = t->hold, .len = len,
         .flow_id = TI_K3_PSIL_FLOW_NONE,
     };
     TIK3PsilStatus st = ti_k3_udmap_psil_send(pdma_u(s, thread), thread, &pkt);
@@ -503,12 +582,9 @@ static bool pdma_pkt_send(TIK3PdmaState *s, TIK3PdmaThread *t,
     }
     if (st != TI_K3_PSIL_OK) {
         qemu_log_mask(LOG_GUEST_ERROR, "ti-k3-pdma: thread 0x%04x: packet of "
-                      "%u bytes dropped (rchan not enabled)\n", thread,
-                      t->hold_len);
+                      "%u bytes dropped (rchan not enabled)\n", thread, len);
     }
-    t->hold_len = 0;
-    t->hold_eop = false;
-    t->hold_eol = false;
+    pdma_take(t, len);
     t->hold_wait = false;
     return true;
 }
@@ -529,13 +605,12 @@ static void pdma_src_teardown_done(TIK3PdmaState *s, TIK3PdmaThread *t,
     trace_ti_k3_pdma_teardown(thread);
     if (answer && t->hold_len && !t->hold_wait &&
         ti_k3_udmap_psil_peer_mode(pdma_u(s, thread), thread) == 0) {
+        pdma_mark(t, TI_K3_PDMA_MARK_EOP);
         pdma_pkt_send(s, t, thread);
     }
     t->tdown_pending = false;
-    t->hold_len = 0;
-    t->hold_eop = false;
-    t->hold_eol = false;
-    t->hold_wait = false;
+    pdma_src_clear(t);
+    t->y_left = 0;
     t->z_count = 0;
     t->evcnt = 0;
     t->mcan_bufs = 0;
@@ -546,61 +621,126 @@ static void pdma_src_teardown_done(TIK3PdmaState *s, TIK3PdmaThread *t,
     }
 }
 
-/* What is held for the rchan goes to it (TR mode: as much as it takes) */
+/*
+ * What is held for the rchan goes to it, segment by segment (TR mode: as
+ * much as it takes; packet mode: each closed packet). What the rchan
+ * cannot take stays in the channel's FIFO (hold_wait).
+ */
 static void pdma_src_flush(TIK3PdmaState *s, TIK3PdmaThread *t,
                            uint32_t thread)
 {
-    uint32_t taken = 0;
+    uint32_t taken, len;
+    uint8_t flags;
     TIK3PsilStatus st;
 
+    t->hold_wait = false;
     switch (ti_k3_udmap_psil_peer_mode(pdma_u(s, thread), thread)) {
     case 0:
-        if (t->hold_eop || t->hold_len >= PDMA_PKT_MAX) {
-            if (!t->hold_eop) {
+        while (t->hold_len) {
+            len = pdma_seg(t, &flags);
+            if (flags & TI_K3_PDMA_MARK_EOL) {
+                /*
+                 * TRM Table 10-92: an error on a packet channel, the open
+                 * packet's data flushed
+                 */
+                if (ti_k3_udmap_psil_eol(pdma_u(s, thread), thread) ==
+                    TI_K3_PSIL_NO_DESC) {
+                    t->hold_wait = true;
+                    return;
+                }
+                qemu_log_mask(LOG_GUEST_ERROR, "ti-k3-pdma: thread 0x%04x: "
+                              "EOL to a packet-mode rchan, open packet of %u "
+                              "bytes flushed\n", thread, len);
+                pdma_take(t, len);
+                continue;
+            }
+            if (!(flags & TI_K3_PDMA_MARK_EOP)) {
+                if (t->hold_len < PDMA_PKT_MAX) {
+                    return;
+                }
                 qemu_log_mask(LOG_UNIMP, "ti-k3-pdma: thread 0x%04x: open "
                               "packet closed at %u bytes (model limit)\n",
                               thread, t->hold_len);
+                pdma_mark(t, TI_K3_PDMA_MARK_EOP);
             }
-            pdma_pkt_send(s, t, thread);
+            if (!pdma_pkt_send(s, t, thread)) {
+                return;
+            }
         }
         return;
     case 1:
-        st = ti_k3_udmap_psil_send_tr(pdma_u(s, thread), thread, t->hold, t->hold_len,
-                                      &taken, t->hold_eop, t->hold_eol);
-        if (st == TI_K3_PSIL_NO_DESC ||
-            (st == TI_K3_PSIL_OK && taken < t->hold_len)) {
-            memmove(t->hold, t->hold + taken, t->hold_len - taken);
-            t->hold_len -= taken;
-            t->hold_wait = true;
-            return;
-        }
-        if (st != TI_K3_PSIL_OK) {
-            qemu_log_mask(LOG_GUEST_ERROR, "ti-k3-pdma: thread 0x%04x: %u "
-                          "bytes dropped (rchan not enabled)\n", thread,
-                          t->hold_len - taken);
+        while (t->hold_len) {
+            len = pdma_seg(t, &flags);
+            taken = 0;
+            st = ti_k3_udmap_psil_send_tr(pdma_u(s, thread), thread, t->hold,
+                                          len, &taken,
+                                          flags & TI_K3_PDMA_MARK_EOP,
+                                          flags & TI_K3_PDMA_MARK_EOL);
+            if (st == TI_K3_PSIL_NO_DESC ||
+                (st == TI_K3_PSIL_OK && taken < len)) {
+                pdma_take(t, taken);
+                t->hold_wait = true;
+                return;
+            }
+            if (st != TI_K3_PSIL_OK) {
+                qemu_log_mask(LOG_GUEST_ERROR, "ti-k3-pdma: thread 0x%04x: %u "
+                              "bytes dropped (rchan not enabled)\n", thread,
+                              t->hold_len);
+                break;
+            }
+            pdma_take(t, len);
         }
         break;
     default:
         break;
     }
-    t->hold_len = 0;
-    t->hold_eop = false;
-    t->hold_eol = false;
-    t->hold_wait = false;
+    pdma_src_clear(t);
 }
 
-/* One X-Y burst of source thread @i; false if nothing could be done */
+/*
+ * The bytes of the source channel's FIFO in use: what waits for the rchan.
+ * Data the rchan takes as it comes (a TR-mode rchan with space, a
+ * packet-mode rchan's open packet, gathered here until Z closes it) does
+ * not fill it.
+ */
+static uint32_t pdma_rx_fill(TIK3PdmaThread *t)
+{
+    return t->hold_wait ? t->hold_len : 0;
+}
+
+/*
+ * Room in the source channel's FIFO to start serving a DMA event (DEBUG_2
+ * XSPACE): its Y elements of X bytes, or the whole FIFO when the event is
+ * larger than the FIFO.
+ * HW-VERIFY(dma): a source X-Y channel starts serving a counted DMA event only when its 8 x 128-bit Rx FIFO has room for the event's whole Y elements of X bytes (an event larger than 128 bytes: when the FIFO is empty), then reads its elements one by one while the FIFO has room for the next, so with the rchan stalled (no TR descriptor) up to 128 bytes are read from the peripheral and the rest of an event waits in DEBUG_1 Y; TI: TRM SPRUJ52E 10.3.1.1.1 "8 x 128-bit data FIFO per source channel", 10.3.1.2.1.4 the Rx buffers' fullness makes the scheduler "initiate DMA opportunities to backfill the buffers", 10.3.1.2.5.3.1 reads "as quickly as possible given availability of data in the Rx channelized FIFO", Table 10-172 XSPACE "enough internal FIFO space available to start servicing a peripheral DMA event", Table 10-170 Y "the number of X sized samples yet to be read ... for the DMA event being serviced"; how much space "enough" is not said; check: MAIN_UART0 in internal loopback, DMA mode 1 with RX trigger 4, PDMA thread 0x4700 X 0 Y 4 paired with a TR-mode rchan whose free queue is empty, PEER_RT_EN ENABLE: send 64 bytes, then 64 more, then 64 more: RXFIFO_LVL (0x02800064) reads 0, 0, 64 (128 bytes taken into the PDMA's FIFO, none to memory) and the rchan's PEER3 (DEBUG_2) bits 28/27 SPACE/XSPACE read 1/1 after the first 64 and 0/0 after the second
+ */
+static bool pdma_rx_xspace(TIK3PdmaThread *t, uint32_t es, uint32_t y)
+{
+    return pdma_rx_fill(t) + MIN(es * y, PDMA_CHAN_FIFO) <= PDMA_CHAN_FIFO;
+}
+
+/*
+ * Source thread @i: serve its DMA events (TRM 10.3.1.2.5.3.1): start one
+ * while there is room (pdma_rx_xspace()), read its Y elements of X bytes
+ * from the FIFO address one by one while the channel FIFO has room for
+ * the next, pass them on. True if a whole event was served; false if
+ * nothing (more) could be done.
+ */
 static bool pdma_burst(TIK3PdmaState *s, uint32_t i)
 {
     TIK3PdmaThread *t = &s->src[i];
-    uint32_t thread = s->src_first + i, xy, y, es, len;
+    uint32_t thread = s->src_first + i, xy, y, es, n, k0;
     uint64_t fifo = i < s->num_src_fifo ? s->src_fifo[i] : 0;
+    int mode;
 
     if (!pdma_has_path(s, thread) || !t->paired || !fifo ||
         !pdma_global_en(s, t, thread) ||
         !(t->rt_enable & TI_K3_PDMA_RT_ENABLE_ENABLE) ||
-        (t->rt_enable & TI_K3_PDMA_RT_ENABLE_PAUSE) || t->tdown_pending ||
-        t->hold_wait || ti_k3_udmap_psil_peer_mode(pdma_u(s, thread), thread) < 0) {
+        pdma_halted(s, t) || t->tdown_pending) {
+        return false;
+    }
+    mode = ti_k3_udmap_psil_peer_mode(pdma_u(s, thread), thread);
+    if (mode < 0) {
         return false;
     }
     xy = t->static_tr;
@@ -612,33 +752,63 @@ static bool pdma_burst(TIK3PdmaState *s, uint32_t i)
                       xy);
         return false;
     }
-    len = es * y;
-    t->hold = g_realloc(t->hold, t->hold_len + len);
-    for (uint32_t k = 0; k < y; k++) {
-        /* HW-VERIFY(dma): MCU_PDMA3 reads an element of 1 to 4 bytes (static TR X code 0-3) from the ADC's DMA FIFO address (0x40208100 for ADC0 FIFO0) as one 32-bit access and keeps its low X bytes, so each element pops exactly one FIFO word whatever X is; TI: TRM 10.3.1.2.5.3.1 says the thread makes Y reads of X bytes from the FIFO address and 12.1.1.1.2 that the ADC's DMA port takes 32-bit accesses only; how a 2-byte PDMA read lands on that port is not said; check: Linux IIO buffered capture on MCU_ADC0 with DMA (ti_am335x_adc, 16-bit samples, rchan paired to PSI-L thread 0x7400), several channels in the scan: the buffer must hold consecutive conversions in step order with none skipped or doubled; a pattern with every other sample missing would mean a 2-byte read pops the FIFO differently */
-        pdma_fifo_access(s, t, thread, fifo, t->hold + t->hold_len + k * es,
-                         es, k, false);
+    if (!t->y_left) {
+        if (!pdma_pending(s, t, thread) || !pdma_rx_xspace(t, es, y)) {
+            return false;
+        }
+        if (pdma_is_edge(s, thread)) {
+            t->evcnt--;
+        }
+        t->y_left = y;
     }
-    trace_ti_k3_pdma_burst(thread, es, y);
-    t->hold_len += len;
-    t->byte_count += len;
-    /*
-     * A FIFO operation is complete; Z of them make a packet, closed with
-     * an EOP (Table 10-168; Z 0: no packet delineation). With the EOL
-     * flag the PDMA sends an end of line instead: a TR-mode rchan moves
-     * its TR on by the TR's EOL_ADV (TRM 10.1.3.20.2.4); a packet-mode
-     * rchan's packet stays open (it takes no EOL).
-     * HW-VERIFY(dma): with STATIC_TR_Z EOL set the PDMA ends every Z FIFO operations with an EOL and never an EOP, and a packet-mode rchan ignores the EOL (the packet stays open); TI: Table 10-168 "the PDMA will instead trigger an EOL at the completion of Z", whether an EOP ever follows and what a packet-mode receiver does with an EOL are not said; check: MCU ADC0 through MCU_PDMA3 into a TR-mode rchan whose type 1 TR has ICNT0 = one burst, EOL_ADV 1, with EOL set and Z 1: each burst starts a new ICNT0 line, the TR's response 00h, no long packet
-     */
-    t->z_count++;
-    t->hold_eop = false;
-    t->hold_eol = false;
-    if ((t->static_tr_z & 0xfff) && t->z_count >= (t->static_tr_z & 0xfff)) {
-        t->z_count = 0;
-        t->hold_eol = t->static_tr_z & (1U << 31);
-        t->hold_eop = !t->hold_eol;
+    while (t->y_left) {
+        /*
+         * at most what the FIFO has room for: a TR-mode rchan's data is
+         * all in it until taken; a packet-mode rchan's open packet only
+         * once a closed one waits (pdma_rx_fill())
+         */
+        n = t->y_left;
+        if (mode == 1 || t->hold_wait) {
+            n = MIN(n, (PDMA_CHAN_FIFO - MIN(t->hold_len,
+                                             PDMA_CHAN_FIFO)) / es);
+        }
+        if (!n) {
+            return false;               /* the FIFO is full */
+        }
+        k0 = y - MIN(t->y_left, y);
+        t->hold = g_realloc(t->hold, t->hold_len + n * es);
+        for (uint32_t k = 0; k < n; k++) {
+            /* HW-VERIFY(dma): MCU_PDMA3 reads an element of 1 to 4 bytes (static TR X code 0-3) from the ADC's DMA FIFO address (0x40208100 for ADC0 FIFO0) as one 32-bit access and keeps its low X bytes, so each element pops exactly one FIFO word whatever X is; TI: TRM 10.3.1.2.5.3.1 says the thread makes Y reads of X bytes from the FIFO address and 12.1.1.1.2 that the ADC's DMA port takes 32-bit accesses only; how a 2-byte PDMA read lands on that port is not said; check: Linux IIO buffered capture on MCU_ADC0 with DMA (ti_am335x_adc, 16-bit samples, rchan paired to PSI-L thread 0x7400), several channels in the scan: the buffer must hold consecutive conversions in step order with none skipped or doubled; a pattern with every other sample missing would mean a 2-byte read pops the FIFO differently */
+            pdma_fifo_access(s, t, thread, fifo, t->hold + t->hold_len + k * es,
+                             es, k0 + k, false);
+        }
+        trace_ti_k3_pdma_burst(thread, es, n);
+        t->hold_len += n * es;
+        t->byte_count += n * es;
+        t->y_left -= n;
+        if (!t->y_left) {
+            /*
+             * A FIFO operation is complete; Z of them make a packet,
+             * closed with an EOP (Table 10-168; Z 0: no packet
+             * delineation). With the EOL flag the PDMA sends an end of
+             * line instead: a TR-mode rchan moves its TR on by the TR's
+             * EOL_ADV (TRM 10.1.3.20.2.4); a packet-mode rchan takes it
+             * as an error and the open packet is flushed (Table 10-92
+             * "EOL Asserted Prematurely", ti_k3_udmap_psil_eol()).
+             * HW-VERIFY(dma): with STATIC_TR_Z EOL set the PDMA ends every Z FIFO operations with an EOL and never an EOP; TI: Table 10-168 "the PDMA will instead trigger an EOL at the completion of Z", whether an EOP ever follows is not said (what a packet-mode receiver does with the EOL: Table 10-92); check: MCU ADC0 through MCU_PDMA3 into a TR-mode rchan whose type 1 TR has ICNT0 = one burst, EOL_ADV 1, with EOL set and Z 1: each burst starts a new ICNT0 line, the TR's response 00h, no long packet
+             */
+            t->z_count++;
+            if ((t->static_tr_z & 0xfff) &&
+                t->z_count >= (t->static_tr_z & 0xfff)) {
+                t->z_count = 0;
+                pdma_mark(t, (t->static_tr_z & (1U << 31)) ?
+                          TI_K3_PDMA_MARK_EOL : TI_K3_PDMA_MARK_EOP);
+            }
+        }
+        if (!t->hold_wait) {
+            pdma_src_flush(s, t, thread);
+        }
     }
-    pdma_src_flush(s, t, thread);
     return true;
 }
 
@@ -680,9 +850,8 @@ static void pdma_tx_service(TIK3PdmaState *s, uint32_t j, unsigned *budget)
     y = t->static_tr & 0xfff;
     while (fifo && *budget) {
         if (!t->y_left) {
-            if ((t->rt_enable & (TI_K3_PDMA_RT_ENABLE_PAUSE |
-                                 TI_K3_PDMA_RT_ENABLE_FLUSH)) ||
-                !pdma_pending(s, t, thread)) {
+            if ((t->rt_enable & TI_K3_PDMA_RT_ENABLE_FLUSH) ||
+                pdma_halted(s, t) || !pdma_pending(s, t, thread)) {
                 break;
             }
             if (!es || !y) {
@@ -899,7 +1068,7 @@ static bool pdma_mcan_rx(TIK3PdmaState *s, uint32_t i)
     if (!t->evcnt || !t->paired || !addr ||
         !pdma_global_en(s, t, thread) ||
         !(t->rt_enable & TI_K3_PDMA_RT_ENABLE_ENABLE) ||
-        (t->rt_enable & TI_K3_PDMA_RT_ENABLE_PAUSE) || t->tdown_pending ||
+        pdma_halted(s, t) || t->tdown_pending ||
         t->hold_wait || ti_k3_udmap_psil_peer_mode(pdma_u(s, thread), thread) < 0) {
         return false;
     }
@@ -916,11 +1085,9 @@ static bool pdma_mcan_rx(TIK3PdmaState *s, uint32_t i)
     t->hold_len += n;
     t->byte_count += n;
     t->z_count++;
-    t->hold_eop = false;
-    t->hold_eol = false;
     if ((t->static_tr_z & 0xfff) && t->z_count >= (t->static_tr_z & 0xfff)) {
         t->z_count = 0;
-        t->hold_eop = true;
+        pdma_mark(t, TI_K3_PDMA_MARK_EOP);
     }
     pdma_src_flush(s, t, thread);
     return true;
@@ -987,8 +1154,8 @@ static void pdma_mcan_tx(TIK3PdmaState *s, uint32_t j)
             }
             continue;
         }
-        if (t->rt_enable & (TI_K3_PDMA_RT_ENABLE_PAUSE |
-                            TI_K3_PDMA_RT_ENABLE_FLUSH)) {
+        if ((t->rt_enable & TI_K3_PDMA_RT_ENABLE_FLUSH) ||
+            pdma_halted(s, t)) {
             break;
         }
         hdr = t->mcan_off ? PDMA_MCAN_HDR : 0;
@@ -1033,10 +1200,20 @@ static void pdma_mcan_tx(TIK3PdmaState *s, uint32_t j)
     }
 }
 
+/*
+ * The source threads share the Rx PSI-L interface "by a round-robin
+ * arbitration method" (TRM 10.3.1.2.1.4): a pass serves each thread with
+ * work one FIFO operation (one X-Y burst, or one MCAN buffer), starting
+ * after the thread served last, until nothing is left or the run's budget
+ * is spent; the next run goes on from there. A thread whose level request
+ * stays high (MCU_PDMA3's ADC1 FIFOs) never keeps the others waiting.
+ * HW-VERIFY(dma): the round-robin grant is one FIFO operation (Y elements of X bytes) per thread per turn; TI: TRM 10.3.1.2.1.4 says only that all threads share the Rx PSI-L interface by round-robin arbitration, not its granularity; check: MCU_PDMA3 channels 2 and 3 (ADC1 FIFO0/FIFO1, level) both running into TR-mode rchans with Y 1: their rchans' BCNT grow in step, 4 bytes each per turn
+ */
 static void ti_k3_pdma_bh(void *opaque)
 {
     TIK3PdmaState *s = opaque;
     unsigned bursts = 0, writes = PDMA_TX_WRITES_PER_RUN;
+    bool more = true;
 
     for (uint32_t i = 0; i < s->src_count; i++) {
         TIK3PdmaThread *t = &s->src[i];
@@ -1051,21 +1228,29 @@ static void ti_k3_pdma_bh(void *opaque)
             t->hold_wait = false;
             pdma_src_flush(s, t, thread);
         }
-        if (pdma_is_mcan(s, thread)) {
-            while (bursts < PDMA_BURSTS_PER_RUN && pdma_mcan_rx(s, i)) {
-                bursts++;
-            }
-            continue;
-        }
-        while (pdma_pending(s, t, thread) && !t->hold_wait &&
-               bursts < PDMA_BURSTS_PER_RUN) {
-            if (!pdma_burst(s, i)) {
-                break;
-            }
-            if (pdma_is_edge(s, thread)) {
-                t->evcnt--;
+    }
+    while (more && bursts < PDMA_BURSTS_PER_RUN) {
+        uint32_t start = s->rr_next;
+
+        more = false;
+        for (uint32_t k = 0; k < s->src_count &&
+             bursts < PDMA_BURSTS_PER_RUN; k++) {
+            uint32_t i = (start + k) % s->src_count;
+            uint32_t thread = s->src_first + i;
+
+            if (pdma_is_mcan(s, thread)) {
+                if (!pdma_mcan_rx(s, i)) {
+                    continue;
+                }
+            } else {
+                /* pdma_burst checks pending, hold and the event count */
+                if (!pdma_burst(s, i)) {
+                    continue;
+                }
             }
             bursts++;
+            more = true;
+            s->rr_next = (i + 1) % s->src_count;
         }
     }
     for (uint32_t j = 0; j < s->dst_count; j++) {
@@ -1356,6 +1541,8 @@ static void pdma_rt_enable_write(TIK3PdmaState *s, TIK3PdmaThread *t,
         if (dst) {
             pdma_drop_held(s, t, thread);
             t->tdown_pending = false;
+        } else {
+            t->y_left = 0;      /* the event in service ends */
         }
     }
     if (dst && (val & TI_K3_PDMA_RT_ENABLE_ENABLE) &&
@@ -1398,6 +1585,8 @@ static void pdma_rt_enable_write(TIK3PdmaState *s, TIK3PdmaThread *t,
      */
     t->tdown_pending = false;
     t->hold_len = 0;
+    t->n_marks = 0;
+    t->y_left = 0;
     t->z_count = 0;
     t->rt_enable &= ~TI_K3_PDMA_RT_ENABLE_ENABLE;
 }
@@ -1463,14 +1652,24 @@ static uint32_t pdma_debug2_read(TIK3PdmaState *s, TIK3PdmaThread *t,
      * STATE 23:20, EVENTCNT 19:16.
      * HW-VERIFY(dma): a source thread's DEBUG_2 INEVENT reads 1 while data the PDMA read from the peripheral waits for the rchan (no TR descriptor), BUFFER is the Rx buffer (0/1) of the oldest counted MCAN event not yet served (0 with none), and STATE reads 0; TI: Table 10-172 INEVENT "in the middle of processing a FIFO event", BUFFER "the current RX buffer (0/1) for the current MCAN receive operation", STATE "specific to the current implementation" (no codes given); check: MCU_MCAN0 filter SFEC 7 ID 6 to Rx Buffer 1 (code 3), MCU_PDMA0 Rx thread 0x7104 enabled and paused, receive one ID 6 frame: word 0x403 bit 26 (model: 1); UART0 thread 0x4700 X 0 Y 4 with an empty free queue, 8 bytes looped in and one request: word 0x403 bit 31 (model: 1)
      */
-    if (t->hold_len) {
+    if (t->hold_len || t->y_left) {
         v |= 1U << 31;
     }
     if (t->tdown_pending) {
         v |= 1U << 30;
     }
-    if (t->global_en && !t->hold_len) {
-        v |= (1U << 28) | (1U << 27);
+    /*
+     * SPACE: "a non-zero amount of internal FIFO space"; XSPACE: "enough
+     * ... to start servicing a peripheral DMA event" (pdma_rx_xspace(); an
+     * MCAN mode channel, or no static TR yet: an empty FIFO)
+     */
+    if (t->global_en && pdma_rx_fill(t) < PDMA_CHAN_FIFO) {
+        v |= 1U << 28;
+    }
+    if (t->global_en &&
+        (pdma_is_mcan(s, thread) || !es || !(t->static_tr & 0xfff) ?
+         !pdma_rx_fill(t) : pdma_rx_xspace(t, es, t->static_tr & 0xfff))) {
+        v |= 1U << 27;
     }
     if (en && pdma_is_mcan(s, thread) && t->evcnt) {
         v |= (t->mcan_bufs & 1U) << 26;
@@ -1541,7 +1740,9 @@ static bool ti_k3_pdma_cfg(void *opaque, uint32_t thread, uint32_t addr,
                    ((t->z_count & 0xffff) << 16) |
                    (t->z_count ? PDMA_MCAN_HDR : 0);
         } else if (!write) {
-            *val = dst ? t->y_left & 0xffff : (t->z_count & 0xffff) << 16;
+            /* Y: the elements of the event in service left (both ways) */
+            *val = (t->y_left & 0xffff) |
+                   (dst ? 0 : (t->z_count & 0xffff) << 16);
         }
         return true;
     case TI_K3_PDMA_DEBUG_2:
@@ -1656,6 +1857,17 @@ static bool pdma_register(TIK3PdmaState *s, uint32_t first, uint32_t count)
     return true;
 }
 
+/* The emulation control input; on a resume the channels go on. */
+static void ti_k3_pdma_emususp(void *opaque, int n, int level)
+{
+    TIK3PdmaState *s = TI_K3_PDMA(opaque);
+
+    s->emususp = level != 0;
+    if (!s->emususp) {
+        qemu_bh_schedule(s->bh);
+    }
+}
+
 static void ti_k3_pdma_realize(DeviceState *dev, Error **errp)
 {
     TIK3PdmaState *s = TI_K3_PDMA(dev);
@@ -1698,6 +1910,7 @@ static void ti_k3_pdma_realize(DeviceState *dev, Error **errp)
     qdev_init_gpio_in_named(dev, ti_k3_pdma_req, "dma-req", s->src_count);
     qdev_init_gpio_in_named(dev, ti_k3_pdma_req_tx, "dma-req-tx",
                             s->dst_count);
+    qdev_init_gpio_in_named(dev, ti_k3_pdma_emususp, "emususp", 1);
 }
 
 static void ti_k3_pdma_reset_hold(Object *obj, ResetType type)
@@ -1726,6 +1939,7 @@ static void ti_k3_pdma_reset_hold(Object *obj, ResetType type)
         pdma_channel_reset(&s->src[i]);
         pdma_channel_reset(&s->dst[i]);
     }
+    s->rr_next = 0;
     /* PEER_THREAD_ID, PEER_CREDIT, ENABLE: 0h (Tables 10-160/164/188) */
     ti_k3_udmap_psil_reset_threads(s->udmap, s->src_first, s->src_count);
     ti_k3_udmap_psil_reset_threads(s->udmap, s->dst_first, s->dst_count);
@@ -1735,9 +1949,10 @@ static const VMStateDescription vmstate_ti_k3_pdma_thread = {
     .name = "ti-k3-pdma/thread",
     /*
      * 4: hold_eop; 5: the TX and packet data path, edge requests; 6: MCAN
-     * mode; 7: via (the pairing UDMAP); 8: mcan_ev_new; 9: hold_eol
+     * mode; 7: via (the pairing UDMAP); 8: mcan_ev_new; 9: hold_eol;
+     * 10: the source FIFO's boundaries (marks)
      */
-    .version_id = 9,
+    .version_id = 10,
     .minimum_version_id = 5,
     .fields = (const VMStateField[]) {
         VMSTATE_BOOL(paired, TIK3PdmaThread),
@@ -1767,6 +1982,11 @@ static const VMStateDescription vmstate_ti_k3_pdma_thread = {
         VMSTATE_UINT8_V(via, TIK3PdmaThread, 7),
         VMSTATE_UINT8_V(mcan_ev_new, TIK3PdmaThread, 8),
         VMSTATE_BOOL_V(hold_eol, TIK3PdmaThread, 9),
+        VMSTATE_UINT8_V(n_marks, TIK3PdmaThread, 10),
+        VMSTATE_UINT32_ARRAY_V(mark_end, TIK3PdmaThread,
+                               TI_K3_PDMA_MAX_MARKS, 10),
+        VMSTATE_UINT8_ARRAY_V(mark_flags, TIK3PdmaThread,
+                              TI_K3_PDMA_MAX_MARKS, 10),
         VMSTATE_END_OF_LIST()
     },
 };
@@ -1774,6 +1994,21 @@ static const VMStateDescription vmstate_ti_k3_pdma_thread = {
 static int ti_k3_pdma_post_load(void *opaque, int version_id)
 {
     TIK3PdmaState *s = opaque;
+
+    for (uint32_t i = 0; i < TI_K3_PDMA_MAX_THREADS; i++) {
+        TIK3PdmaThread *t = &s->src[i];
+
+        if (t->n_marks > TI_K3_PDMA_MAX_MARKS) {
+            return -EINVAL;
+        }
+        /* before version 10 a source thread's boundary was its hold_eop */
+        if (!t->n_marks && (t->hold_eop || t->hold_eol)) {
+            pdma_mark(t, t->hold_eop ? TI_K3_PDMA_MARK_EOP :
+                         TI_K3_PDMA_MARK_EOL);
+        }
+        t->hold_eop = false;
+        t->hold_eol = false;
+    }
 
     for (uint32_t j = 0; j < TI_K3_PDMA_MAX_THREADS; j++) {
         if (s->dst[j].mcan_ev_new) {
@@ -1784,14 +2019,33 @@ static int ti_k3_pdma_post_load(void *opaque, int version_id)
     return 0;
 }
 
+static bool ti_k3_pdma_emususp_needed(void *opaque)
+{
+    TIK3PdmaState *s = opaque;
+
+    return s->emususp;
+}
+
+static const VMStateDescription vmstate_ti_k3_pdma_emususp = {
+    .name = "ti-k3-pdma/emususp",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ti_k3_pdma_emususp_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(emususp, TIK3PdmaState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static const VMStateDescription vmstate_ti_k3_pdma = {
     .name = "ti-k3-pdma",
     /*
      * 3: 64 threads per direction, the thread registers; 4: hold_eop;
      * 5: the TX and packet data path, edge requests; 6: MCAN mode;
-     * 7: the thread's pairing UDMAP; 8: MCAN TX events not yet counted
+     * 7: the thread's pairing UDMAP; 8: MCAN TX events not yet counted;
+     * 9: the Rx arbitration's next source thread
      */
-    .version_id = 8,
+    .version_id = 9,
     .post_load = ti_k3_pdma_post_load,
     .minimum_version_id = 6,
     .fields = (const VMStateField[]) {
@@ -1799,8 +2053,13 @@ static const VMStateDescription vmstate_ti_k3_pdma = {
                              vmstate_ti_k3_pdma_thread, TIK3PdmaThread),
         VMSTATE_STRUCT_ARRAY(dst, TIK3PdmaState, TI_K3_PDMA_MAX_THREADS, 7,
                              vmstate_ti_k3_pdma_thread, TIK3PdmaThread),
+        VMSTATE_UINT32_V(rr_next, TIK3PdmaState, 9),
         VMSTATE_END_OF_LIST()
     },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_ti_k3_pdma_emususp,
+        NULL
+    }
 };
 
 static const Property ti_k3_pdma_properties[] = {

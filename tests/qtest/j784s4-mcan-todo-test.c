@@ -20,10 +20,40 @@
  * - /j784s4-mcan-todo/txp-other-node (row T15; TRM 12.4.4.3.8.1: the
  *   transmit pause lets other nodes send, even with lower-priority IDs):
  *   node 0 with CCCR.TXP has 100h and 101h requested; node 1 requests 7FFh
- *   when node 0's first frame ends: the looker-on gets 100h, 7FFh, 101h.
- *   Without TXP node 0's second frame starts at the end of the first and
- *   the order is 100h, 101h, 7FFh. (The model has no arbitration: a node
- *   holds back only its own next frame, hw/net/can/m_can.c "Limits".)
+ *   when node 0's first frame ends: the looker-on gets 100h, 7FFh, 101h,
+ *   and 101h waits for the end of 7FFh on the bus. Without TXP node 0's
+ *   second frame starts at the end of the first and the order is 100h,
+ *   101h, 7FFh, node 1's request waiting while 101h is on the bus.
+ * - /j784s4-mcan-todo/arbitration (TRM 12.4.4.3.8.2: requested buffers
+ *   compete externally with the other nodes' frames; 12.4.4.1, ISO
+ *   11898-1 arbitration): while node 2's frame is on the bus node 0
+ *   requests 300h, then node 1 200h; both wait, and at the frame's end 200h
+ *   wins and 300h follows at its end. A standard and an extended frame of
+ *   the same base ID requested in that order the other way round: the
+ *   standard frame goes first. Of one ID a data frame goes before a
+ *   remote frame (RTR dominant in the arbitration field), and a standard
+ *   remote frame still before an extended frame of its base ID (IDE).
+ * - /j784s4-mcan-todo/same-id-senders (ISO 11898-1 arbitration, bit
+ *   error and error flags; TRM 12.4.4.3.8.2): nodes 0 and 1 start the
+ *   same standard ID together at the end of node 2's frame. Equal frames:
+ *   one copy reaches node 2, both senders read TXBTO, TEC 0, and neither
+ *   stores the other's copy. Data 11h on node 0 and 12h on node 1: the
+ *   first differing bit is recessive on node 1, whose active error flag
+ *   destroys the frame: both read LEC 4 (Bit1Error) and TEC + 8 per try,
+ *   nothing reaches node 2; after 16 tries both are error passive (TEC
+ *   128), and on the 17th node 1's passive error flag lets node 0's frame
+ *   through (TEC 127, error active again; node 1 TEC 136), node 1's own
+ *   frame follows at its end (TEC 135).
+ * - /j784s4-mcan-todo/three-same-id-senders (ISO 11898-1 arbitration, bit
+ *   error and error flags; TRM 12.4.4.3.8.2): nodes 0, 1 and 2 start the
+ *   same standard ID together at the end of node 3's frame. Three equal
+ *   frames: one copy reaches node 3, all three read TXBTO and TEC 0.
+ *   Data 11h, 11h and 12h: node 2's active error flag destroys the frame,
+ *   all three read LEC 4 and TEC + 8 per try; after 16 tries all are error
+ *   passive, and on the 17th node 2 drops out with its passive flag while
+ *   nodes 0 and 1 complete their equal frames as one (TEC 127 each, node 2
+ *   TEC 136); node 2's own frame follows at its end (TEC 135). Node 3
+ *   gets 11h once and 12h; node 2 stores neither 11h copy.
  * - /j784s4-mcan-todo/ram-order (row X3; TRM 12.4.4.3.10.1: the Message RAM
  *   sections may be placed in any order): both nodes with the sections in
  *   the reverse of the usual order (Tx buffers first, then Tx event FIFO,
@@ -111,6 +141,7 @@ static uint64_t MRAM(int n)
 
 #define STD(id)     ((uint32_t)(id) << 18)
 #define XTD         (1u << 30)
+#define RTR         (1u << 29)
 #define EFC         (1u << 23)
 #define MM(n)       ((uint32_t)(n) << 24)
 #define DLC(n)      ((uint32_t)(n) << 16)
@@ -351,7 +382,9 @@ static void test_txp_other_node(void)
     g_assert_cmphex(rd(q, 0, TXBRP), ==, 2);
     g_assert_cmpuint(FILL(rd(q, 0, RXF0S)), ==, 1);
     g_assert_cmpuint(rxf0_id(q, 0, 0), ==, 0x7ff);
-    qtest_clock_step(q, PAUSE_NS);
+    qtest_clock_step(q, PAUSE_NS);                  /* 7FFh on the bus */
+    g_assert_cmphex(rd(q, 0, TXBTO), ==, 1);
+    qtest_clock_step(q, FRAME_4B_NS - PAUSE_NS);    /* 7FFh has ended */
     g_assert_cmphex(rd(q, 0, TXBTO), ==, 3);
     g_assert_cmpuint(FILL(rd(q, 2, RXF0S)), ==, 3);
     g_assert_cmpuint(rxf0_id(q, 2, 0), ==, 0x100);
@@ -367,11 +400,236 @@ static void test_txp_other_node(void)
     qtest_clock_step(q, FRAME_4B_NS);
     g_assert_cmphex(rd(q, 0, TXBTO), ==, 3);
     tx(q, 1, STD(0x7ff), DLC(4), 0);
+    g_assert_cmphex(rd(q, 1, TXBTO), ==, 0);        /* 101h on the bus */
+    g_assert_cmphex(rd(q, 1, TXBRP), ==, 1);
+    qtest_clock_step(q, FRAME_4B_NS);
     g_assert_cmphex(rd(q, 1, TXBTO), ==, 1);
     g_assert_cmpuint(FILL(rd(q, 2, RXF0S)), ==, 3);
     g_assert_cmpuint(rxf0_id(q, 2, 0), ==, 0x100);
     g_assert_cmpuint(rxf0_id(q, 2, 1), ==, 0x101);
     g_assert_cmpuint(rxf0_id(q, 2, 2), ==, 0x7ff);
+    qtest_quit(q);
+}
+
+static void test_arbitration(void)
+{
+    QTestState *q = three_nodes(0);
+
+    /* node 2's frame holds the bus; nodes 0 and 1 request meanwhile */
+    tx(q, 2, STD(0x050), DLC(4), 0);
+    g_assert_cmphex(rd(q, 2, TXBTO), ==, 1);
+    tx(q, 0, STD(0x300), DLC(4), 0);               /* requested first */
+    tx(q, 1, STD(0x200), DLC(4), 0);
+    g_assert_cmphex(rd(q, 0, TXBRP), ==, 1);        /* the bus is busy */
+    g_assert_cmphex(rd(q, 1, TXBRP), ==, 1);
+    g_assert_cmphex(rd(q, 0, TXBTO), ==, 0);
+    g_assert_cmphex(rd(q, 1, TXBTO), ==, 0);
+    qtest_clock_step(q, FRAME_4B_NS);               /* 050h ended: 200h wins */
+    g_assert_cmphex(rd(q, 1, TXBTO), ==, 1);
+    g_assert_cmphex(rd(q, 0, TXBRP), ==, 1);
+    g_assert_cmphex(rd(q, 0, TXBTO), ==, 0);
+    qtest_clock_step(q, FRAME_4B_NS + 1);           /* 200h ended: 300h */
+    g_assert_cmphex(rd(q, 0, TXBRP), ==, 0);
+    g_assert_cmphex(rd(q, 0, TXBTO), ==, 1);
+    g_assert_cmpuint(FILL(rd(q, 2, RXF0S)), ==, 2);
+    g_assert_cmpuint(rxf0_id(q, 2, 0), ==, 0x200);
+    g_assert_cmpuint(rxf0_id(q, 2, 1), ==, 0x300);
+    qtest_quit(q);
+
+    /* same base ID: standard (IDE dominant) before extended */
+    q = three_nodes(0);
+    tx(q, 2, STD(0x050), DLC(4), 0);
+    tx(q, 1, XTD | STD(0x200) | 0x15, DLC(4), 0);   /* requested first */
+    tx(q, 0, STD(0x200), DLC(4), 0);
+    g_assert_cmphex(rd(q, 0, TXBRP), ==, 1);
+    g_assert_cmphex(rd(q, 1, TXBRP), ==, 1);
+    qtest_clock_step(q, FRAME_4B_NS);
+    g_assert_cmphex(rd(q, 0, TXBTO), ==, 1);
+    g_assert_cmphex(rd(q, 1, TXBRP), ==, 1);
+    qtest_clock_step(q, FRAME_4B_NS + 1);
+    g_assert_cmphex(rd(q, 1, TXBRP), ==, 0);
+    g_assert_cmphex(rd(q, 1, TXBTO), ==, 1);
+    g_assert_cmpuint(FILL(rd(q, 2, RXF0S)), ==, 2);
+    g_assert_cmphex(ram(q, 2, RXF0_OFF), ==, STD(0x200));
+    g_assert_cmphex(ram(q, 2, RXF0_OFF + ELEM), ==, XTD | STD(0x200) | 0x15);
+    qtest_quit(q);
+
+    /* same ID: a data frame (RTR dominant) before a remote frame */
+    q = three_nodes(0);
+    tx(q, 2, STD(0x050), DLC(4), 0);
+    tx(q, 1, STD(0x200) | RTR, DLC(4), 0);         /* requested first */
+    tx(q, 0, STD(0x200), DLC(4), 0);
+    g_assert_cmphex(rd(q, 0, TXBRP), ==, 1);
+    g_assert_cmphex(rd(q, 1, TXBRP), ==, 1);
+    qtest_clock_step(q, FRAME_4B_NS);
+    g_assert_cmphex(rd(q, 0, TXBTO), ==, 1);
+    g_assert_cmphex(rd(q, 1, TXBRP), ==, 1);
+    g_assert_cmphex(rd(q, 1, TXBTO), ==, 0);
+    qtest_clock_step(q, FRAME_4B_NS + 1);
+    g_assert_cmphex(rd(q, 1, TXBRP), ==, 0);
+    g_assert_cmphex(rd(q, 1, TXBTO), ==, 1);
+    g_assert_cmpuint(FILL(rd(q, 2, RXF0S)), ==, 2);
+    g_assert_cmphex(ram(q, 2, RXF0_OFF), ==, STD(0x200));
+    g_assert_cmphex(ram(q, 2, RXF0_OFF + ELEM), ==, STD(0x200) | RTR);
+    qtest_quit(q);
+
+    /* a standard remote frame still before an extended one (IDE) */
+    q = three_nodes(0);
+    tx(q, 2, STD(0x050), DLC(4), 0);
+    tx(q, 1, XTD | STD(0x200), DLC(4), 0);          /* requested first */
+    tx(q, 0, STD(0x200) | RTR, DLC(4), 0);
+    qtest_clock_step(q, FRAME_4B_NS);
+    g_assert_cmphex(rd(q, 0, TXBTO), ==, 1);
+    g_assert_cmphex(rd(q, 1, TXBRP), ==, 1);
+    qtest_clock_step(q, FRAME_4B_NS + 1);
+    g_assert_cmphex(rd(q, 1, TXBTO), ==, 1);
+    g_assert_cmpuint(FILL(rd(q, 2, RXF0S)), ==, 2);
+    g_assert_cmphex(ram(q, 2, RXF0_OFF), ==, STD(0x200) | RTR);
+    g_assert_cmphex(ram(q, 2, RXF0_OFF + ELEM), ==, XTD | STD(0x200));
+    qtest_quit(q);
+}
+
+#define ECR     0x40
+#define PSR     0x44
+#define PSR_EP  (1u << 5)
+#define TEC(q, n)   (rd(q, n, ECR) & 0xff)
+
+static void test_same_id_senders(void)
+{
+    QTestState *q = three_nodes(0);
+
+    /* the same frame from two senders goes out once */
+    tx(q, 2, STD(0x050), DLC(4), 0);
+    tx(q, 0, STD(0x200), DLC(4), 0x11);
+    tx(q, 1, STD(0x200), DLC(4), 0x11);
+    qtest_clock_step(q, FRAME_4B_NS);
+    g_assert_cmphex(rd(q, 0, TXBTO), ==, 1);
+    g_assert_cmphex(rd(q, 1, TXBTO), ==, 1);
+    g_assert_cmphex(rd(q, 0, TXBRP), ==, 0);
+    g_assert_cmphex(rd(q, 1, TXBRP), ==, 0);
+    g_assert_cmpuint(TEC(q, 0), ==, 0);
+    g_assert_cmpuint(TEC(q, 1), ==, 0);
+    qtest_clock_step(q, FRAME_4B_NS);
+    g_assert_cmpuint(FILL(rd(q, 2, RXF0S)), ==, 1);
+    g_assert_cmpuint(rxf0_id(q, 2, 0), ==, 0x200);
+    g_assert_cmphex(ram(q, 2, RXF0_OFF + 8), ==, 0x11);
+    g_assert_cmpuint(FILL(rd(q, 0, RXF0S)), ==, 1);     /* 050h only */
+    g_assert_cmpuint(FILL(rd(q, 1, RXF0S)), ==, 1);
+    qtest_quit(q);
+
+    /* different data: bit errors until node 1 is error passive */
+    q = three_nodes(0);
+    tx(q, 2, STD(0x050), DLC(4), 0);
+    tx(q, 0, STD(0x200), DLC(4), 0x11);
+    tx(q, 1, STD(0x200), DLC(4), 0x12);
+    qtest_clock_step(q, FRAME_4B_NS);
+    g_assert_cmpuint(rd(q, 0, PSR) & 7, ==, 4);
+    g_assert_cmpuint(rd(q, 1, PSR) & 7, ==, 4);
+    for (int i = 1; i <= 16; i++) {
+        g_assert_cmpuint(TEC(q, 0), ==, 8 * i);
+        g_assert_cmpuint(TEC(q, 1), ==, 8 * i);
+        g_assert_cmphex(rd(q, 0, TXBRP), ==, 1);
+        g_assert_cmphex(rd(q, 1, TXBRP), ==, 1);
+        g_assert_cmpuint(FILL(rd(q, 2, RXF0S)), ==, 0);
+        if (i < 16) {
+            qtest_clock_step(q, FRAME_4B_NS);
+        }
+    }
+    g_assert_cmphex(rd(q, 0, PSR) & PSR_EP, ==, PSR_EP);
+    g_assert_cmphex(rd(q, 1, PSR) & PSR_EP, ==, PSR_EP);
+    qtest_clock_step(q, FRAME_4B_NS);           /* node 1's flag is passive */
+    g_assert_cmphex(rd(q, 0, TXBTO), ==, 1);
+    g_assert_cmpuint(TEC(q, 0), ==, 127);
+    g_assert_cmphex(rd(q, 0, PSR) & PSR_EP, ==, 0);
+    g_assert_cmphex(rd(q, 1, TXBRP), ==, 1);
+    g_assert_cmpuint(TEC(q, 1), ==, 136);
+    qtest_clock_step(q, FRAME_4B_NS);           /* node 0's frame ended */
+    g_assert_cmphex(rd(q, 1, TXBTO), ==, 1);
+    g_assert_cmpuint(TEC(q, 1), ==, 135);
+    g_assert_cmpuint(FILL(rd(q, 2, RXF0S)), ==, 2);
+    g_assert_cmphex(ram(q, 2, RXF0_OFF + 8), ==, 0x11);
+    g_assert_cmphex(ram(q, 2, RXF0_OFF + ELEM + 8), ==, 0x12);
+    g_assert_cmpuint(FILL(rd(q, 1, RXF0S)), ==, 1);     /* 050h only */
+    g_assert_cmpuint(FILL(rd(q, 0, RXF0S)), ==, 2);
+    qtest_quit(q);
+}
+
+/* nodes 0-3 running on the bus, bit-rate timing */
+static QTestState *four_nodes(void)
+{
+    QTestState *q = start("-machine mcan-main3-bus=canbus");
+
+    for (int n = 0; n < 4; n++) {
+        config(q, n, 0);
+    }
+    for (int n = 0; n < 4; n++) {
+        run(q, n, 0);
+    }
+    return q;
+}
+
+static void test_three_same_id_senders(void)
+{
+    QTestState *q = four_nodes();
+
+    /* the same frame from three senders goes out once */
+    tx(q, 3, STD(0x050), DLC(4), 0);
+    for (int n = 0; n < 3; n++) {
+        tx(q, n, STD(0x200), DLC(4), 0x11);
+    }
+    qtest_clock_step(q, FRAME_4B_NS);
+    for (int n = 0; n < 3; n++) {
+        g_assert_cmphex(rd(q, n, TXBTO), ==, 1);
+        g_assert_cmphex(rd(q, n, TXBRP), ==, 0);
+        g_assert_cmpuint(TEC(q, n), ==, 0);
+    }
+    qtest_clock_step(q, FRAME_4B_NS);
+    g_assert_cmpuint(FILL(rd(q, 3, RXF0S)), ==, 1);
+    g_assert_cmpuint(rxf0_id(q, 3, 0), ==, 0x200);
+    g_assert_cmphex(ram(q, 3, RXF0_OFF + 8), ==, 0x11);
+    for (int n = 0; n < 3; n++) {
+        g_assert_cmpuint(FILL(rd(q, n, RXF0S)), ==, 1);     /* 050h only */
+    }
+    qtest_quit(q);
+
+    /* 11h, 11h, 12h: bit errors until node 2 is error passive */
+    q = four_nodes();
+    tx(q, 3, STD(0x050), DLC(4), 0);
+    tx(q, 0, STD(0x200), DLC(4), 0x11);
+    tx(q, 1, STD(0x200), DLC(4), 0x11);
+    tx(q, 2, STD(0x200), DLC(4), 0x12);
+    qtest_clock_step(q, FRAME_4B_NS);
+    for (int i = 1; i <= 16; i++) {
+        for (int n = 0; n < 3; n++) {
+            g_assert_cmpuint(rd(q, n, PSR) & 7, ==, 4);
+            g_assert_cmpuint(TEC(q, n), ==, 8 * i);
+            g_assert_cmphex(rd(q, n, TXBRP), ==, 1);
+        }
+        g_assert_cmpuint(FILL(rd(q, 3, RXF0S)), ==, 0);
+        if (i < 16) {
+            qtest_clock_step(q, FRAME_4B_NS);
+        }
+    }
+    for (int n = 0; n < 3; n++) {
+        g_assert_cmphex(rd(q, n, PSR) & PSR_EP, ==, PSR_EP);
+    }
+    qtest_clock_step(q, FRAME_4B_NS);           /* node 2's flag is passive */
+    for (int n = 0; n < 2; n++) {
+        g_assert_cmphex(rd(q, n, TXBTO), ==, 1);
+        g_assert_cmpuint(TEC(q, n), ==, 127);
+        g_assert_cmphex(rd(q, n, PSR) & PSR_EP, ==, 0);
+    }
+    g_assert_cmphex(rd(q, 2, TXBRP), ==, 1);
+    g_assert_cmpuint(TEC(q, 2), ==, 136);
+    qtest_clock_step(q, FRAME_4B_NS);           /* the 11h frame ended */
+    g_assert_cmphex(rd(q, 2, TXBTO), ==, 1);
+    g_assert_cmpuint(TEC(q, 2), ==, 135);
+    g_assert_cmpuint(FILL(rd(q, 3, RXF0S)), ==, 2);
+    g_assert_cmphex(ram(q, 3, RXF0_OFF + 8), ==, 0x11);
+    g_assert_cmphex(ram(q, 3, RXF0_OFF + ELEM + 8), ==, 0x12);
+    g_assert_cmpuint(FILL(rd(q, 2, RXF0S)), ==, 1);     /* 050h only */
+    g_assert_cmpuint(FILL(rd(q, 0, RXF0S)), ==, 2);     /* 050h, 12h */
+    g_assert_cmpuint(FILL(rd(q, 1, RXF0S)), ==, 2);
     qtest_quit(q);
 }
 
@@ -454,6 +712,11 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-mcan-todo/rxbuf-63", test_rxbuf_63);
     qtest_add_func("/j784s4-mcan-todo/dual-same-id", test_dual_same_id);
     qtest_add_func("/j784s4-mcan-todo/txp-other-node", test_txp_other_node);
+    qtest_add_func("/j784s4-mcan-todo/arbitration", test_arbitration);
+    qtest_add_func("/j784s4-mcan-todo/same-id-senders",
+                   test_same_id_senders);
+    qtest_add_func("/j784s4-mcan-todo/three-same-id-senders",
+                   test_three_same_id_senders);
     qtest_add_func("/j784s4-mcan-todo/ram-order", test_ram_order);
     return g_test_run();
 }

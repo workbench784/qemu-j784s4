@@ -8,8 +8,7 @@
  * register workbook J784S4_Registers_Public_20250808 sheet 131 (I2C0,
  * the same for all ten instances): reset values,
  * access and the functions the TRM gives. Not modelled, logged under
- * "-d unimp" once per controller: 10-bit target and own addresses (QEMU's
- * I2C bus has none: NACKed, never matched), DMA requests and SCCB (both
+ * "-d unimp" once per controller: DMA requests and SCCB (both
  * "not supported" on this SoC, TRM 12.1.3.1.2 and 5.5.19), debug suspend
  * (FREE), and the clock activity in idle (SYSC.CLKACTIVITY: "local
  * power management of clock activity" not supported, 12.1.3.1.2).
@@ -26,13 +25,24 @@
  * Target mode (TRM 12.1.3.2.2.7/8, 12.1.3.3.6, 12.1.3.3.2.2): a
  * ti-k3-i2c-target device, plugged into another I2C bus with its
  * "controller" link to this controller, answers for it at OA, OA1-3
- * (7-bit; I2C_ACTOA shows which matched) and the general call (GC).
+ * (7-bit, or 10-bit with I2C_CON XOAn; I2C_ACTOA shows which matched) and
+ * the general call (GC).
  * Enabled without MST, the controller is a target receiver or
  * transmitter through its FIFOs: AAS from the address to the STOP or a
  * repeated START, RRDY/RDR, XRDY, ROVR and XUDF, BF and ARDY at the STOP.
  * It holds SCL (the bus controller waits) while its RX FIFO is full, its
  * TX FIFO is empty or SBLOCK blocks the clock for the active own address;
  * a ti-k3-i2c controller on that bus waits for the release.
+ *
+ * 10-bit addresses (TRM 12.1.3.2.2.4.1, Figure 12-10 (b); I2C_CON XSA and
+ * XOA0-3): QEMU's I2C bus carries 7-bit addresses, so the bytes go on it as
+ * they go on the wire: the first byte 11110XX + R/W is the bus address
+ * 0x78-0x7B, the second address byte of a write is the first byte the
+ * target receives. A ti-k3-i2c-target with a 10-bit own address answers the
+ * first byte and ACKs the second only if it holds its low 8 bits (else
+ * NACK); a read (11110XX1) is answered only in a repeated START after such
+ * a write (the I2C-bus specification's 10-bit read). One 10-bit target per
+ * XX on a bus (QEMU matches the first byte only).
  *
  * Arbitration (TRM 12.1.3.2.2.9, the AL branch of Figures 12-19 to 12-22):
  * the GPIO input "arbitration" is another controller transmitting on this
@@ -174,12 +184,24 @@
 #define SYSTEST_SCL_I       (1 << 3)
 #define SYSTEST_SCL_O       (1 << 2)
 #define SYSTEST_SDA_I       (1 << 1)
+#define SYSTEST_SCL_I_FUNC  (1 << 8)
+#define SYSTEST_SCL_O_FUNC  (1 << 7)
+#define SYSTEST_SDA_I_FUNC  (1 << 6)
+#define SYSTEST_SDA_O_FUNC  (1 << 5)
+/* input "line-held": n 0 SCL, n 1 SDA */
+#define LINE_HELD_SCL       (1 << 0)
+#define LINE_HELD_SDA       (1 << 1)
 #define SYSTEST_SDA_O       (1 << 0)
 
 enum { XFER_NONE, XFER_TX, XFER_RX };
 
 /* target access (tgt): receiver (the bus controller writes), transmitter */
-enum { TGT_NONE, TGT_RX, TGT_TX };
+enum { TGT_NONE, TGT_RX, TGT_TX, TGT_ADDR10 };
+
+/* the first byte of a 10-bit address on QEMU's 7-bit bus: 11110XX */
+#define ADDR10_BUS(a)       (0x78 | (((a) >> 8) & 3))
+/* cur_addr of a 10-bit access: bit 7 set, never a 7-bit address */
+#define ADDR10_KEY(a)       (0x80 | ADDR10_BUS(a))
 
 /* tgt_match: ACTOA bits 3:0 of the own addresses matched, or the GC */
 #define TGT_MATCH_GC        (1 << 4)
@@ -190,7 +212,6 @@ enum { STEP_NONE, STEP_ADDR, STEP_BYTE, STEP_STOP };
 /* the "logged once" flags */
 enum {
     LOGGED_TARGET   = 1 << 0,
-    LOGGED_XSA      = 1 << 1,
     LOGGED_DMA      = 1 << 2,
     LOGGED_SCCB     = 1 << 3,
     LOGGED_TMODE2   = 1 << 4,
@@ -200,7 +221,6 @@ enum {
     LOGGED_PM       = 1 << 8,
     LOGGED_TIMING   = 1 << 9,
     LOGGED_HS       = 1 << 11,
-    LOGGED_XOA      = 1 << 12,
     LOGGED_TGT_LOST = 1 << 13,
 };
 
@@ -327,7 +347,8 @@ static void k3_i2c_update_cond(TIK3I2CState *s)
             s->cond |= ST_ROVR;
         }
     }
-    if (s->tgt != TGT_NONE) {
+    if (s->tgt == TGT_RX || s->tgt == TGT_TX ||
+        (s->tgt == TGT_ADDR10 && s->tgt_ten)) {
         /*
          * HW-VERIFY(i2c): AAS is a level: 1 from the address match to the STOP (a repeated START to this target keeps it), and a write of 1 does not clear it; TI: Table 12-20 "Address recognized as target", workbook IRQSTATUS_RAW AAS R/W (GC beside it is R/W1C), silent on when it clears; check: address the controller as a target without STP, write IRQSTATUS 0x200, read IRQSTATUS_RAW, then send the STOP and read again.
          */
@@ -691,12 +712,35 @@ static void k3_i2c_addr_done(TIK3I2CState *s)
         }
         s->xfer = XFER_TX;
     } else if (s->con & CON_XSA) {
-        k3_i2c_log_once(s, LOGGED_XSA, LOG_UNIMP,
-                        "10-bit target address (I2C_CON XSA): QEMU's I2C "
-                        "bus has no 10-bit targets, so it is NACKed");
-        i2c_end_transfer(s->bus);
-        k3_i2c_nack(s);
-        return;
+        /*
+         * TRM 12.1.3.2.2.4.1, Figure 12-10 (b): 11110XX + R/W, then for a
+         * write the address's last 8 bits as the next byte; for a read
+         * the next byte is the target's data.
+         *
+         * HW-VERIFY(i2c): with XSA and TRX 0 the controller sends only the first byte 11110XX1 (no second address byte, no automatic write phase), so software reads with a 10-bit write of 0 bytes (STP 0) and a repeated START with TRX 0; TI: 12.1.3.2.2.4.1 "If the R/W_ bit is 1, the next byte contains data transmitted from the target to the controller", silent on how the controller reaches a target not yet addressed; check: CON XSA, TRX 0, STT|STP to a 10-bit target with no write before, scope SDA for one address byte and the NACK.
+         */
+        uint8_t key = ADDR10_KEY(s->sa);
+
+        if (key != s->cur_addr) {
+            i2c_end_transfer(s->bus);
+        }
+        s->cur_addr = key;
+        if (i2c_start_transfer(s->bus, ADDR10_BUS(s->sa), rd) != 0) {
+            trace_ti_k3_i2c_addr_nack(k3_i2c_name(s), key, rd);
+            k3_i2c_nack(s);
+            return;
+        }
+        if (!rd) {
+            if (k3_i2c_arb_check(s, s->sa & 0xff)) {
+                return;
+            }
+            if (i2c_send(s->bus, s->sa & 0xff) != 0) {
+                trace_ti_k3_i2c_addr_nack(k3_i2c_name(s), key, rd);
+                k3_i2c_nack(s);
+                return;
+            }
+        }
+        s->xfer = rd ? XFER_RX : XFER_TX;
     } else {
         /*
          * QEMU's i2c_start_transfer() on an open transfer restarts the
@@ -853,6 +897,10 @@ static int64_t k3_i2c_step_ns(TIK3I2CState *s, int step)
         if ((s->con & CON_STB) && !s->in_hs) {
             stb = 10 * k3_i2c_bit_ns(s, false);
         }
+        /* a 10-bit write: the second address byte and its ACK */
+        if ((s->con & CON_XSA) && (s->con & CON_TRX) && !s->loopback) {
+            stb += 9 * k3_i2c_bit_ns(s, s->in_hs);
+        }
         if (hs && !s->in_hs) {
             return stb + 10 * k3_i2c_bit_ns(s, false) +
                    10 * k3_i2c_bit_ns(s, true);
@@ -933,6 +981,8 @@ static void k3_i2c_tgt_end(TIK3I2CState *s, bool stop)
     s->tgt = TGT_NONE;
     s->actoa = 0;
     s->tgt_block = false;
+    s->tgt_cand10 = 0;
+    s->tgt_ten = false;
     if (was && stop) {
         s->events |= ST_BF | ST_ARDY;
     }
@@ -955,6 +1005,7 @@ static uint8_t k3_i2c_tgt_match(TIK3I2CState *s, uint8_t addr, bool bcast)
 {
     uint8_t m = 0;
 
+    s->tgt_match10 = 0;
     if (!(s->con & CON_EN) || (s->con & CON_MST) || s->bb ||
         s->pend_start) {
         return 0;
@@ -964,10 +1015,10 @@ static uint8_t k3_i2c_tgt_match(TIK3I2CState *s, uint8_t addr, bool bcast)
     }
     for (int i = 0; i < 4; i++) {
         if (s->con & (CON_XOA0 >> i)) {
-            k3_i2c_log_once(s, LOGGED_XOA, LOG_UNIMP,
-                            "10-bit own address (I2C_CON XOA0-3): QEMU's "
-                            "I2C bus has no 10-bit addresses, never "
-                            "matched");
+            /* 10-bit: the first byte 11110XX; the second byte decides */
+            if (ADDR10_BUS(s->oa[i]) == addr) {
+                s->tgt_match10 |= 1 << i;
+            }
             continue;
         }
         if (addr && (s->oa[i] & 0x7f) == addr) {
@@ -989,7 +1040,7 @@ static bool k3_i2c_target_match(I2CSlave *candidate, uint8_t address,
         k3_i2c_update(s);
     }
     s->tgt_match = k3_i2c_tgt_match(s, address, broadcast);
-    if (!s->tgt_match) {
+    if (!s->tgt_match && !s->tgt_match10) {
         return false;
     }
     node = g_new(I2CNode, 1);
@@ -1007,8 +1058,23 @@ static int k3_i2c_target_event(I2CSlave *i2c, enum i2c_event event)
     case I2C_START_RECV:
         if (s->tgt == TGT_NONE) {
             /* the address phase: AAS (and GC), ACTOA, SBLOCK */
-            if (!(s->con & CON_EN) || !s->tgt_match) {
+            if (!(s->con & CON_EN) || (!s->tgt_match && !s->tgt_match10)) {
                 return 1;
+            }
+            if (!s->tgt_match) {
+                /*
+                 * The first byte of a 10-bit address (TRM 12.1.3.2.2.4.1):
+                 * a write waits for the second address byte.
+                 *
+                 * HW-VERIFY(i2c): a 10-bit own address answers 11110XX1 (read) only in a repeated START after it was addressed by a 10-bit write; after a STOP the read is NACKed; TI: 12.1.3.2.2.4.1 "If the R/W_ bit is 1, the next byte contains data transmitted from the target", silent on the target's state (the I2C-bus specification's 10-bit read is write, Sr, read); check: CON XOA0, OA 0x2A5, from another controller CON XSA TRX 0 STT|STP to SA 0x2A5 with no write before: NACK, and AAS stays 0 on the target.
+                 */
+                if (event == I2C_START_RECV) {
+                    return 1;
+                }
+                s->tgt_cand10 = s->tgt_match10;
+                s->tgt = TGT_ADDR10;
+                k3_i2c_update(s);
+                return 0;
             }
             if (s->tgt_match & TGT_MATCH_GC) {
                 if (event == I2C_START_RECV) {
@@ -1021,6 +1087,13 @@ static int k3_i2c_target_event(I2CSlave *i2c, enum i2c_event event)
              * HW-VERIFY(i2c): SBLOCK OAn_EN holds SCL low after the address phase of an access at own address n, until the host writes OAn_EN 0; the general call is not blocked; TI: 12.1.3.3.2.2 "blocking of the I2C clock after the target addressing phase ... release ... by deasserting the corresponding bit in the I2C_SBLOCK register"; check: SBLOCK 1, write 2 bytes to OA from another controller, read its BUFSTAT and the target's RXSTAT, then write SBLOCK 0.
              */
             s->tgt_block = (s->sblock & s->actoa) != 0;
+        }
+        if (s->tgt_ten && event == I2C_START_SEND) {
+            /* Sr + 11110XX0: the second address byte follows again */
+            s->tgt_cand10 = s->actoa;
+            s->tgt = TGT_ADDR10;
+            k3_i2c_update(s);
+            return 0;
         }
         /* a repeated START keeps AAS and ACTOA; R/W sets the direction */
         s->tgt = event == I2C_START_RECV ? TGT_TX : TGT_RX;
@@ -1038,6 +1111,41 @@ static int k3_i2c_target_event(I2CSlave *i2c, enum i2c_event event)
 }
 
 /*
+ * The second byte of a 10-bit address (TRM 12.1.3.2.2.4.1, Figure 12-10
+ * (b)): the own addresses whose first byte matched and whose OAn[7:0] are
+ * this byte are addressed (AAS, ACTOA, SBLOCK), the target is a receiver;
+ * else it NACKs and is not addressed.
+ */
+static int k3_i2c_tgt_addr10(TIK3I2CState *s, uint8_t data)
+{
+    uint8_t m = 0;
+
+    for (int i = 0; i < 4; i++) {
+        if ((s->tgt_cand10 & (1 << i)) && (s->oa[i] & 0xff) == data) {
+            m |= 1 << i;
+        }
+    }
+    s->tgt_cand10 = 0;
+    if (!m) {
+        /* the bus controller is in its i2c_send(): no kick needed */
+        s->tgt = TGT_NONE;
+        s->actoa = 0;
+        s->tgt_ten = false;
+        s->tgt_block = false;
+        k3_i2c_update(s);
+        return 1;
+    }
+    if (!s->tgt_ten) {
+        s->actoa = m;
+        s->tgt_block = (s->sblock & s->actoa) != 0;
+    }
+    s->tgt_ten = true;
+    s->tgt = TGT_RX;
+    k3_i2c_update(s);
+    return 0;
+}
+
+/*
  * A byte from the bus controller. A ti-k3-i2c controller waits while the
  * RX FIFO is full (k3_i2c_scl_held()); another one does not: the byte is
  * NACKed, logged.
@@ -1046,6 +1154,9 @@ static int k3_i2c_target_send(I2CSlave *i2c, uint8_t data)
 {
     TIK3I2CState *s = TI_K3_I2C_TARGET(i2c)->ctrl;
 
+    if (s->tgt == TGT_ADDR10) {
+        return k3_i2c_tgt_addr10(s, data);
+    }
     if (s->tgt != TGT_RX) {
         return 1;
     }
@@ -1237,10 +1348,19 @@ static uint16_t k3_i2c_read_systest(TIK3I2CState *s)
          *
          * HW-VERIFY(i2c): in TMODE 3 SCL_I/SDA_I and the four *_FUNC bits read the level driven by SCL_O/SDA_O; TI: Table 12-21 "the SCL and SDA are controlled with the I2C_SYSTEST[3-0] bits", workbook SCL_I/SDA_I "line sense input value", *_FUNC "[functional mode]"; whether the *_FUNC bits follow in test mode is not said; check: on a free bus toggle SCL_O and SDA_O in TMODE 3 and read SYSTEST.
          */
-        bool scl = v & SYSTEST_SCL_O, sda = v & SYSTEST_SDA_O;
+        bool scl_o = v & SYSTEST_SCL_O, sda_o = v & SYSTEST_SDA_O;
+        bool scl = scl_o && !(s->line_held & LINE_HELD_SCL);
+        bool sda = sda_o && !(s->line_held & LINE_HELD_SDA);
 
-        v |= (scl ? SYSTEST_SCL_I | (3 << 7) : 0) |
-             (sda ? SYSTEST_SDA_I | (3 << 5) : 0);
+        /*
+         * A device holding a line low (input "line-held") wins over
+         * SCL_O/SDA_O on the wired-AND line (TRM 12.1.3.2.2.10): the
+         * sense bits read 0, the output bits what this controller drives.
+         */
+        v |= (scl ? SYSTEST_SCL_I | SYSTEST_SCL_I_FUNC : 0) |
+             (scl_o ? SYSTEST_SCL_O_FUNC : 0) |
+             (sda ? SYSTEST_SDA_I | SYSTEST_SDA_I_FUNC : 0) |
+             (sda_o ? SYSTEST_SDA_O_FUNC : 0);
     } else if ((v & SYSTEST_ST_EN) && ((v >> 12) & 3) == 2 && s->timing) {
         /*
          * Test of the SCL line (TRM Table 12-21): "driven with a
@@ -1265,6 +1385,12 @@ static uint16_t k3_i2c_read_systest(TIK3I2CState *s)
          * HW-VERIFY(i2c): while this controller holds the bus the four *_FUNC bits read 0 (the lines toggle on hardware); TI: workbook "SCL/SDA line input/output value [functional mode]", no more; TI Linux omap_i2c_wait_for_bb_valid() takes SCL_I_FUNC and SDA_I_FUNC both 1 as a free bus; check: read SYSTEST in a loop during a long transfer.
          */
         v |= SYSTEST_RESET;
+        if (s->line_held & LINE_HELD_SCL) {
+            v &= ~SYSTEST_SCL_I_FUNC;
+        }
+        if (s->line_held & LINE_HELD_SDA) {
+            v &= ~SYSTEST_SDA_I_FUNC;
+        }
     }
     return v;
 }
@@ -1504,6 +1630,9 @@ static void k3_i2c_reg_write(TIK3I2CState *s, hwaddr reg, uint16_t v,
         if (!(wmask & 0xff)) {
             return;                             /* bits 15:8 reserved */
         }
+        /*
+         * HW-VERIFY(i2c): a DATA write beyond what the access still needs (past DCOUNT) into a TX FIFO with room is stored and raises nothing; AERR only for a write to a full TX FIFO; TI: 12.1.3.3.7.3: draining keeps the host from making more FIFO accesses than the transfer needs, "otherwise" an access error, against 12.1.3.4.1.1.1.6 and the workbook's AERR: a write to a full TX FIFO; check: a 2-byte write with STP, after ARDY a third DATA write, read IRQSTATUS_RAW bit 7 and BUFSTAT.
+         */
         if (fifo8_is_full(&s->tx)) {
             s->events |= ST_AERR;               /* write to a full FIFO */
         } else {
@@ -1689,6 +1818,27 @@ static void k3_i2c_arb_in(void *opaque, int n, int level)
     k3_i2c_update(s);
 }
 
+/*
+ * Input "line-held" (n 0: SCL, n 1: SDA): 1 while a device on the bus
+ * holds that line low, the stuck bus of TRM 12.1.3.2.2.10's note. The
+ * software's bus clear (nine SCL pulses through SYSTEST TMODE 3, then
+ * reading SDA back) sees it in SYSTEST; the device releases the line by
+ * the input falling.
+ *
+ * HW-VERIFY(i2c): a held line is shown only in the SYSTEST sense bits (SCL_I/SDA_I in TMODE 3, SCL_I_FUNC/SDA_I_FUNC in functional mode on an idle bus); BB, BF and a transfer started on a held bus are not changed; TI: 12.1.3.2.2.10 note gives the nine clock pulses and the hardware reset, silent on the controller's status while a line is stuck; check: hold SDA low with a resistor to ground, read SYSTEST and IRQSTATUS_RAW, then start a transfer.
+ */
+static void k3_i2c_line_held_in(void *opaque, int n, int level)
+{
+    TIK3I2CState *s = opaque;
+    uint8_t bit = n ? LINE_HELD_SDA : LINE_HELD_SCL;
+
+    if (level) {
+        s->line_held |= bit;
+    } else {
+        s->line_held &= ~bit;
+    }
+}
+
 static void k3_i2c_init(Object *obj)
 {
     TIK3I2CState *s = TI_K3_I2C(obj);
@@ -1705,6 +1855,8 @@ static void k3_i2c_init(Object *obj)
                              "clkstop-wakeup", 1);
     s->bus = i2c_init_bus(DEVICE(obj), NULL);
     qdev_init_gpio_in_named(DEVICE(obj), k3_i2c_arb_in, "arbitration", 1);
+    qdev_init_gpio_in_named(DEVICE(obj), k3_i2c_line_held_in, "line-held",
+                            2);
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, k3_i2c_timer, s);
     s->trace_irq = -1;
 }
@@ -1767,7 +1919,7 @@ static int k3_i2c_post_load(void *opaque, int version_id)
 {
     TIK3I2CState *s = opaque;
 
-    if (s->xfer > XFER_RX || s->step > STEP_STOP || s->tgt > TGT_TX ||
+    if (s->xfer > XFER_RX || s->step > STEP_STOP || s->tgt > TGT_ADDR10 ||
         (s->step != STEP_NONE) != timer_pending(s->timer)) {
         return -EINVAL;
     }
@@ -1777,7 +1929,7 @@ static int k3_i2c_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_k3_i2c = {
     .name = TYPE_TI_K3_I2C,
-    .version_id = 5,    /* 5: the clock stop request and acknowledge */
+    .version_id = 7,    /* 7: the held lines */
     .minimum_version_id = 3,
     .post_load = k3_i2c_post_load,
     .fields = (const VMStateField[]) {
@@ -1817,6 +1969,9 @@ static const VMStateDescription vmstate_k3_i2c = {
         VMSTATE_BOOL_V(arb_in, TIK3I2CState, 4),
         VMSTATE_BOOL_V(cs_req, TIK3I2CState, 5),
         VMSTATE_BOOL_V(cs_ack, TIK3I2CState, 5),
+        VMSTATE_UINT8_V(tgt_cand10, TIK3I2CState, 6),
+        VMSTATE_BOOL_V(tgt_ten, TIK3I2CState, 6),
+        VMSTATE_UINT8_V(line_held, TIK3I2CState, 7),
         VMSTATE_END_OF_LIST()
     },
 };

@@ -43,11 +43,13 @@ struct TIJ784S4ModssIsc {
 /*
  * Rewrite @a (Priv-ID, secure, privilege) of an access by the master with
  * TI Route ID @routeid to @addr as the endpoint of that master port does
- * (REGION_0 when enabled in address mode and holding @addr, else
- * DEF_CONTROL). False, @a untouched, for a Route ID that is none of the
- * five ports'. @s NULL: false.
+ * (REGION_0 when enabled in address mode and holding @addr, or enabled
+ * in channel mode with START_ADDRESS_L 11:0 equal to @chan, the access's
+ * channel number or -1 for none; else DEF_CONTROL). False, @a untouched,
+ * for a Route ID that is none of the five ports'. @s NULL: false.
  */
 bool ti_j784s4_modss_isc_apply(TIJ784S4ModssIsc *s, uint16_t routeid,
-                               uint64_t addr, TIK3CbassIscAttrs *a);
+                               uint64_t addr, int chan,
+                               TIK3CbassIscAttrs *a);
 
 #endif /* HW_MISC_TI_J784S4_MODSS_ISC_H */

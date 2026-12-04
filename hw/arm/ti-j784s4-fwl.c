@@ -179,6 +179,7 @@ typedef struct FwlMaster {
     bool qtest;                 /* qtest's own access */
     int a72_cluster;            /* -1: not an A72 */
     bool debug;                 /* a debug transaction (other-debug) */
+    uint16_t initiator;         /* TI_K3_INITIATOR_*: 0 none */
 } FwlMaster;
 
 static const TIDmscFwl *fwl_of(TIJ784S4Fwl *s, int f)
@@ -276,6 +277,16 @@ static void fwl_master(TIJ784S4Fwl *s, MemTxAttrs attrs, bool write,
         e->secure = m->secure;
         e->priv = m->priv;
     }
+    /*
+     * A master with no Route ID the firewalls tell apart (DRU0): the
+     * other master's Priv-ID, secure and privilege; checked on its own
+     * initiator firewall (fwl_check()).
+     * HW-VERIFY(bus): a DRU0 transfer carries one fixed Priv-ID, secure and privileged, the model's other-privid (TIFS's 202 by default); TI: the appendix ISC and Priv ID sheet (003-isc-and-priv-id) has no DRU row and the Route ID sheet (008-route-id) no DRU Route ID, the initiator firewall sheet (004) gives firewall 284 (3 regions, DRU_0_MSMC, every address); whether a DRU transfer carries its submitter's Priv-ID or a fixed one is not said; check: on the EVM enable 284 region 0 over every address with one slot for a Priv-ID other than the submitter's, run a DRU0 TR copy, read HEADER0/1 and DATA2 of COMPUTE_CLUSTERHP0 DRU0_FW GLB (0x45BC7000)
+     */
+    m->initiator = 0;
+    if (ti_k3_initiator_get(attrs, &m->initiator)) {
+        m->qtest = false;
+    }
 }
 
 /* qtest as the host of qtest-host-fwls (see the head of this file) */
@@ -308,6 +319,8 @@ static bool path_taken(const TIJ784S4FwlCover *c, const FwlMaster *m)
         return m->a72_cluster == 0;
     case TI_J784S4_FWL_PATH_A72SS1:
         return m->a72_cluster == 1;
+    case TI_J784S4_FWL_PATH_DRU0:
+        return m->initiator == TI_K3_INITIATOR_DRU0;
     default:
         return true;
     }
@@ -528,7 +541,7 @@ static MemTxResult fwl_check(TIJ784S4Fwl *s, hwaddr a, unsigned size,
     fwl_master(s, attrs, write, &m, &e, NULL);
     as_host = m.other && !s->check_other && m.qtest &&
               s->host_fwls && s->host_fwls->len;
-    if (m.other && !s->check_other && !as_host) {
+    if (m.other && !s->check_other && !as_host && !m.initiator) {
         return MEMTX_OK;
     }
     if (as_host) {
@@ -551,7 +564,10 @@ static MemTxResult fwl_check(TIJ784S4Fwl *s, hwaddr a, unsigned size,
         int f = s->cover_fwl[j], code;
 
         if (f < 0 || a > c->hi || !path_taken(c, &m) ||
-            (as_host && !fwl_host_checked(s, c->id))) {
+            (as_host && !fwl_host_checked(s, c->id)) ||
+            /* a tagged master unchecked elsewhere: its own firewall only */
+            (m.initiator && !s->check_other &&
+             c->path == TI_J784S4_FWL_PATH_ALL)) {
             continue;
         }
         if (as_host && !counted) {
@@ -933,6 +949,23 @@ MemTxResult ti_j784s4_fwl_access(void *opaque, hwaddr a, unsigned size,
         return MEMTX_OK;
     }
     return fwl_check(s, a, size, write, attrs);
+}
+
+bool ti_j784s4_fwl_creds(void *opaque, MemTxAttrs attrs, bool write,
+                         hwaddr a, TIK3CbassIscAttrs *c)
+{
+    TIJ784S4Fwl *s = opaque;
+    TIK3CbassErrInfo e = { .addr = a, .write = write };
+    FwlMaster m;
+
+    fwl_master(s, attrs, write, &m, &e, NULL);
+    if (m.other && !s->check_other) {
+        return false;
+    }
+    c->privid = m.privid;
+    c->secure = m.secure;
+    c->priv = m.priv;
+    return true;
 }
 
 void ti_j784s4_fwl_set_bypass(TIJ784S4Fwl *s, bool bypass)

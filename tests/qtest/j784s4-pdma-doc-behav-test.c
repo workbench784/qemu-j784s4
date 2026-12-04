@@ -423,10 +423,10 @@ static int uart_drain(QTestState *qts, uint64_t u, uint8_t *b, int max)
  * 0 and 1 (threads 0x4600 / 0x4601, McSPI0 RX0 / RX1, Table 10-218),
  * X 3 Y 2 (8 bytes a request), paired with rchans 5 and 6; rchan 5 has no
  * TR descriptor, rchan 6 has one of 16 bytes. Two requests on each: the
- * thread of rchan 6 moves both, the thread of rchan 5 reads one burst and
- * keeps it (BYTE_COUNT 8, nothing in rchan 5) and its second request
- * waits (EVENTCNT 1) without holding the other back. A descriptor for
- * rchan 5: the kept burst, then the waiting request.
+ * thread of rchan 6 moves both, the thread of rchan 5 reads both bursts
+ * into its 128-byte source FIFO (TRM 10.3.1.1.1) and keeps them
+ * (BYTE_COUNT 16, nothing in rchan 5, EVENTCNT 0) without holding the
+ * other back. A descriptor for rchan 5: the kept bursts.
  */
 static void test_rx_arbitration(void)
 {
@@ -443,9 +443,9 @@ static void test_rx_arbitration(void)
     g_assert_cmpuint(ring_occ(qts, RXQ2), ==, 1);
     g_assert_cmphex(ring_pop(qts, RXQ2), ==, DESC(1));
     g_assert_cmpuint(qtest_readl(qts, RCHANRT(5) + RT_BCNT), ==, 0);
-    g_assert_cmpuint(qtest_readl(qts, RCHANRT(5) + RT_PEER4), ==, 8);
+    g_assert_cmpuint(qtest_readl(qts, RCHANRT(5) + RT_PEER4), ==, 16);
     g_assert_cmpuint(EVENTCNT(qtest_readl(qts, RCHANRT(5) + RT_PEER3)), ==,
-                     1);
+                     0);
 
     rx_give(qts, FDQ, RXQ, DESC(0), BUF, 16);
     qtest_clock_step(qts, 100000);

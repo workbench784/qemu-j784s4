@@ -11,7 +11,9 @@
  * PI_CS_MAP, PI_PWRUP_SREFRESH_EXIT, PI_NO_MRW_INIT, DFIBUS_BOOT_FREQ) and
  * FSP_OP/WR_CURRENT after the init. The automatic MR4 temperature check
  * (MRR_TEMPCHK_NORM_THRESHOLD_Fn, AUTO_TEMPCHK_VAL_0/1, INT_STATUS_0 bit 28)
- * as TI's Linux driver drivers/memory/k3-ddr.c uses it.
+ * as TI's Linux driver drivers/memory/k3-ddr.c uses it. MRW_STATUS
+ * (READ_MODEREG 7:0) bit 0 for a write to a chip select the controller
+ * lacks.
  *
  * TI: register workbook sheet 79 (DDRSS0, the same for DDRSS0-3: CTL_19-21,
  * CTL_88, CTL_159-164, CTL_175-192, CTL_278, CTL_293-296, PI_14, PI_134,
@@ -43,6 +45,10 @@
 #define MRW_ONE             (1u << 23)
 #define READ_MODEREG        C(160)
 #define MRR_DATA            C(161)
+#define MRW_PROG_ERR        (1u << 0)   /* MRW_STATUS, READ_MODEREG 7:0 */
+#define SS(n)               (0x02980000ULL + (n) * 0x20000)
+#define PERF_CNT_SEL        0x100
+#define PERF_CNT1           0x104
 #define DFS_FRC_REG         C(164)      /* MRW_DFS_UPDATE_FRC 1:0 */
 #define MR23_REG            C(190)
 #define PHY_MRW_REG         C(191)      /* FSP_PHY_UPDATE_MRW 24 */
@@ -203,8 +209,9 @@ static uint8_t mrr(QTestState *qts, int n, unsigned cs, unsigned mr)
     wr(qts, n, READ_MODEREG, 1u << 24 | cs << 16 | mr << 8);
     g_assert_cmphex(rd(qts, n, INT_STATUS_0) & MR_READ_DONE, ==,
                     MR_READ_DONE);
-    /* the trigger reads back 0 */
-    g_assert_cmphex(rd(qts, n, READ_MODEREG), ==, cs << 16 | mr << 8);
+    /* the trigger reads back 0 (7:0: MRW_STATUS) */
+    g_assert_cmphex(rd(qts, n, READ_MODEREG) & ~0xffu, ==,
+                    cs << 16 | mr << 8);
     v = rd(qts, n, MRR_DATA);
     g_assert_cmphex(v >> 8, ==, cs);
     return v & 0xff;
@@ -279,6 +286,7 @@ static void test_access(void)
 static void test_init(void)
 {
     QTestState *qts = start();
+    uint32_t perf;
 
     for (int n = 0; n < NDDR; n++) {
         config(qts, n);
@@ -308,9 +316,24 @@ static void test_init(void)
         g_assert_cmphex(mrr(qts, n, 0, 16), ==, 0x61);
         mrw_one(qts, n, 0, 5, 0x77);
         g_assert_cmphex(mrr(qts, n, 0, 5), ==, 0);
+        /*
+         * chip select 2 (no such chip): MRW_STATUS bit 0, the programming
+         * error, no Mode Register Write command counted (PERF_CNT_SEL 7h);
+         * the next write that reaches a chip clears it
+         */
+        qtest_writel(qts, SS(n) + PERF_CNT_SEL, 7);
+        perf = qtest_readl(qts, SS(n) + PERF_CNT1);
+        g_assert_cmphex(rd(qts, n, READ_MODEREG) & 0xff, ==, 0);
         mrw(qts, n, MRW_ONE | 2 << 8 | 1);
+        g_assert_cmphex(rd(qts, n, READ_MODEREG) & 0xff, ==, MRW_PROG_ERR);
+        g_assert_cmphex(qtest_readl(qts, SS(n) + PERF_CNT1), ==, perf);
         g_assert_cmphex(mrr(qts, n, 2, 1), ==, 0);
         g_assert_cmphex(mrr(qts, n, 1, 1), ==, val(1, 1, 1));
+        g_assert_cmphex(rd(qts, n, READ_MODEREG) & 0xff, ==, MRW_PROG_ERR);
+        mrw(qts, n, MRW_ALL | MRW_ONE | 2 << 8 | 16);  /* bit 24: 15:8 unused */
+        g_assert_cmphex(rd(qts, n, READ_MODEREG) & 0xff, ==, 0);
+        g_assert_cmphex(qtest_readl(qts, SS(n) + PERF_CNT1), ==, perf + 1);
+        g_assert_cmphex(mrr(qts, n, 0, 16), ==, 0x77);  /* MRSINGLE_DATA_0 */
     }
     qtest_quit(qts);
 }

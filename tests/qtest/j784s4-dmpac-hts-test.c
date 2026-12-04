@@ -925,6 +925,91 @@ static void test_bw_limiter(void)
     qtest_quit(qts);
 }
 
+/*
+ * The HTS runs the SDE: a frame of a pipeline holding HWA1 gives the SDE
+ * its init at the start and one task start per task at the end, through
+ * the DMPAC top block's enables; the SDE's block and frame done reach
+ * DMPAC0_INTD_0 inputs 16 and 17
+ */
+#define TOP_ENABLE      0x0f400018ULL
+#define SDE_CTRL        0x0f500004ULL
+#define SDE_STATUS      0x0f500008ULL
+#define SDE_IMGRES      0x0f50000cULL
+#define SDE_SDEEN       0x2u
+#define SDE_IDLE        0x400u
+#define SDE_RUN         0x151u
+#define SDE_BLK_DONE    BIT(16)
+#define SDE_FRAME_DONE  BIT(17)
+
+static void sde_pipe(QTestState *qts, int pipe, uint32_t tasks)
+{
+    const Sch *h1 = find_sch(false, 1), *h7 = find_sch(false, 7);
+
+    head_of_pipe(qts, pipe, tasks);
+    qtest_writel(qts, prod_addr(h1, 0) + 4, BUF(1, 1, 4));
+    qtest_writel(qts, prod_addr(h1, 0), 1);
+    qtest_writel(qts, HTS + h1->base, SCH_CTL(pipe));
+    qtest_writel(qts, HTS + h7->base, SCH_CTL(pipe));
+}
+
+static void test_sde_engine(void)
+{
+    QTestState *qts = qtest_init(MACHINE_ARGS);
+
+    intd_on(qts);
+    qtest_writel(qts, INTD_ENABLE(0), SDE_BLK_DONE | SDE_FRAME_DONE);
+    qtest_writel(qts, TOP_ENABLE, 0x5);             /* DMPAC_EN, SDE_EN */
+    qtest_writel(qts, SDE_IMGRES, 0);               /* 128x64: 2 x 7 blocks */
+    qtest_writel(qts, SDE_CTRL, SDE_SDEEN);
+
+    /* 14 tasks cover the 14 blocks: the SDE's frame is done */
+    sde_pipe(qts, 1, 14);
+    g_assert_cmphex(qtest_readl(qts, SDE_STATUS), ==, SDE_IDLE);
+    qtest_writel(qts, PIPE(1), 1);
+    g_assert_cmphex(qtest_readl(qts, SDE_STATUS), ==, SDE_RUN);  /* init */
+    g_assert_cmphex(qtest_readl(qts, INTD_STATUS(0)), ==, 0);
+    qtest_clock_step(qts, FRAME_NS);
+    g_assert_cmphex(qtest_readl(qts, PIPE(1)), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, SDE_STATUS), ==, SDE_IDLE);
+    g_assert_cmphex(qtest_readl(qts, INTD_STATUS(0)), ==,
+                    SDE_BLK_DONE | SDE_FRAME_DONE);
+    g_assert_cmphex(qtest_readl(qts, INTD_STATUS(1)), ==,
+                    BIT(1) | BIT(25) | BIT(26));     /* PIPE_DONE_1, TDONE */
+
+    /* 13 tasks: blocks done, the SDE's frame not */
+    qtest_writel(qts, INTD_CLR(0), 0xffffffff);
+    qtest_writel(qts, INTD_CLR(1), 0xffffffff);
+    head_of_pipe(qts, 1, 13);
+    qtest_writel(qts, PIPE(1), 1);
+    qtest_clock_step(qts, FRAME_NS);
+    g_assert_cmphex(qtest_readl(qts, PIPE(1)), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, SDE_STATUS), ==, SDE_RUN);
+    g_assert_cmphex(qtest_readl(qts, INTD_STATUS(0)), ==, SDE_BLK_DONE);
+
+    /* SDE_EN 0 in the top block: the HTS's lines are dropped */
+    qtest_writel(qts, SDE_CTRL, 0);                 /* ends the SDE frame */
+    qtest_writel(qts, SDE_CTRL, SDE_SDEEN);
+    qtest_writel(qts, TOP_ENABLE, 0x1);
+    qtest_writel(qts, INTD_CLR(0), 0xffffffff);
+    head_of_pipe(qts, 1, 14);
+    qtest_writel(qts, PIPE(1), 1);
+    g_assert_cmphex(qtest_readl(qts, SDE_STATUS), ==, SDE_IDLE);
+    qtest_clock_step(qts, FRAME_NS);
+    g_assert_cmphex(qtest_readl(qts, PIPE(1)), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, INTD_STATUS(0)), ==, 0);
+
+    /* a pipeline without HWA1 does not start the SDE */
+    qtest_writel(qts, TOP_ENABLE, 0x5);
+    qtest_writel(qts, HTS + find_sch(false, 1)->base, SCH_CTL(2));
+    qtest_writel(qts, HTS + find_sch(false, 7)->base, SCH_CTL(2));
+    head_of_pipe(qts, 1, 14);
+    qtest_writel(qts, PIPE(1), 1);
+    g_assert_cmphex(qtest_readl(qts, SDE_STATUS), ==, SDE_IDLE);
+    qtest_clock_step(qts, FRAME_NS);
+    g_assert_cmphex(qtest_readl(qts, INTD_STATUS(0)), ==, 0);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -941,5 +1026,6 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-dmpac-hts/watchdog", test_watchdog);
     qtest_add_func("/j784s4-dmpac-hts/bw-limiter", test_bw_limiter);
     qtest_add_func("/j784s4-dmpac-hts/sockets", test_sockets);
+    qtest_add_func("/j784s4-dmpac-hts/sde-engine", test_sde_engine);
     return g_test_run();
 }

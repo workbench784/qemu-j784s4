@@ -31,6 +31,8 @@ enum { SIR = 1, MIR = 4, FIR = 5, CIR = 6 };
 
 /* One SIR byte at 115.2 kbps (DLH:DLL = 26, 16x, 10 bits): 86.666 us */
 #define SIR_BYTE_NS     86666
+/* One CIR byte (DLH:DLL = 26, 8 bits of 16 clocks): 69.333 us */
+#define CIR_BYTE_NS     69333
 #define STEP_LONG       (100 * 1000 * 1000)     /* 100 ms */
 
 static void wb(QTestState *qts, unsigned off, uint8_t v)
@@ -78,6 +80,18 @@ static void tx(QTestState *qts, const char *s)
         wb(qts, THR, *s);
     }
 }
+
+/* @n bytes that may hold 00h, which tx() cannot send */
+static void txv(QTestState *qts, const uint8_t *b, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        wb(qts, THR, b[i]);
+    }
+}
+
+#define TXV(qts, ...) \
+    txv(qts, (const uint8_t[]){ __VA_ARGS__ }, \
+        sizeof((const uint8_t[]){ __VA_ARGS__ }))
 
 /*
  * A frame of @n bytes longer than the FIFOs: ACREG[4] keeps the TX FIFO
@@ -509,6 +523,442 @@ static void test_eblr(void)
     qtest_quit(qts);
 }
 
+/*
+ * IR address checking (12.1.6.3.8.3.3.3): EFR[0] takes the frames for
+ * XON1_ADDR1, EFR[1] those for XON2_ADDR2, both either; EFR[1:0] = 0
+ * takes all. A frame for another device leaves no data, no status entry
+ * and no EOF (model's reading: the first byte is the address).
+ */
+static void addr_frames(QTestState *qts, uint8_t efr, const char *want)
+{
+    static const char *const frames[] = { "Ax", "Bx", "Cx" };
+    unsigned n = strlen(want);
+
+    wb(qts, LCR, 0xbf);                             /* mode B */
+    wb(qts, EFR, efr);
+    wb(qts, 0x10, 'A');                             /* XON1_ADDR1 */
+    wb(qts, 0x14, 'B');                             /* XON2_ADDR2 */
+    wb(qts, LCR, 0x03);
+    for (unsigned i = 0; i < 3; i++) {
+        tx(qts, frames[i]);
+        step(qts, STEP_LONG);
+    }
+    g_assert_cmpuint(rb(qts, RXFIFO_LVL), ==, 2 * n);
+    for (unsigned i = 0; i < n; i++) {
+        g_assert_cmphex(rb(qts, RHR), ==, want[i]);
+        g_assert_cmphex(rb(qts, RHR), ==, 'x');
+        g_assert_cmphex(rb(qts, SFREGL), ==, 2);
+        g_assert_cmphex(rb(qts, SFLSR), ==, 0);
+    }
+    g_assert_cmphex(rb(qts, SFREGL), ==, 0);        /* nothing more */
+    g_assert_cmpuint(rb(qts, RXFIFO_LVL), ==, 0);
+}
+
+static void test_addr_check(void)
+{
+    static const struct { uint8_t efr; const char *want; } c[] = {
+        { 0x00, "ABC" }, { 0x01, "A" }, { 0x02, "B" }, { 0x03, "AB" },
+    };
+    QTestState *qts;
+
+    for (unsigned i = 0; i < ARRAY_SIZE(c); i++) {
+        qts = ir_up(SIR, true, true);
+
+        wb(qts, TXFLL, 2);
+        addr_frames(qts, c[i].efr, c[i].want);
+        qtest_quit(qts);
+    }
+
+    /* a frame for another device raises no EOF (IIR[7]) */
+    qts = ir_up(SIR, true, true);
+
+    wb(qts, TXFLL, 2);
+    wb(qts, IER, 0x80);
+    wb(qts, LCR, 0xbf);
+    wb(qts, EFR, 0x01);
+    wb(qts, 0x10, 'A');
+    wb(qts, LCR, 0x03);
+    tx(qts, "Cx");
+    step(qts, STEP_LONG);
+    g_assert_false(qtest_get_irq(qts, 0));
+    tx(qts, "Ax");
+    step(qts, STEP_LONG);
+    g_assert_true(qtest_get_irq(qts, 0));
+    qtest_quit(qts);
+}
+
+/*
+ * IER_IRDA / IIR_IRDA (12.1.6.3.5.2.1, Table 12-73): each source has its
+ * own enable bit and the IIR is a bit map of the pending ones. One SIR
+ * frame of one byte, FIFO off, in loopback leaves RHR, THR, the last byte
+ * at RHR, the status FIFO (one entry, trigger 1), TX status and EOF
+ * pending, and no RX overrun or line status: each IER bit alone drives
+ * the line for its own source only; IER = FFh shows the map, whose read
+ * clears TX status and EOF.
+ */
+static void test_ier_irda_each(void)
+{
+    QTestState *qts = ir_up(SIR, false, true);
+    static const uint8_t line[8] = { 1, 1, 1, 0, 1, 1, 0, 1 };
+
+    wb(qts, TXFLL, 1);
+    tx(qts, "q");
+    step(qts, STEP_LONG);
+    g_assert_false(qtest_get_irq(qts, 0));          /* IER = 0 */
+    for (int i = 0; i < 8; i++) {
+        wb(qts, IER, 1 << i);
+        g_assert_cmpint(qtest_get_irq(qts, 0), ==, line[i]);
+    }
+    wb(qts, IER, 0x00);
+    g_assert_false(qtest_get_irq(qts, 0));
+    wb(qts, IER, 0xff);
+    g_assert_cmphex(rb(qts, IIR), ==, 0xb7);
+    g_assert_cmphex(rb(qts, IIR), ==, 0x17);        /* TX status, EOF read */
+    wb(qts, IER, 0xa0);
+    g_assert_false(qtest_get_irq(qts, 0));
+    g_assert_cmphex(rb(qts, RHR), ==, 'q');
+    wb(qts, IER, 0x05);
+    g_assert_false(qtest_get_irq(qts, 0));          /* RHR read */
+    qtest_quit(qts);
+}
+
+/*
+ * The CIR receiver (12.1.6.3.8.4.2.3, sheet 243_UART0 UART_EBLR,
+ * UART_LSR_CIR, UART_IIR_CIR) in MCR[4] loopback: reception starts at a
+ * 1 bit, each 8 bits from there go to the RX FIFO, EBLR consecutive 0
+ * bits stop it with LSR[5] RX_STOP (one LSR read clears) and IIR[2]
+ * RX_STOP_IT; the next 1 starts it again. CIR has no RHR (Table 12-85):
+ * the characters are read in UART mode afterwards.
+ */
+static void test_cir_rx(void)
+{
+    QTestState *qts = ir_up(CIR, true, true);
+
+    wb(qts, EBLR, 8);
+    wb(qts, IER, 0x04);
+    TXV(qts, 0x81, 0x00, 0x00);
+    step(qts, CIR_BYTE_NS + 1000);
+    g_assert_cmpuint(rb(qts, RXFIFO_LVL), ==, 1);   /* 81h */
+    g_assert_false(qtest_get_irq(qts, 0));
+    step(qts, CIR_BYTE_NS);
+    g_assert_cmpuint(rb(qts, RXFIFO_LVL), ==, 2);   /* 00h: eight zeros */
+    g_assert_true(qtest_get_irq(qts, 0));           /* RX_STOP_IT */
+    step(qts, STEP_LONG);
+    g_assert_cmpuint(rb(qts, RXFIFO_LVL), ==, 2);   /* stopped: 00h lost */
+    g_assert_cmphex(rb(qts, LSR), ==, 0xa0);        /* RX_STOP, data */
+    g_assert_cmphex(rb(qts, LSR), ==, 0x80);        /* one read clears */
+    g_assert_cmphex(rb(qts, IIR), ==, 0x04);
+    g_assert_cmphex(rb(qts, IIR), ==, 0x00);        /* the read clears */
+    g_assert_false(qtest_get_irq(qts, 0));
+    /* 00h is not seen; 06h starts at its bit 1: 03h with the next 0 */
+    TXV(qts, 0x00, 0x06, 0x00);
+    step(qts, STEP_LONG);
+    g_assert_cmpuint(rb(qts, RXFIFO_LVL), ==, 3);
+    g_assert_true(qtest_get_irq(qts, 0));
+    g_assert_cmphex(rb(qts, IIR), ==, 0x04);
+    g_assert_cmphex(rb(qts, LSR), ==, 0xa0);
+    /* IER[2] = 0: the stop shows in LSR only */
+    wb(qts, IER, 0x00);
+    TXV(qts, 0x01, 0x00);
+    step(qts, STEP_LONG);
+    g_assert_cmpuint(rb(qts, RXFIFO_LVL), ==, 4);   /* 01h, then stop */
+    g_assert_false(qtest_get_irq(qts, 0));
+    g_assert_cmphex(rb(qts, LSR), ==, 0xa0);
+    wb(qts, MDR1, 0);                               /* UART 16x: RHR */
+    g_assert_cmphex(rb(qts, RHR), ==, 0x81);
+    g_assert_cmphex(rb(qts, RHR), ==, 0x00);
+    g_assert_cmphex(rb(qts, RHR), ==, 0x03);
+    g_assert_cmphex(rb(qts, RHR), ==, 0x01);
+    g_assert_cmpuint(rb(qts, RXFIFO_LVL), ==, 0);
+    qtest_quit(qts);
+}
+
+/*
+ * CIR reception off and on: ACREG[5] DIS_IR_RX keeps the receiver off;
+ * EBLR = 0 never stops it (zeros are data); IIR_CIR[0] RHR_IT at the RX
+ * trigger (8 with FCR = 07h); a character that finds the RX FIFO full is
+ * lost with IIR_CIR[3] RX_OE_IT, which a RESUME read clears.
+ */
+static void test_cir_rx_ctl(void)
+{
+    QTestState *qts = ir_up(CIR, true, true);
+
+    wb(qts, ACREG, 0x20);
+    TXV(qts, 0xff, 0xff);
+    step(qts, STEP_LONG);
+    g_assert_cmpuint(rb(qts, RXFIFO_LVL), ==, 0);
+    wb(qts, ACREG, 0x00);
+    TXV(qts, 0xff, 0x00, 0x00, 0x00);
+    step(qts, STEP_LONG);
+    g_assert_cmpuint(rb(qts, RXFIFO_LVL), ==, 4);   /* EBLR = 0 */
+    g_assert_cmphex(rb(qts, LSR), ==, 0x80);        /* no RX_STOP */
+    wb(qts, IER, 0x01);
+    g_assert_false(qtest_get_irq(qts, 0));          /* 4 < 8 */
+    TXV(qts, 0x55, 0x55, 0x55, 0x55);
+    step(qts, STEP_LONG);
+    g_assert_true(qtest_get_irq(qts, 0));
+    g_assert_cmphex(rb(qts, IIR), ==, 0x01);
+    wb(qts, IER, 0x08);
+    g_assert_false(qtest_get_irq(qts, 0));
+    for (int n = 8; n < 66; n += 29) {
+        for (int i = 0; i < 29; i++) {
+            wb(qts, THR, 0x55);
+        }
+        step(qts, STEP_LONG);
+    }
+    g_assert_cmpuint(rb(qts, RXFIFO_LVL), ==, 64);
+    g_assert_true(qtest_get_irq(qts, 0));
+    g_assert_cmphex(rb(qts, IIR), ==, 0x08);
+    g_assert_cmphex(rb(qts, IIR), ==, 0x08);        /* not by IIR */
+    rb(qts, RESUME);
+    g_assert_false(qtest_get_irq(qts, 0));
+    g_assert_cmphex(rb(qts, IIR), ==, 0x00);
+    qtest_quit(qts);
+}
+
+/*
+ * The IrDA interrupts (12.1.6.3.1, Table 12-73): eight sources, one bit
+ * each in IIR_IRDA, no priority, several shown at once. A looped frame
+ * of 8 bytes (the RX trigger) leaves RHR, THR, status FIFO, TX status
+ * and EOF together; the IIR read clears TX status and EOF; the frame's
+ * last byte at RHR raises IIR[2]; the SFLSR read drops the status FIFO
+ * bit. CIR (Table 12-74): THR and TX status here, its receiver's
+ * sources in `cir-rx`, `cir-rx-ctl`. RX overrun and line status:
+ * `resume`, `line-sts`.
+ */
+static void test_ir_sources(void)
+{
+    QTestState *qts = ir_up(SIR, true, true);
+
+    wb(qts, EBLR, 1);
+    wb(qts, TXFLL, 8);
+    wb(qts, IER, 0xff);
+    tx(qts, "abcdefgh");
+    step(qts, STEP_LONG);
+    g_assert_true(qtest_get_irq(qts, 0));
+    g_assert_cmphex(rb(qts, IIR), ==, 0xb3);
+    g_assert_cmphex(rb(qts, IIR), ==, 0x13);
+    for (unsigned i = 0; i < 7; i++) {
+        g_assert_cmphex(rb(qts, RHR), ==, 'a' + i);
+    }
+    g_assert_cmphex(rb(qts, IIR), ==, 0x16);
+    rb(qts, SFLSR);
+    g_assert_cmphex(rb(qts, IIR), ==, 0x06);
+    /* only the sources enabled in IER reach IIR and the line */
+    wb(qts, IER, 0x00);
+    g_assert_cmphex(rb(qts, IIR), ==, 0);
+    g_assert_false(qtest_get_irq(qts, 0));
+    qtest_quit(qts);
+
+    qts = ir_up(CIR, true, true);
+    wb(qts, IER, 0x22);                 /* THR, TX status */
+    tx(qts, "ab");
+    step(qts, STEP_LONG);
+    g_assert_true(qtest_get_irq(qts, 0));
+    g_assert_cmphex(rb(qts, IIR), ==, 0x22);
+    g_assert_cmphex(rb(qts, IIR), ==, 0x02);
+    qtest_quit(qts);
+}
+
+/*
+ * End of a DMA transfer in IrDA (12.1.6.3.6.4.3/4): the TX FIFO empties
+ * (LSR_IRDA[7] THR_EMPTY, the TX DMA request up again) before the frame
+ * ends, its CRC and stop flag still going out (no TX status in IIR yet);
+ * the TX status interrupt marks the frame's end, and reception is
+ * complete at the EOF interrupt.
+ */
+static void test_dma_end(void)
+{
+    QTestState *qts = qtest_init(MACHINE_ARGS);
+
+    qtest_irq_intercept_out_named(qts, UART2_PATH, "dma-req");
+    wb(qts, MDR1, 7);
+    wb(qts, LCR, 0x80);
+    wb(qts, DLL, 26);
+    wb(qts, DLH, 0);
+    wb(qts, LCR, 0x03);
+    wb(qts, FCR, 0x0f);                 /* FIFO, DMA mode 1 */
+    wb(qts, MCR, 0x10);
+    wb(qts, MDR1, SIR);
+    wb(qts, EBLR, 1);
+    wb(qts, TXFLL, 2);
+    wb(qts, IER, 0xa0);
+    g_assert_true(qtest_get_irq(qts, 0));       /* TX DMA request */
+    tx(qts, "ab");
+    /* first byte: 1 BOF + 1 byte; then the last: 1 byte + CRC, stop */
+    step(qts, 3 * SIR_BYTE_NS + SIR_BYTE_NS / 2);
+    g_assert_cmpuint(rb(qts, TXFIFO_LVL), ==, 0);
+    g_assert_cmphex(rb(qts, LSR) & 0x80, ==, 0x80);
+    g_assert_true(qtest_get_irq(qts, 0));
+    g_assert_cmphex(rb(qts, IIR) & 0xa0, ==, 0);
+    step(qts, STEP_LONG);
+    g_assert_cmpuint(rb(qts, RXFIFO_LVL), ==, 2);
+    g_assert_cmphex(rb(qts, IIR) & 0xa0, ==, 0xa0);
+    qtest_quit(qts);
+}
+
+/*
+ * SIR free format (12.1.6.3.8.3.4.3): MDR1 = 0 with MDR2[3] keeps the
+ * UART frame and the UART mode interrupts (IIR 04h for received data,
+ * FIFO off).
+ */
+static void test_sir_free(void)
+{
+    QTestState *qts = ir_up(0, false, true);
+
+    wb(qts, MDR2, 0x08);
+    g_assert_cmphex(rb(qts, MDR2), ==, 0x08);
+    wb(qts, IER, 0x01);
+    tx(qts, "Z");
+    step(qts, STEP_LONG);
+    g_assert_true(qtest_get_irq(qts, 0));
+    g_assert_cmphex(rb(qts, IIR) & 0x3f, ==, 0x04);
+    g_assert_cmphex(rb(qts, RHR), ==, 'Z');
+    qtest_quit(qts);
+}
+
+/*
+ * IrDA ignores LCR[6:0] (12.1.6.3.7.2.2): with LCR = 40h (5 bits, BREAK
+ * on) or 5Fh (8 bits, even parity, 2 stop bits, BREAK on) and MCR's
+ * modem bits set, all 8 bits of each byte go round in loopback and no
+ * break character joins them.
+ */
+static void test_lcr_mcr_unused(void)
+{
+    static const uint8_t lcr[] = { 0x40, 0x5f };
+
+    for (unsigned i = 0; i < ARRAY_SIZE(lcr); i++) {
+        QTestState *qts = ir_up(SIR, true, true);
+
+        wb(qts, LCR, lcr[i]);
+        wb(qts, MCR, 0x13);
+        wb(qts, EBLR, 1);
+        wb(qts, TXFLL, 2);
+        tx(qts, "\xff\xa5");
+        step(qts, STEP_LONG);
+        g_assert_cmpuint(rb(qts, RXFIFO_LVL), ==, 2);
+        g_assert_cmphex(rb(qts, RHR), ==, 0xff);
+        g_assert_cmphex(rb(qts, RHR), ==, 0xa5);
+        g_assert_cmphex(rb(qts, SFREGL), ==, 2);
+        qtest_quit(qts);
+    }
+}
+
+/*
+ * The IrDA and CIR functions do not use MCR (12.1.6.3.7.2.2,
+ * 12.1.6.3.7.2.3): MCR[1] RTS and MCR[0] DTR, active (low pins) in a
+ * UART mode, leave the RTS* and DTR* pins inactive (high) in SIR, MIR,
+ * FIR and CIR, and apply again back in UART 16x; MCR keeps its value.
+ */
+static void test_mcr_pins_unused(void)
+{
+    /* DTR* is pinned out on MAIN UART0 only (TRM 12.1.6.1.1) */
+    static const char *const pin[] = { "rts-n", "dtr-n" };
+    static const char *const path[] = {
+        UART2_PATH, "/machine/soc/main-uart[0]"
+    };
+    static const uint64_t base[] = { B, 0x02800000ULL };
+    static const uint8_t bit[] = { 0x02, 0x01 };
+    static const uint8_t ir[] = { SIR, MIR, FIR, CIR };
+
+    for (unsigned i = 0; i < ARRAY_SIZE(pin); i++) {
+        QTestState *qts = qtest_init(MACHINE_ARGS);
+
+        qtest_irq_intercept_out_named(qts, path[i], pin[i]);
+        qtest_writel(qts, base[i] + MDR1, 0);
+        qtest_writel(qts, base[i] + MCR, bit[i]);
+        g_assert_false(qtest_get_irq(qts, 0));      /* active */
+        for (unsigned m = 0; m < ARRAY_SIZE(ir); m++) {
+            qtest_writel(qts, base[i] + MDR1, ir[m]);
+            g_assert_true(qtest_get_irq(qts, 0));   /* MCR unused */
+            g_assert_cmphex(qtest_readl(qts, base[i] + MCR) & 0xff, ==,
+                            bit[i]);
+            qtest_writel(qts, base[i] + MDR1, 0);
+            g_assert_false(qtest_get_irq(qts, 0));  /* UART: MCR again */
+        }
+        qtest_writel(qts, base[i] + MDR1, CIR);
+        qtest_writel(qts, base[i] + MCR, 0x00);
+        qtest_writel(qts, base[i] + MCR, bit[i]);   /* written in CIR */
+        g_assert_true(qtest_get_irq(qts, 0));
+        qtest_writel(qts, base[i] + MDR1, 0);
+        g_assert_false(qtest_get_irq(qts, 0));
+        qtest_quit(qts);
+    }
+}
+
+/*
+ * CIR does not use the IrDA-only registers (12.1.6.3.7.2.3, Table
+ * 12-85): of MDR1 only bits 3:0 apply (MDR1[5] SCT does not hold the TX
+ * FIFO for SCTX_EN), the mode B XON1 address with EFR[0] checks nothing,
+ * TXFLL and RXFLL set no frame length, no status FIFO entry is written
+ * (SFREGL, SFLSR read 0) and BLR[7] changes nothing.
+ */
+static void test_cir_regs_unused(void)
+{
+    QTestState *qts = ir_up(CIR | 0x20, true, true);
+
+    wb(qts, LCR, 0xbf);
+    wb(qts, MCR, 0x41);                             /* XON1_ADDR1 */
+    wb(qts, EFR, 0x11);                             /* address check */
+    wb(qts, LCR, 0x03);
+    wb(qts, TXFLL, 1);
+    wb(qts, RXFLL, 4);
+    wb(qts, EBLR, 8);
+    wb(qts, BLR, 0x80);
+    TXV(qts, 0x81, 0x00, 0x00);
+    step(qts, STEP_LONG);
+    g_assert_cmpuint(rb(qts, TXFIFO_LVL), ==, 0);   /* sent without SCTX */
+    g_assert_cmpuint(rb(qts, RXFIFO_LVL), ==, 2);   /* 81h, 00h, then stop */
+    g_assert_cmphex(rb(qts, SFREGL), ==, 0);
+    g_assert_cmphex(rb(qts, SFLSR), ==, 0);
+    g_assert_cmphex(rb(qts, MDR2) & 1, ==, 0);
+    wb(qts, MDR1, 0);                               /* UART 16x: RHR */
+    g_assert_cmphex(rb(qts, RHR), ==, 0x81);
+    g_assert_cmphex(rb(qts, RHR), ==, 0x00);
+    qtest_quit(qts);
+}
+
+/*
+ * RESUME stays in CIR mode, read only (12.1.6.3.7.2.3, Table 12-85): a
+ * character that finds the RX FIFO full halts the CIR receiver with
+ * IIR_CIR[3] RX_OE_IT; an RX FIFO reset does not restart it, nor does a
+ * write at RESUME's offset (TXFLH for writes); the RESUME read returns 0,
+ * clears RX_OE_IT and reception starts again at the next 1.
+ */
+static void test_cir_resume(void)
+{
+    QTestState *qts = ir_up(CIR, true, true);
+
+    wb(qts, IER, 0x08);
+    for (int n = 0; n < 2; n++) {
+        for (int i = 0; i < 33; i++) {
+            wb(qts, THR, 0x55);
+        }
+        step(qts, STEP_LONG);
+    }
+    g_assert_cmpuint(rb(qts, RXFIFO_LVL), ==, 64);
+    g_assert_true(qtest_get_irq(qts, 0));
+    g_assert_cmphex(rb(qts, IIR), ==, 0x08);        /* RX_OE_IT */
+    wb(qts, FCR, 0x07);                             /* RX FIFO reset */
+    g_assert_cmpuint(rb(qts, RXFIFO_LVL), ==, 0);
+    TXV(qts, 0xff, 0x00);
+    step(qts, STEP_LONG);
+    g_assert_cmpuint(rb(qts, RXFIFO_LVL), ==, 0);   /* still halted */
+    wb(qts, RESUME, 0x00);                          /* TXFLH, no resume */
+    TXV(qts, 0xff, 0x00);
+    step(qts, STEP_LONG);
+    g_assert_cmpuint(rb(qts, RXFIFO_LVL), ==, 0);
+    g_assert_true(qtest_get_irq(qts, 0));
+    g_assert_cmphex(rb(qts, IIR), ==, 0x08);
+    g_assert_cmphex(rb(qts, RESUME), ==, 0);
+    g_assert_false(qtest_get_irq(qts, 0));
+    g_assert_cmphex(rb(qts, IIR), ==, 0x00);
+    TXV(qts, 0xff, 0x00);
+    step(qts, STEP_LONG);
+    g_assert_cmpuint(rb(qts, RXFIFO_LVL), ==, 2);   /* receiving again */
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -525,5 +975,18 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-uart-irda/acreg", test_acreg);
     qtest_add_func("/j784s4-uart-irda/eblr", test_eblr);
     qtest_add_func("/j784s4-uart-irda/line-sts", test_line_sts);
+    qtest_add_func("/j784s4-uart-irda/addr-check", test_addr_check);
+    qtest_add_func("/j784s4-uart-irda/ier-irda-each", test_ier_irda_each);
+    qtest_add_func("/j784s4-uart-irda/cir-rx", test_cir_rx);
+    qtest_add_func("/j784s4-uart-irda/cir-rx-ctl", test_cir_rx_ctl);
+    qtest_add_func("/j784s4-uart-irda/ir-sources", test_ir_sources);
+    qtest_add_func("/j784s4-uart-irda/dma-end", test_dma_end);
+    qtest_add_func("/j784s4-uart-irda/sir-free", test_sir_free);
+    qtest_add_func("/j784s4-uart-irda/lcr-mcr-unused", test_lcr_mcr_unused);
+    qtest_add_func("/j784s4-uart-irda/mcr-pins-unused",
+                   test_mcr_pins_unused);
+    qtest_add_func("/j784s4-uart-irda/cir-regs-unused",
+                   test_cir_regs_unused);
+    qtest_add_func("/j784s4-uart-irda/cir-resume", test_cir_resume);
     return g_test_run();
 }

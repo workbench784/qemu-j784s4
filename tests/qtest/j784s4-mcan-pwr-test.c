@@ -39,6 +39,7 @@ static uint64_t MRAM(int n)
 #define TEST    0x10
 #define CCCR    0x18
 #define NBTP    0x1c
+#define ECR     0x40
 #define PSR     0x44
 #define SIDFC   0x84
 #define XIDFC   0x88
@@ -337,6 +338,63 @@ static void test_dbg_suspend(void)
 }
 
 /*
+ * The fields TI lists with a read auto-clear (TRM 12.4.4.3.3.8.2: ECR.CEL,
+ * PSR.LEC, DLEC, RESI, RBRS, RFDF, PXE) keep their value over reads while
+ * the debug suspend is honoured, and are cleared by the first read after
+ * it ends. Node 0 receives an FD frame with BRS and ESI from node 1
+ * (RFDF, RBRS, RESI set; DLEC 0), then sends a frame nobody acknowledges
+ * with DAR (LEC 3, CEL 1). PXE cannot be set: QEMU's can-bus carries no
+ * res bit (its own row stays open).
+ */
+#define PSR_AC_MASK 0x7f07      /* PXE, RFDF, RBRS, RESI, DLEC, LEC */
+#define PSR_ROR3    0x3800      /* RFDF, RBRS, RESI */
+#define FDOE        0x100
+#define BRSE        0x200
+#define DAR         0x40
+
+static void test_dbg_suspend_autoclear(void)
+{
+    QTestState *q = start();
+    uint64_t a = MRAM(1) + TXB_OFF;
+    int i;
+
+    config(q, 0);
+    config(q, 1);
+    wr(q, 0, CCCR, INIT | CCE | FDOE | BRSE | DAR);
+    wr(q, 1, CCCR, INIT | CCE | FDOE | BRSE);
+    wr(q, 0, CCCR, FDOE | BRSE | DAR);
+    wr(q, 1, CCCR, FDOE | BRSE);
+    /* node 1: FD frame, BRS, ESI (T0 bit 31, T1 FDF bit 21, BRS bit 20) */
+    qtest_writel(q, a, 0x80000000u | STD(0x123));
+    qtest_writel(q, a + 4, DLC(4) | 1u << 21 | 1u << 20);
+    qtest_writel(q, a + 8, 0);
+    wr(q, 1, TXBAR, 1);
+    qtest_clock_step(q, 4 * FRAME_4B_NS);
+    g_assert_cmphex(rd(q, 1, TXBTO), ==, 1);
+    g_assert_cmphex(rd(q, 0, RXF0S) & 0x7f, ==, 1);
+    /* node 1 stops: node 0's frame gets no ACK, DAR drops it */
+    wr(q, 1, CCCR, INIT);
+    tx(q, 0, 0x200);
+    qtest_clock_step(q, 4 * FRAME_4B_NS);
+    g_assert_cmphex(rd(q, 0, TXBRP), ==, 0);
+    /* honoured suspend: INIT; nothing cleared by reads */
+    ss_wr(q, 0, SS_CTRL, 0);
+    dbg_suspend(q, 1);
+    g_assert_cmphex(rd(q, 0, CCCR) & CCCR_PWR, ==, CSR | INIT);
+    for (i = 0; i < 2; i++) {
+        g_assert_cmphex(rd(q, 0, PSR) & PSR_AC_MASK, ==, PSR_ROR3 | 3);
+        g_assert_cmphex((rd(q, 0, ECR) >> 16) & 0xff, ==, 1);
+    }
+    /* released: the first read returns the values and clears them */
+    dbg_suspend(q, 0);
+    g_assert_cmphex(rd(q, 0, PSR) & PSR_AC_MASK, ==, PSR_ROR3 | 3);
+    g_assert_cmphex(rd(q, 0, PSR) & PSR_AC_MASK, ==, 0x707);
+    g_assert_cmphex((rd(q, 0, ECR) >> 16) & 0xff, ==, 1);
+    g_assert_cmphex((rd(q, 0, ECR) >> 16) & 0xff, ==, 0);
+    qtest_quit(q);
+}
+
+/*
  * The TX pin with TEST.TX = 2 (dominant) across a clock stop: INIT set by
  * the clock stop (the PSC's request, CCCR.CSR or a graceful debug suspend)
  * makes the pin recessive as any INIT does (TRM 12.4.4.3.3.1,
@@ -422,6 +480,8 @@ int main(int argc, char **argv)
     qtest_add_func("/j784s4-mcan-pwr/autowakeup", test_autowakeup);
     qtest_add_func("/j784s4-mcan-pwr/wakeup-req", test_wakeup_req);
     qtest_add_func("/j784s4-mcan-pwr/dbg-suspend", test_dbg_suspend);
+    qtest_add_func("/j784s4-mcan-pwr/dbg-suspend-autoclear",
+                   test_dbg_suspend_autoclear);
     qtest_add_func("/j784s4-mcan-pwr/tx-pin-clkstop", test_tx_pin_clkstop);
     return g_test_run();
 }

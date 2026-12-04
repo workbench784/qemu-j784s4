@@ -324,6 +324,18 @@ static const J784S4PscGateMap j784s4_psc_gate_map[] = {
     { "PCIE3", 0x02936000ULL, 2, 0, 31 },  /* T2-1 CPTS; dev 335 */
     { "PCIE3", 0x02937000ULL, 2, 0, 31 },  /* T2-1 USER; dev 335 */
     { "PCIE3", 0x0E800000ULL, 2, 0, 31 },  /* T2-1 core; dev 335 */
+    /*
+     * Added for TRM 5.5.17.2 / 5.5.18.2 rows s5b-3 and s5b-7
+     * ((psc, pd, lpsc)
+     * from ti-dmsc-j784s4-psc.c, windows as hw/arm/ti-j784s4.c maps
+     * them): GPMC0's register file and data window and ELM0 share
+     * LPSC_main_gpmc 8 (TISCI devices 169 and 130); the GPU wrapper is
+     * LPSC_gpucom 86 in PD_GPUCOM 20 (device 181, GPU_SS).
+     */
+    { "GPMC0", 0x05390000ULL, 2, 0, 8 },  /* T2-1 GPMC0_CFG; dev 169 */
+    { "GPMC0", 0x20000000ULL, 2, 0, 8 },  /* T2-1 GPMC0_DATA; dev 169 */
+    { "ELM0", 0x05380000ULL, 2, 0, 8 },  /* T2-1 ELM0; dev 130 */
+    { "GPU0", 0x4E20000000ULL, 2, 20, 86 },  /* T2-1 GPU0; dev 181 */
 };
 /* END TABLE */
 

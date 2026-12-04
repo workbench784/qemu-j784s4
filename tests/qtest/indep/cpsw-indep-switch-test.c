@@ -502,6 +502,7 @@ static void test_vlan_aware(void)
     sw_start(&sw, CPSW9G_BASE, 0x7 << SLOT_9G(1), NULL);
     sw_setup(&sw, 3, ALE_VLAN_AWARE);
     wr(sw.qts, sw.base + NU_OFF + NU_CONTROL, NU_CTL_P0_ENABLE |
+       NU_CTL_P0_RX_PAD |
        NU_CTL_VLAN_AWARE);
     ale_vlan(w, 100, 0x7, 0, 0x7, 0x7, false);   /* ports 0,1,2 */
     ale_write(&sw, 1, w);
@@ -554,6 +555,7 @@ static void test_vlan_ingress(void)
     sw_start(&sw, CPSW9G_BASE, 0x7 << SLOT_9G(1), NULL);
     sw_setup(&sw, 3, ALE_VLAN_AWARE);
     wr(sw.qts, sw.base + NU_OFF + NU_CONTROL, NU_CTL_P0_ENABLE |
+       NU_CTL_P0_RX_PAD |
        NU_CTL_VLAN_AWARE);
     ale_vlan(w, 100, 0x7, 0, 0x7, 0x7, false);
     ale_write(&sw, 1, w);
@@ -921,6 +923,43 @@ static void test_rx_stats_mcu(void)
     rx_stats_2g(MCU_CPSW0_BASE, SLOT_MCU, "MCU_CPSW0");
 }
 
+/*
+ * 12.2.1.1.1 / 12.2.1.1.2: MCU_CPSW0 takes frames of at most 2024 bytes
+ * (9600-byte frames not supported). RX_MAXLEN below that still rules
+ * (2000: a 2024-byte frame is long); at 3000 (read back as written) a
+ * 2025-byte frame (2021 bytes and the FCS) is long, dropped and counted
+ * in RXOVERSIZEDFRAMES, and a 2024-byte one is received. Long frames
+ * first: the received one may wait at the host port.
+ */
+static void test_max_frame_mcu(void)
+{
+    Sw sw;
+    static uint8_t f[2100];
+    uint8_t a1[6];
+
+    sw_start(&sw, MCU_CPSW0_BASE, 1u << SLOT_MCU, NULL);
+    sw_setup(&sw, 1, 0);
+    mac(a1, 0x02, 1);
+    wr(sw.qts, sw.base + PN_OFF(1) + PN_RX_MAXLEN, 2000);
+    frame(f, bcast, a1, -1, 0, 0x88b5, 2020);
+    sw_send(&sw, SLOT_MCU, f, 2020);
+    g_assert_cmpuint(pstat(&sw, 1, ST_RXOVERSIZE), ==, 1);
+
+    wr(sw.qts, sw.base + PN_OFF(1) + PN_RX_MAXLEN, 3000);
+    g_assert_cmpuint(rd(sw.qts, sw.base + PN_OFF(1) + PN_RX_MAXLEN), ==,
+                     3000);
+    frame(f, bcast, a1, -1, 0, 0x88b5, 2021);
+    sw_send(&sw, SLOT_MCU, f, 2021);
+    g_assert_cmpuint(pstat(&sw, 1, ST_RXOVERSIZE), ==, 2);
+    g_assert_cmpuint(pstat(&sw, 1, ST_RXGOOD), ==, 0);
+
+    frame(f, bcast, a1, -1, 0, 0x88b5, 2020);
+    sw_send(&sw, SLOT_MCU, f, 2020);
+    g_assert_cmpuint(pstat(&sw, 1, ST_RXGOOD), ==, 1);
+    g_assert_cmpuint(pstat(&sw, 1, ST_RXOVERSIZE), ==, 2);
+    sw_end(&sw);
+}
+
 static void test_rx_stats_cpsw1(void)
 {
     rx_stats_2g(CPSW1_BASE, SLOT_CPSW1, "CPSW1");
@@ -960,5 +999,6 @@ int main(int argc, char **argv)
     qtest_add_func("/cpsw-indep/9g/ale/stat-diag", test_stat_diag);
     qtest_add_func("/cpsw-indep/mcu/stats/rx", test_rx_stats_mcu);
     qtest_add_func("/cpsw-indep/cpsw1/stats/rx", test_rx_stats_cpsw1);
+    qtest_add_func("/cpsw-indep/mcu/switch/max-frame", test_max_frame_mcu);
     return g_test_run();
 }

@@ -1171,6 +1171,15 @@ static void test_rgmii_inband(gconstpointer data)
     qts = qtest_initf("-machine j784s4-evm%s -m 4G -nodefaults %s",
                       slot == 2 ? ",cpsw9g-port1-phy=dp83867,"
                       "cpsw9g-port1-phy-addr=0" : "", nics);
+    if (slot == 0) {
+        /*
+         * RGMII in MCU_ENET_CTRL MODE_SEL (reset RMII), as phy-gmii-sel,
+         * after unlocking partition 1 (LOCK1_KICK0/1)
+         */
+        wr(qts, 0x40f05008ULL, 0x68ef3490);
+        wr(qts, 0x40f0500cULL, 0xd172bc5a);
+        wr(qts, 0x40f04040ULL, 2);
+    }
     wr(qts, pn(in, 1) + PN_MAC_CONTROL, MACCTL_GMII_EN | MACCTL_EXT_EN);
     tick(qts, 10000000);
     s = rd(qts, in->base + sts_off);

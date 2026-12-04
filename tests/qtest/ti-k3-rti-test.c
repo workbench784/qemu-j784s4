@@ -578,7 +578,9 @@ static void test_lpsc_gates_counter(void)
  * brought to Enable. RTI28 (watchdog13) sits on MAIN R5FSS0 core 0's
  * LPSC (PSC0 PD 24, LPSC 93); MDCTL.RESETISO is bit 12. A MAIN warm reset
  * (SW_MAIN_WARMRST) keeps it with RESETISO set, resets it without; a MAIN
- * power-on reset (SW_MAIN_POR) resets it either way.
+ * power-on reset (SW_MAIN_POR) resets it either way. The warm reset keeps
+ * the isolated LPSC's state too (5.3.7.5 step 3): in Disable (CLKSTOP)
+ * the RTI holds its count till Enable, in Enable it counts on.
  */
 #define WDT13               0x023c0000ULL
 #define R5FSS0_PD           24
@@ -627,14 +629,21 @@ static void test_reset_isolated_warm_reset(void)
     QTestState *qts = start("");
     uint32_t c1, c2, c3;
 
-    /* isolated: the warm reset keeps the RTI, which holds its count */
+    /*
+     * isolated, its R5FSS in CLKSTOP (LPSC in Disable): the warm reset
+     * keeps the RTI and the LPSC (TRM 5.3.7.5 step 3), the RTI holds its
+     * count until the LPSC is brought to Enable (12.9.2.2.4)
+     */
     r5fss0_c0_lpsc(qts, MDCTL_RESETISO | 3);
     rti28_start(qts);
     qtest_clock_step(qts, 100 * MS);
+    r5fss0_c0_lpsc(qts, MDCTL_RESETISO | 2);
     c1 = rd(qts, WDT13, RTIDWDCNTR);
     g_assert_cmpuint(c1, <, 0x00ffffff);
     main_reset(qts, MAIN_WARM_RST);
-    g_assert_cmphex(rd(qts, PSC0, PSC_MDSTAT(R5FSS0_C0_LPSC)) & 0x1f, ==, 0);
+    g_assert_cmphex(rd(qts, PSC0, PSC_MDCTL(R5FSS0_C0_LPSC)), ==,
+                    MDCTL_RESETISO | 2);
+    g_assert_cmphex(rd(qts, PSC0, PSC_MDSTAT(R5FSS0_C0_LPSC)) & 0x1f, ==, 2);
     g_assert_cmphex(rd(qts, WDT13, RTIDWDCTRL), ==, DWDCTRL_ON);
     g_assert_cmphex(rd(qts, WDT13, RTIDWDPRLD), ==, 0x7ff);
     g_assert_cmphex(rd(qts, WDT13, RTIDWWDRXNCTRL), ==, RXN_NMI);
@@ -647,6 +656,20 @@ static void test_reset_isolated_warm_reset(void)
     c3 = rd(qts, WDT13, RTIDWDCNTR);
     g_assert_cmpuint(c3, <, c2);
     g_assert_cmphex(rd(qts, WDT13, RTIWDSTATUS) & ST_DWDST, ==, 0);
+
+    /*
+     * isolated in Enable: "resets and clocks are not affected" (5.3.7.5
+     * Note): the LPSC stays in Enable and the RTI counts on through it
+     */
+    r5fss0_c0_lpsc(qts, MDCTL_RESETISO | 3);
+    rti28_start(qts);
+    qtest_clock_step(qts, 100 * MS);
+    c1 = rd(qts, WDT13, RTIDWDCNTR);
+    main_reset(qts, MAIN_WARM_RST);
+    g_assert_cmphex(rd(qts, PSC0, PSC_MDSTAT(R5FSS0_C0_LPSC)) & 0x1f, ==, 3);
+    g_assert_cmphex(rd(qts, WDT13, RTIDWDCTRL), ==, DWDCTRL_ON);
+    qtest_clock_step(qts, 100 * MS);
+    g_assert_cmpuint(rd(qts, WDT13, RTIDWDCNTR), <, c1);
 
     /* isolated, but a MAIN power-on reset: the RTI is reset */
     r5fss0_c0_lpsc(qts, MDCTL_RESETISO | 3);

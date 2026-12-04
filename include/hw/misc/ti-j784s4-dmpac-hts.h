@@ -25,6 +25,11 @@ OBJECT_DECLARE_SIMPLE_TYPE(TIJ784S4DmpacHtsState, TI_J784S4_DMPAC_HTS)
 /* DMPAC0_INTD_0 inputs: PIPE_DONE 0-3; TDONE / WDTIMER_ERR of HWA 0, 1, 7, 8 */
 #define TI_J784S4_DMPAC_HTS_NPIPE_EV 4
 #define TI_J784S4_DMPAC_HTS_NHWA_EV  4
+/*
+ * "engine" outputs, in the order of the DMPAC top block's "hts" inputs:
+ * DOF start, DOF task start, SDE init, SDE task start
+ */
+#define TI_J784S4_DMPAC_HTS_NENGINE  4
 
 typedef struct TIJ784S4DmpacHtsPipeTimer {
     TIJ784S4DmpacHtsState *s;
@@ -58,6 +63,7 @@ struct TIJ784S4DmpacHtsState {
     qemu_irq pipe_done[TI_J784S4_DMPAC_HTS_NPIPE_EV];
     qemu_irq tdone[TI_J784S4_DMPAC_HTS_NHWA_EV];
     qemu_irq wdt_err[TI_J784S4_DMPAC_HTS_NHWA_EV];
+    qemu_irq engine[TI_J784S4_DMPAC_HTS_NENGINE];
 
     /* properties */
     uint32_t frame_ns;          /* simulated time from PIPE_EN to done */

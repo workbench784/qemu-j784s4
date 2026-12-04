@@ -49,6 +49,7 @@
 #define   UA_ACK                (1u << 29)
 #define NU_CONTROL      0x20004
 #define   NU_CTL_P0_ENABLE      (1u << 2)
+#define   NU_CTL_P0_RX_PAD      (1u << 14)
 #define   NU_CTL_P0_TX_CRC_REMOVE (1u << 13)
 #define NU_STAT_PORT_EN 0x20014
 #define NU_SOFT_IDLE    0x2001C
@@ -321,7 +322,8 @@ static void rx_desc_free(H *h, int i)
 static void host_up2(H *h, uint32_t alectl, uint32_t macctl)
 {
     h_start(h);
-    cwr(h, NU_CONTROL, NU_CTL_P0_ENABLE | NU_CTL_P0_TX_CRC_REMOVE);
+    cwr(h, NU_CONTROL, NU_CTL_P0_ENABLE | NU_CTL_P0_RX_PAD |
+        NU_CTL_P0_TX_CRC_REMOVE);
     cwr(h, NU_STAT_PORT_EN, 0x3);
     cwr(h, P1_MAC_CONTROL, macctl);
     cwr(h, ALE(ALE_CONTROL), ALE_CLEAR_TABLE);
@@ -1358,7 +1360,7 @@ static void test_crc_remove(void)
     n = host_recv(&h, b, sizeof(b), NULL);
     g_assert_cmpint(n, ==, sizeof(f));
     g_assert_cmpmem(b, n, f, sizeof(f));
-    cwr(&h, NU_CONTROL, NU_CTL_P0_ENABLE);
+    cwr(&h, NU_CONTROL, NU_CTL_P0_ENABLE | NU_CTL_P0_RX_PAD);
     f[63] ^= 0xff;
     sock_send(&h, f, sizeof(f));
     n = host_recv(&h, b, sizeof(b), NULL);

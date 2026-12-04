@@ -1705,6 +1705,94 @@ out:
     t_end(t);
 }
 
+/*
+ * C1: a MAIN R5F core reaches CBASS configuration targets through its own
+ * view (TRM 3.2.6 Table 3-5: Y from R5FSS0_CORE0 to CBASS_HC20_ERR and
+ * CBASS_DATADEBUG0_QOS).  The core reads CBASS_HC2_0_ERR's PID and a
+ * DATADEBUG0 QoS MAP0 register and gets what the system view reads, with
+ * no data abort; its write to the MAP0 register is seen from the system
+ * view (QoS MMRs: firewall region open to every Priv-ID after boot).
+ */
+#define HC2_0_ERR_PID           0x02a83000u
+#define DATADEBUG0_QOS_MAP0     0x45da0100u
+
+static void test_cbass_main_r5f_reach(void)
+{
+    T *t;
+    Agent *a = NULL;
+    uint32_t abt, pid, map;
+
+    if (!tcg_ok()) {
+        return;
+    }
+    t = t_start(true, NULL);
+    AGENT_OR_DISAGREE(a, t, &MAIN0_C0, 0, 0);
+    abt = mb(a, MB_ABT_CNT);
+    pid = ard(a, HC2_0_ERR_PID);
+    CHECK(pid != 0 && pid == rd(t, HC2_0_ERR_PID), "3.2.6 Table 3-5: "
+          "R5FSS0_CORE0 reads CBASS_HC20_ERR PID 0x%x, the system view "
+          "0x%x", pid, rd(t, HC2_0_ERR_PID));
+    map = ard(a, DATADEBUG0_QOS_MAP0);
+    CHECK(map == rd(t, DATADEBUG0_QOS_MAP0), "3.2.6 Table 3-5: "
+          "R5FSS0_CORE0 reads CBASS_DATADEBUG0_QOS MAP0 0x%x, the system "
+          "view 0x%x", map, rd(t, DATADEBUG0_QOS_MAP0));
+    awr(a, DATADEBUG0_QOS_MAP0, 0x5000);
+    CHECK(rd(t, DATADEBUG0_QOS_MAP0) == 0x5000, "3.2.6 Table 3-5: "
+          "R5FSS0_CORE0 writes 0x5000 to CBASS_DATADEBUG0_QOS MAP0, the "
+          "system view reads 0x%x", rd(t, DATADEBUG0_QOS_MAP0));
+    awr(a, DATADEBUG0_QOS_MAP0, map);
+    CHECK(mb(a, MB_ABT_CNT) == abt, "3.2.6: R5FSS0_CORE0's CBASS accesses "
+          "end without a data abort (%u aborts, DFSR 0x%x DFAR 0x%x)",
+          mb(a, MB_ABT_CNT) - abt, mb(a, MB_ABT_DFSR), mb(a, MB_ABT_DFAR));
+out:
+    g_free(a);
+    t_end(t);
+}
+
+/*
+ * C2: an MCU R5F core reaches a MAIN-domain target of the default row (TRM
+ * 3.2.6 Table 3-4: Y from MCU_R5FSS0_CORE0 to the 653 default-row targets,
+ * here ESM0 in the MAIN domain).  The core reads ESM0's PID and gets what
+ * the system view reads, and its write to PIN_CNTR_PRE is seen from the
+ * system view, with no data abort.
+ */
+#define ESM0_PID                (ESM0 + 0x00u)
+#define ESM0_PIN_CNTR_PRE       (ESM0 + 0x4cu)
+
+static void test_cbass_mcu_r5f_main_reach(void)
+{
+    T *t;
+    Agent *a = NULL;
+    uint32_t abt, pid, pre;
+
+    if (!tcg_ok()) {
+        return;
+    }
+    t = t_start(true, NULL);
+    AGENT_OR_DISAGREE(a, t, &MCU_C0, 0, 0);
+    abt = mb(a, MB_ABT_CNT);
+    pid = ard(a, ESM0_PID);
+    CHECK(pid != 0 && pid == rd(t, ESM0_PID), "3.2.6 Table 3-4: "
+          "MCU_R5FSS0_CORE0 reads MAIN ESM0 PID 0x%x, the system view "
+          "0x%x", pid, rd(t, ESM0_PID));
+    pre = rd(t, ESM0_PIN_CNTR_PRE);
+    awr(a, ESM0_PIN_CNTR_PRE, 0x1234);
+    CHECK(rd(t, ESM0_PIN_CNTR_PRE) == 0x1234, "3.2.6 Table 3-4: "
+          "MCU_R5FSS0_CORE0 writes 0x1234 to MAIN ESM0 PIN_CNTR_PRE, the "
+          "system view reads 0x%x", rd(t, ESM0_PIN_CNTR_PRE));
+    CHECK(ard(a, ESM0_PIN_CNTR_PRE) == 0x1234, "3.2.6 Table 3-4: "
+          "MCU_R5FSS0_CORE0 reads back 0x%x from MAIN ESM0 PIN_CNTR_PRE",
+          ard(a, ESM0_PIN_CNTR_PRE));
+    awr(a, ESM0_PIN_CNTR_PRE, pre);
+    CHECK(mb(a, MB_ABT_CNT) == abt, "3.2.6: MCU_R5FSS0_CORE0's MAIN ESM0 "
+          "accesses end without a data abort (%u aborts, DFSR 0x%x DFAR "
+          "0x%x)", mb(a, MB_ABT_CNT) - abt, mb(a, MB_ABT_DFSR),
+          mb(a, MB_ABT_DFAR));
+out:
+    g_free(a);
+    t_end(t);
+}
+
 /* V2: VIM access types: R/W fields, reserved bits, read-only registers */
 static void test_vim_access(void)
 {
@@ -3004,6 +3092,10 @@ int main(int argc, char **argv)
     qtest_add_func("/r5f-indep/sec-mmr/reset", test_sec_mmr_reset);
     qtest_add_func("/r5f-indep/vim/private", test_vim_rat_private);
     qtest_add_func("/r5f-indep/tcm/soc-windows", test_tcm_soc_windows);
+    qtest_add_func("/r5f-indep/cbass/main-r5f-reach",
+                   test_cbass_main_r5f_reach);
+    qtest_add_func("/r5f-indep/cbass/mcu-r5f-main-reach",
+                   test_cbass_mcu_r5f_main_reach);
     qtest_add_func("/r5f-indep/tcm/autoinit", test_tcm_autoinit);
     qtest_add_func("/r5f-indep/tisci/ownership", test_proc_ownership);
     qtest_add_func("/r5f-indep/tisci/bad-id", test_proc_bad_id);

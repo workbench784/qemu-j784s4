@@ -6,7 +6,8 @@
  * 50 us, as on a board, with the SSMOD bypassed, enabled with down spread
  * (mean SPREAD * 0.1 % lower: TI gives the lower span as twice the
  * programmed depth), center spread (mean unchanged), held in reset, and
- * on a PLL out of fractional mode.
+ * on a PLL out of fractional mode; and the triangle itself (fm = FREF /
+ * (4 * MOD_DIV)) seen by a DCC read within one modulation period.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -228,6 +229,83 @@ static void test_sysclk(void)
     qtest_quit(q);
 }
 
+/*
+ * The triangle (TRM 5.4.8.4.2: fm = FREF / (4 * MOD_DIV), 128 steps of
+ * the built-in wave, WAVE_SEL 0), on MAIN PLL14 with MOD_DIV 15 at the
+ * EVM's 19.2 MHz FREF: a 3.125 us period. Down spread 3.1 % (SPREAD 31)
+ * spans 6.2 % from the rate down; COUNT1 read while the window runs,
+ * started with the SSMOD, is above the mean rate's count by rate x
+ * 6.2 % x 3.125 us x 0.06 after 0.625 us (a fifth of the period: the
+ * falling half), below it by x 0.04 after 1.875 us, and on the mean
+ * after a whole period. Center spread gives the same shape on the rate.
+ */
+static void tri_check(QTestState *q, uint64_t d, double hz, double mean_hz,
+                      double span)
+{
+    static const struct { int64_t step; double i; } at[] = {
+        { 625, 0.06 }, { 1250, -0.04 }, { 1250, 0.0 },
+    };
+    double per = 3125e-9, t = 0;
+
+    qtest_writel(q, d + 0x00, 0xa005);
+    qtest_writel(q, d + 0x28, 0xa002);
+    qtest_writel(q, d + 0x24, 0xa005);
+    qtest_writel(q, d + 0x08, SEED);
+    qtest_writel(q, d + 0x0c, 0x100);
+    qtest_writel(q, d + 0x10, SEED);
+    qtest_writel(q, d + 0x00, 0xa00a);
+    for (int k = 0; k < ARRAY_SIZE(at); k++) {
+        double want, got;
+
+        qtest_clock_step(q, at[k].step);
+        t += at[k].step * 1e-9;
+        want = mean_hz * t + hz * span * per * at[k].i;
+        got = SEED - qtest_readl(q, d + 0x20);
+        g_assert_cmpfloat(got, >=, want - 2);
+        g_assert_cmpfloat(got, <=, want + 2);
+        if (span == 0) {
+            continue;   /* no triangle: on the mean, checked above */
+        }
+        if (at[k].i > 0) {
+            g_assert_cmpfloat(got, >, mean_hz * t + 1);
+        } else if (at[k].i < 0) {
+            g_assert_cmpfloat(got, <, mean_hz * t - 1);
+        }
+    }
+    qtest_writel(q, d + 0x00, 0xa005);
+}
+
+static void test_triangle(void)
+{
+    QTestState *q = qtest_init("-machine j784s4-evm");
+    uint64_t b = MAIN_PLL_BASE + 14 * 0x1000;   /* MAIN PLL14 */
+    uint64_t d = DCC_MAIN(4);
+    double hz;
+
+    qtest_writel(q, b + PLL_KICK0, 0x68ef3490);
+    qtest_writel(q, b + PLL_KICK1, 0xd172bc5a);
+    qtest_writel(q, b + PLL_CTRL, 0x00008013);
+    qtest_writel(q, b + PLL_HSDIV(0), 0x8000);  /* on, / 1 */
+    hz = dcc_count(q, d, 5) * (1e9 / STEP_NS);
+    /* the deviation must stand well above the +-2 of rounding */
+    g_assert_cmpfloat(hz * 0.062 * 3125e-9 * 0.04, >, 3);
+
+    /* down spread: SSMOD on (phase 0) and the DCC started together */
+    qtest_writel(q, b + PLL_SS_SPREAD, 0x000f001f);
+    qtest_writel(q, b + PLL_SS_CTRL, 0x00000010);
+    tri_check(q, d, hz, hz * (1 - 0.031), 0.062);
+
+    /* center spread, restarted from phase 0: the same triangle, mean = rate */
+    qtest_writel(q, b + PLL_SS_CTRL, 0x80000010);
+    qtest_writel(q, b + PLL_SS_CTRL, 0x00000000);
+    tri_check(q, d, hz, hz, 0.062);
+
+    /* bypassed: no triangle, the plain rate */
+    qtest_writel(q, b + PLL_SS_CTRL, 0x80000000);
+    tri_check(q, d, hz, hz, 0);
+    qtest_quit(q);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -235,5 +313,6 @@ int main(int argc, char **argv)
                    test_downspread_every_pll);
     qtest_add_func("/j784s4-pll-ss/conditions", test_conditions);
     qtest_add_func("/j784s4-pll-ss/sysclk", test_sysclk);
+    qtest_add_func("/j784s4-pll-ss/triangle", test_triangle);
     return g_test_run();
 }

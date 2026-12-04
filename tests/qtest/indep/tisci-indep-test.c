@@ -37,6 +37,7 @@
 
 #include "qemu/osdep.h"
 #include "libqtest.h"
+#include "qobject/qdict.h"
 
 /* ---- Secure proxy instances (TRM Table 2-1 memory map; workbook 203/204) */
 
@@ -1917,6 +1918,67 @@ static void test_rm_proxy_owner(void)
     qtest_quit(qts);
 }
 
+/*
+ * PROXY_CFG and the proxy target data firewall (4708, NAVSS0_PROXY_0, a
+ * channel per proxy page): TISCI rm_proxy grants proxy n's channel to its
+ * host when the host configures it ("firewall configured to allow the
+ * host IDs access", TISCI 12.02.03 BOARDCFG_RM resource assignment): after
+ * PROXY_CFG of proxy 1 by host 12, channel 1 is enabled with the host's
+ * Priv-ID 1 (non-secure context, as the RM grants a72_non_secure_
+ * supervisor), an access to PROXY_TARGET0_DATA page 1 by Priv-ID 1 passes
+ * and one by a Priv-ID no host holds is blocked.
+ */
+#define FWL4708(ch, w)  \
+    (0x45000000ULL + 4708 * 0x400ULL + (ch) * 0x20ULL + (w) * 4)
+#define PROXY_DATA(n)       (0x33000000ULL + (n) * 0x1000ULL)
+
+static uint64_t fwl_blocked(QTestState *qts)
+{
+    QDict *r = qtest_qmp(qts, "{ 'execute': 'qom-get', 'arguments': "
+                         "{ 'path': '/machine/soc/fwl', "
+                         "'property': 'blocked' } }");
+    uint64_t v = qdict_get_uint(r, "return");
+
+    qobject_unref(r);
+    return v;
+}
+
+static void fwl_who(QTestState *qts, int privid, bool secure)
+{
+    qtest_qom_set_bool(qts, "/machine/soc/fwl", "check-other", true);
+    qobject_unref(qtest_qmp(qts, "{ 'execute': 'qom-set', 'arguments': "
+                            "{ 'path': '/machine/soc/fwl', 'property': "
+                            "'other-privid', 'value': %d } }", privid));
+    qtest_qom_set_bool(qts, "/machine/soc/fwl", "other-secure", secure);
+    qtest_qom_set_bool(qts, "/machine/soc/fwl", "other-user", false);
+}
+
+static void test_rm_proxy_fwl_grant(void)
+{
+    QTestState *qts = start();
+    uint8_t pl[20] = { 0 };
+    uint64_t b;
+
+    /* before: channel 1 holds no grant of host 12 */
+    g_assert_cmphex(qtest_readl(qts, FWL4708(1, 1)), !=, 0x010b00);
+    put16(pl, 4, DEV_NAVSS0_PROXY_0);
+    put16(pl, 6, 1);
+    g_assert_true(xfer(qts, &ch_a72_2, MSG_RM_PROXY_CFG, pl, 20, NULL));
+    g_assert_cmphex(qtest_readl(qts, FWL4708(1, 0)) & 0xf, ==, 0xa);
+    g_assert_cmphex(qtest_readl(qts, FWL4708(1, 1)), ==, 0x010b00);
+    /* channel 0 (RM's boot entry) is untouched */
+    g_assert_cmphex(qtest_readl(qts, FWL4708(0, 1)), ==, 0xc52222);
+
+    fwl_who(qts, 1, false);
+    b = fwl_blocked(qts);
+    qtest_readl(qts, PROXY_DATA(1) + 4);
+    g_assert_cmpuint(fwl_blocked(qts), ==, b);
+    fwl_who(qts, 126, false);
+    qtest_readl(qts, PROXY_DATA(1) + 4);
+    g_assert_cmpuint(fwl_blocked(qts), ==, b + 1);
+    qtest_quit(qts);
+}
+
 /* ===================================================================== */
 /* Security services available on GP (security/firewall_api, runtime_debug) */
 /* ===================================================================== */
@@ -2052,6 +2114,7 @@ int main(int argc, char **argv)
     qtest_add_func("/tisci-indep/rm/udmap-tx-owner", test_rm_udmap_tx_owner);
     qtest_add_func("/tisci-indep/rm/psil-bad-nav", test_rm_psil_bad_nav);
     qtest_add_func("/tisci-indep/rm/proxy-owner", test_rm_proxy_owner);
+    qtest_add_func("/tisci-indep/rm/proxy-fwl-grant", test_rm_proxy_fwl_grant);
 
     qtest_add_func("/tisci-indep/sec/fwl-not-owner", test_sec_fwl_not_owner);
     qtest_add_func("/tisci-indep/sec/soc-uid", test_sec_soc_uid);

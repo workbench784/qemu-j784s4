@@ -19,7 +19,12 @@
  *  - PEC (CRC-8, x^8 + x^2 + x + 1, init 0): 7.3.3 Tables 7-3/7-4;
  *  - BIST and FAILSAFE: 7.4.1, 7.4.2, TEST_INFO Table 7-25;
  *  - I2C address 0x30-0x37 by the ADDR strap: 6.5, I2CADDR Table 7-90;
- *  - the OFF threshold (200 mV): SEQ_UP_THLD Table 7-167.
+ *  - the OFF threshold (200 mV): SEQ_UP_THLD Table 7-167;
+ *  - sequence logging: 7.3.8, 7.4.3.3, 7.4.3.4, INT_SEQ_* Tables 7-17 to
+ *    7-20, SEQ_REC_STAT/SEQ_OW_STAT/SEQ_ORD_STAT 7-27 to 7-29, the logs
+ *    and timestamps 7-38 to 7-85, VMON_MISC 7-95, IEN_SEQ_* 7-101 to
+ *    7-104, SEQ_REC_CTL 7-159, SEQ_SYNC/UP/DN_THLD 7-166 to 7-168, the
+ *    expected orders 7-169 to 7-200.
  * From TI's PDN guide SLVUCI2 (2.1, Figure 2-4): the TPS389006004-Q1 "SVS-A"
  * of TI's J784S4 power
  * design on WKUP_I2C0 with ACT and nSLEEP tied high (VDD_MCUIO_3V3),
@@ -36,14 +41,20 @@
  *  - QOM properties "mon1-microvolt" ... "mon6-microvolt" (settable at
  *    any time, the voltage seen on MONn, the differential MON-RS value
  *    for MON1/2), "bist-fail" (the BIST at POR fails), "soc-if"
- *    (DEV_CFG.SOC_IF), read-only "nirq" (the pin level).
+ *    (DEV_CFG.SOC_IF), "temperature" (junction, degC, default 25,
+ *    settable at any time), read-only "nirq" (the pin level).
+ *  - Thermal shutdown (6.5 TSD 155 degC typ, hysteresis 20; Tables
+ *    7-21, 7-105): above 155 degC the TSD fault is present until the
+ *    junction is back below 135 degC; INT_CONTROL.F_TSD latches it while
+ *    IEN_CONTROL.TSD is 1 (and so asserts NIRQ), a write-1-to-clear
+ *    clears it only once the fault has gone.
  *
- * Not modelled: the sequence logging (SEQ_*_LOG, SEQ_TIME_*, SYNC pin,
- * INT_SEQ_* faults never set, SEQ_REC_CTL.REC_START does nothing), the
- * NRST output (TPS389R0 only), comparator debounce (FLT_HF) and the LF
- * low-pass (FC_LF): faults are seen at once; threshold hysteresis
- * (6.5 VHYS); the runtime register CRC, TSD, NIRQ/SYNC pin, ECC, LDO,
- * oscillator and ADDR pin faults (their flags never set); BIST and
+ * Not modelled: the SYNC pin to other supervisors (the sequence count
+ * is this device's own; VMON_CTL.SYNC_RST/FORCE_SYNC do nothing), the
+ * NRST output (TPS389R0 only), the LF low-pass (FC_LF: an LF fault is
+ * seen as soon as the ADC code passes its threshold); the runtime
+ * register CRC, NIRQ/SYNC pin, ECC, LDO, oscillator and ADDR pin
+ * faults (their flags never set); BIST and
  * configuration-load time (done at once); auto-mask on ACT 1->0 and
  * SLEEP 1->0 (in those modes the masked faults are not monitored
  * anyway, Table 7-8); the TPS389008's channels 7/8 (registers stored).
@@ -108,6 +119,7 @@
 #define CH_OV_HF        1
 #define CH_UV_LF        2
 #define CH_OV_LF        3
+#define CH_FLT_HF       4
 #define B1_TI_CONTROL   0x9f
 #define B1_SEQ_REC_CTL  0xa0
 #define B1_AMSK_ON      0xa1
@@ -124,9 +136,13 @@
 #define VMON_MISC_REQ_PEC   0x02
 #define VMON_MISC_EN_PEC    0x01
 #define IEN_CONTROL_PEC     0x01
+#define IEN_CONTROL_TSD     0x04
 #define IEN_TEST_BIST_C     0x02
 #define IEN_TEST_BIST       0x01
 #define INT_CONTROL_F_PEC   0x01
+#define INT_CONTROL_F_TSD   0x04
+#define TSD_RISE            155     /* degC, 6.5 TSD typ */
+#define TSD_FALL            135     /* TSD - TSD Hys (20) */
 #define INT_TEST_I_BIST_C   0x02
 #define INT_TEST_BIST       0x01
 #define TEST_INFO_BIST_L    0x02
@@ -156,6 +172,7 @@ struct TPS389006State {
 
     qemu_irq nirq;
     QEMUTimer *amsk_timer;
+    QEMUTimer *deb_timer[NCH * 2];      /* HF debounce: UV n, OV NCH + n */
 
     uint8_t regs[2][256];       /* bank independent ones in regs[0] */
     uint8_t ptr;
@@ -169,12 +186,30 @@ struct TPS389006State {
     bool failsafe;
     bool bist_done;
     bool nirq_level;
+    uint8_t hf_raw;             /* HF comparator outputs, bit n: UV */
+    uint8_t hf_ovraw;           /* ... OV */
+    uint8_t hf_deb;             /* after the FLT_HF debounce */
+    uint8_t hf_ovdeb;
+    uint8_t lf_hold;            /* LF faults held by the hysteresis */
+    uint8_t lf_ovhold;
+    QEMUTimer *seq_timer;       /* end of a sequence recording */
+    int64_t seq_start_ns;       /* its start, for the timestamps */
+    int64_t sync_end_ns;        /* end of the present SYNC pulse */
+    uint8_t seq;                /* the sequence recorded, SEQ[1:0] */
+    uint8_t sync_count;         /* the tag counter (SEQ_ORD_STAT) */
+    uint8_t seq_tagged;         /* channels tagged in this recording */
+    uint8_t seq_above;          /* channels above the tagging threshold */
+    uint8_t seq_read[4];        /* SEQ_*_LOG[n] read since data came */
+    uint16_t ts_read;           /* SEQ_TIME_xSB read since data came */
+    bool seq_log_ok, seq_ts_ok; /* this recording may write the logs */
 
     /* board side */
     uint32_t uv[NCH];
     bool act_level, sleep_level;
     bool bist_fail;
     bool soc_if;
+    int32_t temperature;        /* junction, degC */
+    bool tsd_hot;               /* TSD fault present */
 };
 
 /*
@@ -379,23 +414,107 @@ static uint32_t tps389006_thr_uv(TPS389006State *s, int n, int off)
  */
 static uint8_t tps389006_cond(TPS389006State *s, int n)
 {
-    uint8_t *ch = &s->regs[1][B1_CH(n)];
-    uint8_t adc = tps389006_adc(s, n);
     uint8_t f = 0;
 
-    if (s->uv[n] < tps389006_thr_uv(s, n, CH_UV_HF)) {
+    if (s->hf_deb & (1 << n)) {
         f |= F_UVHF;
     }
-    if (s->uv[n] > tps389006_thr_uv(s, n, CH_OV_HF)) {
+    if (s->hf_ovdeb & (1 << n)) {
         f |= F_OVHF;
     }
-    if (adc < ch[CH_UV_LF]) {
+    if (s->lf_hold & (1 << n)) {
         f |= F_UVLF;
     }
-    if (adc > ch[CH_OV_LF]) {
+    if (s->lf_ovhold & (1 << n)) {
         f |= F_OVLF;
     }
     return f;
+}
+
+/*
+ * 6.5 VHYS_HF (typical): 5 mV up to 1.475 V on the pin, 9 mV up to
+ * 2.95 V, 17 mV above.
+ *
+ * HW-VERIFY(tps389006): the hysteresis is the typical value of its
+ * range, taken at the threshold voltage; TI: SNVSBM4D 6.5 gives VHYS_HF
+ * typical 5/9/17 mV, maximum 11/16/28 mV, "with respect of the
+ * tripoint"; check: ramp MON1 down through UV_HF and back up in 1 mV
+ * steps and note where INT_UVHF can be cleared
+ */
+static uint32_t tps389006_hyst_uv(uint32_t thr)
+{
+    return thr <= 1475000 ? 5000 : thr <= 2950000 ? 9000 : 17000;
+}
+
+/* FLT_HF[n] UV_DEB / OV_DEB code to ns: 0.1 us << code, 102.4 us max */
+static int64_t tps389006_deb_ns(uint8_t code)
+{
+    return 100LL << (code > 10 ? 10 : code);
+}
+
+/*
+ * The comparators (7.3.5): HF on the pin voltage with VHYS_HF, each
+ * output reaching the fault logic only once it has been stable for its
+ * FLT_HF debounce time (Table 7-114: "dont assert until output is
+ * stable for debounce time"); LF on the ADC code with VHYS_LF, which is
+ * two codes in either range (6.5: 10 mV at 1x, 40 mV at 4x).
+ *
+ * HW-VERIFY(tps389006): a fault output falls at once when the
+ * comparator releases (only the assertion is debounced); TI: Table
+ * 7-114 says only "dont assert until output is stable"; check: glitch
+ * MON1 below UV_HF for less than UV_DEB after a long fault and read
+ * INT_MONITOR.
+ */
+static void tps389006_comparators(TPS389006State *s)
+{
+    uint8_t *b1 = s->regs[1];
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    for (int n = 0; n < NCH; n++) {
+        uint8_t *ch = &b1[B1_CH(n)];
+        uint8_t bit = 1 << n;
+        uint32_t uvt = tps389006_thr_uv(s, n, CH_UV_HF);
+        uint32_t ovt = tps389006_thr_uv(s, n, CH_OV_HF);
+        uint8_t adc = tps389006_adc(s, n);
+        bool uv, ov;
+
+        uv = s->hf_raw & bit ? s->uv[n] < uvt + tps389006_hyst_uv(uvt)
+                             : s->uv[n] < uvt;
+        ov = s->hf_ovraw & bit ? s->uv[n] + tps389006_hyst_uv(ovt) > ovt
+                               : s->uv[n] > ovt;
+        if (uv != !!(s->hf_raw & bit)) {
+            s->hf_raw ^= bit;
+            s->hf_deb &= ~bit;
+            if (uv) {
+                timer_mod(s->deb_timer[n],
+                          now + tps389006_deb_ns(ch[CH_FLT_HF] & 0xf));
+            } else {
+                timer_del(s->deb_timer[n]);
+            }
+        }
+        if (ov != !!(s->hf_ovraw & bit)) {
+            s->hf_ovraw ^= bit;
+            s->hf_ovdeb &= ~bit;
+            if (ov) {
+                timer_mod(s->deb_timer[NCH + n],
+                          now + tps389006_deb_ns(ch[CH_FLT_HF] >> 4));
+            } else {
+                timer_del(s->deb_timer[NCH + n]);
+            }
+        }
+
+        if (s->lf_hold & bit ? adc < ch[CH_UV_LF] + 2 : adc < ch[CH_UV_LF]) {
+            s->lf_hold |= bit;
+        } else {
+            s->lf_hold &= ~bit;
+        }
+        if (s->lf_ovhold & bit ? adc + 2 > ch[CH_OV_LF]
+                               : adc > ch[CH_OV_LF]) {
+            s->lf_ovhold |= bit;
+        } else {
+            s->lf_ovhold &= ~bit;
+        }
+    }
 }
 
 static bool tps389006_nirq_asserted(TPS389006State *s)
@@ -434,6 +553,8 @@ static void tps389006_update(TPS389006State *s)
     static const uint8_t flag[4] = { B0_INT_UVHF, B0_INT_UVLF,
                                      B0_INT_OVHF, B0_INT_OVLF };
 
+    tps389006_comparators(s);
+
     /* 7.3.2: a channel leaves auto-mask once it is above UVLF */
     for (int n = 0; n < NCH; n++) {
         if ((s->amsk & (1 << n)) &&
@@ -471,6 +592,12 @@ static void tps389006_update(TPS389006State *s)
             }
         }
     }
+    /*
+     * HW-VERIFY(tps389006): during thermal shutdown the device keeps monitoring and answering I2C (only F_TSD is added), and F_TSD latches in every mode (also IDLE, SLEEP, failsafe); TI: SNVSBM4D 6.5 gives TSD 155 degC and 20 degC hysteresis, Table 7-21 F_TSD and Table 7-105 its enable, nothing on what else stops; check: heat the part above 155 degC with IEN_CONTROL = 0x04 and read bank 0 0x22 and 0x40-0x45
+     */
+    if (s->tsd_hot && (b1[B1_IEN_CONTROL] & IEN_CONTROL_TSD)) {
+        s->regs[0][B0_INT_CONTROL] |= INT_CONTROL_F_TSD;
+    }
     tps389006_set_nirq(s, false);
 }
 
@@ -484,12 +611,248 @@ static void tps389006_amsk_start(TPS389006State *s, uint8_t mask)
               (int64_t)ms * SCALE_MS);
 }
 
+static void tps389006_deb_timeout(void *opaque)
+{
+    TPS389006State *s = opaque;
+
+    /* a raw output with no debounce pending has been stable long enough */
+    for (int i = 0; i < NCH * 2; i++) {
+        if (timer_pending(s->deb_timer[i])) {
+            continue;
+        }
+        if (i < NCH) {
+            s->hf_deb |= s->hf_raw & (1 << i);
+        } else {
+            s->hf_ovdeb |= s->hf_ovraw & (1 << (i - NCH));
+        }
+    }
+    tps389006_update(s);
+}
+
 static void tps389006_amsk_timeout(void *opaque)
 {
     TPS389006State *s = opaque;
 
     s->amsk = 0;
     tps389006_update(s);
+}
+
+/*
+ * Sequence logging, 7.4.3.3 and 7.4.3.4. seq: 0 Power ON (ACT 0->1),
+ * 1 Power OFF (ACT 1->0), 2 Sleep Exit (SLEEP 0->1), 3 Sleep Entry
+ * (SLEEP 1->0), the SEQ[1:0] coding of Tables 7-27 and 7-159.
+ */
+#define B0_SEQ_REC_STAT     0x34
+#define B0_SEQ_OW_STAT      0x35
+#define B0_SEQ_ORD_STAT     0x36
+#define B0_SEQ_LOG(seq)     (0x50 + 0x10 * (seq))
+#define B0_SEQ_TIME(n)      (0x90 + 2 * (n))
+#define B0_INT_SEQ(seq)     (B0_INT_SEQ_ON + 2 * (seq))
+#define B1_IEN_SEQ(seq)     (0x17 + (seq))
+#define B1_SEQ_SYNC         0xa7
+#define B1_SEQ_UP_THLD      0xa8
+#define B1_SEQ_DN_THLD      0xa9
+#define B1_SEQ_EXP(seq)     (0xb0 + 0x10 * (seq))
+#define REC_STAT_ACTIVE     0x80
+#define REC_STAT_TS         0x10    /* TS_RDY, TS_OW, TS_ACK */
+#define REC_STAT_SEQ(seq)   (0x08 >> (seq))  /* *_RDY, *_OW, *_ACK */
+#define VMON_MISC_EN_TS_OW  0x08
+#define VMON_MISC_EN_SEQ_OW 0x04
+#define SEQ_REC_CTL_START   0x80
+#define SEQ_LSB_NS          50000   /* tSEQ_LSB, 7.3.8 Equation 3 */
+
+static uint8_t tps389006_seq_en(TPS389006State *s)
+{
+    return s->regs[1][B1_MON_CH_EN] & ((1 << NCH) - 1);
+}
+
+/*
+ * Whether channel n is above its tagging threshold: SEQ_UP_THLD for the
+ * rising sequences (ON, Sleep Exit), SEQ_DN_THLD for the falling ones;
+ * bit set: UV_LF[n], clear: the OFF threshold (Tables 7-167, 7-168).
+ */
+static bool tps389006_seq_above(TPS389006State *s, int n)
+{
+    bool up = !(s->seq & 1);
+    uint8_t sel = s->regs[1][up ? B1_SEQ_UP_THLD : B1_SEQ_DN_THLD];
+    uint32_t thr = sel & (1 << n) ? tps389006_thr_uv(s, n, CH_UV_LF)
+                                  : OFF_THRESHOLD_UV;
+
+    return s->uv[n] >= thr;
+}
+
+/*
+ * 7.4.3.3.1 step 5: tagging stops; REC_ACTIVE clears and the data
+ * written is flagged ready.
+ *
+ * HW-VERIFY(tps389006): SEQ_REC_STAT.SEQ keeps the last sequence recorded once REC_ACTIVE clears; TI: SNVSBM4D Table 7-27 "Current sequence being recorded", silent on its value between recordings; check: let ACT 1->0 record to its timeout and read SEQ_REC_STAT (0x34 here)
+ *
+ * HW-VERIFY(tps389006): at the timeout an enabled channel never tagged reads 0 in its log and is compared with its expected value like a tagged one; TI: SNVSBM4D 7.4.3.3.1 5c "If any rail has a tag not matching the configured value in SEQ_ON_EXP[N] register, NIRQ is asserted", silent on a rail that never passed its threshold; check: set SEQ_ON_EXP[1] = 1, IEN_SEQ_ON = 0x01, keep MON1 low through ACT 0->1 and the timeout, read SEQ_ON_LOG[1] and INT_SEQ_ON
+ */
+static void tps389006_seq_end(TPS389006State *s)
+{
+    uint8_t *b0 = s->regs[0], *b1 = s->regs[1];
+    uint8_t miss = tps389006_seq_en(s) & ~s->seq_tagged;
+
+    if (!(b0[B0_SEQ_REC_STAT] & REC_STAT_ACTIVE)) {
+        return;
+    }
+    timer_del(s->seq_timer);
+    if (s->seq_log_ok) {
+        for (int n = 0; n < NCH; n++) {
+            if ((miss & (1 << n)) &&
+                b0[B0_SEQ_LOG(s->seq) + n] != b1[B1_SEQ_EXP(s->seq) + n] &&
+                (b1[B1_IEN_SEQ(s->seq)] & (1 << n))) {
+                b0[B0_INT_SEQ(s->seq)] |= 1 << n;
+            }
+        }
+        b0[B0_SEQ_REC_STAT] |= REC_STAT_SEQ(s->seq);
+        s->seq_read[s->seq] = 0;
+    }
+    if (s->seq_ts_ok) {
+        b0[B0_SEQ_REC_STAT] |= REC_STAT_TS;
+        s->ts_read = 0;
+    }
+    b0[B0_SEQ_REC_STAT] &= ~REC_STAT_ACTIVE;
+}
+
+/*
+ * 7.4.3.3.1 step 1 (and the same for the other three sequences and for
+ * SEQ_REC_CTL.REC_START): the counter to 0, REC_ACTIVE and SEQ, the
+ * overwrite rules of VMON_MISC.EN_SEQ_OW/EN_TS_OW, the timer started.
+ *
+ * HW-VERIFY(tps389006): a recording allowed to write clears its SEQ_*_LOG and the SEQ_TIME registers at its start, a new transition while one records ends that one first (as at its timeout), and SEQ_TOUT times all four sequences; TI: SNVSBM4D 7.4.3.3.1 1c-1g "overwritten with new data", "(re)started", Table 7-1 names an enable and a sleep sequence timeout but the register map has only SEQ_TOUT_MSB/LSB; check: record ACT 0->1 with MON1 and MON2 rising, then again with only MON1 rising, and read SEQ_ON_LOG[2] and SEQ_TIME_xSB[2]; time REC_ACTIVE after a SLEEP edge
+ */
+static void tps389006_seq_start(TPS389006State *s, int seq)
+{
+    uint8_t *b0 = s->regs[0], *b1 = s->regs[1];
+    uint8_t misc = b1[B1_VMON_MISC];
+    uint32_t ms = ((b1[B1_SEQ_TOUT_MSB] << 8) | b1[B1_SEQ_TOUT_LSB]) + 1;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint8_t *stat = &b0[B0_SEQ_REC_STAT];
+
+    tps389006_seq_end(s);
+    s->seq = seq;
+    s->sync_count = 0;
+    b0[B0_SEQ_ORD_STAT] = 0;
+    s->seq_tagged = 0;
+    s->seq_above = 0;
+    for (int n = 0; n < NCH; n++) {
+        if (tps389006_seq_above(s, n)) {
+            s->seq_above |= 1 << n;
+        }
+    }
+    s->seq_log_ok = (misc & VMON_MISC_EN_SEQ_OW) ||
+                    !(*stat & REC_STAT_SEQ(seq));
+    if (*stat & REC_STAT_SEQ(seq)) {
+        b0[B0_SEQ_OW_STAT] |= REC_STAT_SEQ(seq);
+    }
+    s->seq_ts_ok = (misc & VMON_MISC_EN_TS_OW) || !(*stat & REC_STAT_TS);
+    if (*stat & REC_STAT_TS) {
+        b0[B0_SEQ_OW_STAT] |= REC_STAT_TS;
+    }
+    if (s->seq_log_ok) {
+        memset(&b0[B0_SEQ_LOG(seq)], 0, NCH);
+    }
+    if (s->seq_ts_ok) {
+        memset(&b0[B0_SEQ_TIME(0)], 0, 2 * NCH);
+    }
+    *stat = (*stat & 0x1f) | REC_STAT_ACTIVE | (seq << 5);
+    s->seq_start_ns = now;
+    timer_mod(s->seq_timer, now + (int64_t)ms * SCALE_MS);
+}
+
+/*
+ * 7.4.3.3.1 step 4: a channel passing its threshold in the sequence's
+ * direction is tagged with the SYNC count, its timestamp logged in
+ * 50 us steps, and the tag compared with SEQ_*_EXP[n] (INT_SEQ_* per
+ * IEN_SEQ_*), each only where the overwrite rules let it write.
+ *
+ * HW-VERIFY(tps389006): each tagging drives one SYNC pulse (SEQ_SYNC: 50 us + 10 us * code) whose falling edge counts, so the first rail is tagged 1 and rails passing within one pulse share a tag; TI: SNVSBM4D Table 7-29 "the number of SYNC falling edges detected, and used as tag value", 7.4.3.3.1 1a the counter reset to 0, silent on when one device pulses SYNC; check: one device, SEQ_SYNC = 0, raise MON1, then MON2 100 us later, then MON3 20 us after that, read SEQ_ON_LOG[1-3] and SEQ_ORD_STAT
+ */
+static void tps389006_seq_track(TPS389006State *s)
+{
+    uint8_t *b0 = s->regs[0], *b1 = s->regs[1];
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    bool up = !(s->seq & 1);
+    uint8_t en = tps389006_seq_en(s);
+
+    if (!(b0[B0_SEQ_REC_STAT] & REC_STAT_ACTIVE)) {
+        return;
+    }
+    for (int n = 0; n < NCH; n++) {
+        uint8_t bit = 1 << n;
+        bool above = tps389006_seq_above(s, n);
+        bool was = s->seq_above & bit;
+        int64_t t;
+
+        s->seq_above = above ? s->seq_above | bit : s->seq_above & ~bit;
+        if ((up ? !above || was : above || !was) ||
+            !(en & bit) || (s->seq_tagged & bit)) {
+            continue;
+        }
+        s->seq_tagged |= bit;
+        if (s->sync_count == 0 || now >= s->sync_end_ns) {
+            if (s->sync_count < 0xff) {
+                s->sync_count++;
+            }
+            s->sync_end_ns = now + (50 + 10 * b1[B1_SEQ_SYNC]) * SCALE_US;
+            b0[B0_SEQ_ORD_STAT] = s->sync_count;
+        }
+        if (s->seq_log_ok) {
+            b0[B0_SEQ_LOG(s->seq) + n] = s->sync_count;
+            if (s->sync_count != b1[B1_SEQ_EXP(s->seq) + n] &&
+                (b1[B1_IEN_SEQ(s->seq)] & bit)) {
+                b0[B0_INT_SEQ(s->seq)] |= bit;
+            }
+        }
+        if (s->seq_ts_ok) {
+            t = (now - s->seq_start_ns) / SEQ_LSB_NS;
+            t = MIN(t, 0xffff);
+            b0[B0_SEQ_TIME(n)] = t >> 8;
+            b0[B0_SEQ_TIME(n) + 1] = t;
+        }
+    }
+}
+
+static void tps389006_seq_timeout(void *opaque)
+{
+    TPS389006State *s = opaque;
+
+    tps389006_seq_end(s);
+    tps389006_update(s);
+}
+
+/*
+ * Tables 7-27: with EN_SEQ_OW (EN_TS_OW) set, *_RDY (TS_RDY) clears once
+ * the log (timestamp) registers of every enabled channel have been read.
+ */
+static void tps389006_seq_read(TPS389006State *s, uint8_t a)
+{
+    uint8_t *b0 = s->regs[0];
+    uint8_t misc = s->regs[1][B1_VMON_MISC];
+    uint8_t en = tps389006_seq_en(s);
+
+    if (a >= 0x50 && a < 0x90 && (a & 0xf) < NCH) {
+        int seq = (a >> 4) - 5;
+
+        s->seq_read[seq] |= 1 << (a & 0xf);
+        if ((misc & VMON_MISC_EN_SEQ_OW) && (s->seq_read[seq] & en) == en) {
+            b0[B0_SEQ_REC_STAT] &= ~REC_STAT_SEQ(seq);
+        }
+    } else if (a >= B0_SEQ_TIME(0) && a < B0_SEQ_TIME(NCH)) {
+        uint16_t want = 0;
+
+        s->ts_read |= 1 << (a - B0_SEQ_TIME(0));
+        for (int n = 0; n < NCH; n++) {
+            if (en & (1 << n)) {
+                want |= 3 << (2 * n);
+            }
+        }
+        if ((misc & VMON_MISC_EN_TS_OW) && (s->ts_read & want) == want) {
+            b0[B0_SEQ_REC_STAT] &= ~REC_STAT_TS;
+        }
+    }
 }
 
 /* 7.4.1: the result goes to TEST_INFO, INT_TEST (per IEN_TEST), FAILSAFE */
@@ -531,6 +894,18 @@ static void tps389006_por(TPS389006State *s)
     s->bist_done = false;
     s->amsk = 0;
     timer_del(s->amsk_timer);
+    for (int i = 0; i < NCH * 2; i++) {
+        timer_del(s->deb_timer[i]);
+    }
+    s->hf_raw = s->hf_ovraw = s->hf_deb = s->hf_ovdeb = 0;
+    s->lf_hold = s->lf_ovhold = 0;
+    timer_del(s->seq_timer);
+    s->seq = 0;
+    s->sync_count = 0;
+    s->seq_tagged = s->seq_above = 0;
+    memset(s->seq_read, 0, sizeof(s->seq_read));
+    s->ts_read = 0;
+    s->seq_log_ok = s->seq_ts_ok = false;
     if (s->regs[1][B1_TEST_CFG] & 0x03) {
         tps389006_bist(s);
     }
@@ -559,6 +934,7 @@ static uint8_t tps389006_read(TPS389006State *s, uint8_t a)
     if (bank == 1) {
         return s->regs[1][a];
     }
+    tps389006_seq_read(s, a);
     switch (a) {
     case B0_INT_SRC:
         return (b0[B0_INT_VENDOR] ? 0x80 : 0) |
@@ -643,6 +1019,10 @@ static bool tps389006_write(TPS389006State *s, uint8_t a, uint8_t v)
                 }
             }
         }
+        if (a == B0_INT_CONTROL && s->tsd_hot) {
+            /* Table 7-21: F_TSD clears only once the TSD fault has gone */
+            v &= ~INT_CONTROL_F_TSD;
+        }
         *r &= ~v;
         tps389006_update(s);
         return true;
@@ -695,9 +1075,25 @@ static bool tps389006_write(TPS389006State *s, uint8_t a, uint8_t v)
             tps389006_bist(s);
         }
         break;
-    case B1_SEQ_REC_CTL:
+    case B1_SEQ_REC_CTL: {
+        /* Table 7-159: the ACKs act only with overwrite disabled */
+        uint8_t misc = s->regs[1][B1_VMON_MISC];
+        uint8_t ack = 0;
+
+        if (!(misc & VMON_MISC_EN_TS_OW)) {
+            ack |= v & REC_STAT_TS;
+        }
+        if (!(misc & VMON_MISC_EN_SEQ_OW)) {
+            ack |= v & 0x0f;
+        }
+        s->regs[0][B0_SEQ_REC_STAT] &= ~ack;
+        s->regs[0][B0_SEQ_OW_STAT] &= ~ack;
         *r &= SEQ_REC_CTL_SEQ;  /* REC_START and the ACK bits read 0 */
+        if (v & SEQ_REC_CTL_START) {
+            tps389006_seq_start(s, (v & SEQ_REC_CTL_SEQ) >> 5);
+        }
         break;
+    }
     }
     tps389006_update(s);
     return true;
@@ -834,9 +1230,11 @@ static void tps389006_set_act(void *opaque, int n, int level)
     s->act = level;
     if (!old && s->act) {
         tps389006_amsk_start(s, s->regs[1][B1_AMSK_ON]);    /* ACT 0->1 */
+        tps389006_seq_start(s, 0);
     } else if (old && !s->act) {
         s->amsk = 0;
         timer_del(s->amsk_timer);
+        tps389006_seq_start(s, 1);
     }
     tps389006_update(s);
 }
@@ -849,6 +1247,9 @@ static void tps389006_set_sleep(void *opaque, int n, int level)
     s->sleep = level;
     if (s->act && !old && s->sleep) {
         tps389006_amsk_start(s, s->regs[1][B1_AMSK_EXS]);   /* SLEEP 0->1 */
+        tps389006_seq_start(s, 2);
+    } else if (s->act && old && !s->sleep) {
+        tps389006_seq_start(s, 3);                          /* SLEEP 1->0 */
     }
     tps389006_update(s);
 }
@@ -872,7 +1273,34 @@ static void tps389006_set_uv(Object *obj, Visitor *v, const char *name,
     }
     *uv = val;
     if (DEVICE(obj)->realized) {
+        tps389006_seq_track(TPS389006(obj));
         tps389006_update(TPS389006(obj));
+    }
+}
+
+static void tps389006_get_temp(Object *obj, Visitor *v, const char *name,
+                               void *opaque, Error **errp)
+{
+    visit_type_int32(v, name, &TPS389006(obj)->temperature, errp);
+}
+
+static void tps389006_set_temp(Object *obj, Visitor *v, const char *name,
+                               void *opaque, Error **errp)
+{
+    TPS389006State *s = TPS389006(obj);
+    int32_t t;
+
+    if (!visit_type_int32(v, name, &t, errp)) {
+        return;
+    }
+    s->temperature = t;
+    if (t > TSD_RISE) {
+        s->tsd_hot = true;
+    } else if (t < TSD_FALL) {
+        s->tsd_hot = false;
+    }
+    if (DEVICE(obj)->realized) {
+        tps389006_update(s);
     }
 }
 
@@ -933,17 +1361,25 @@ static void tps389006_init(Object *obj)
                             &s->uv[i]);
     }
     object_property_add_bool(obj, "nirq", tps389006_get_nirq, NULL);
+    s->temperature = 25;
+    object_property_add(obj, "temperature", "int32", &int32_type_info,
+                        tps389006_get_temp, tps389006_set_temp, NULL, NULL);
     qdev_init_gpio_out_named(DEVICE(obj), &s->nirq, "nirq", 1);
     qdev_init_gpio_in_named(DEVICE(obj), tps389006_set_act, "act", 1);
     qdev_init_gpio_in_named(DEVICE(obj), tps389006_set_sleep, "sleep", 1);
     s->amsk_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, tps389006_amsk_timeout,
                                  s);
+    for (int i = 0; i < NCH * 2; i++) {
+        s->deb_timer[i] = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                       tps389006_deb_timeout, s);
+    }
+    s->seq_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, tps389006_seq_timeout, s);
 }
 
 static const VMStateDescription vmstate_tps389006 = {
     .name = TYPE_TPS389006,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 4,
+    .minimum_version_id = 4,
     .fields = (const VMStateField[]) {
         VMSTATE_I2C_SLAVE(parent_obj, TPS389006State),
         VMSTATE_UINT8_2DARRAY(regs, TPS389006State, 2, 256),
@@ -961,6 +1397,26 @@ static const VMStateDescription vmstate_tps389006 = {
         VMSTATE_BOOL(nirq_level, TPS389006State),
         VMSTATE_UINT32_ARRAY(uv, TPS389006State, NCH),
         VMSTATE_TIMER_PTR(amsk_timer, TPS389006State),
+        VMSTATE_UINT8(hf_raw, TPS389006State),
+        VMSTATE_UINT8(hf_ovraw, TPS389006State),
+        VMSTATE_UINT8(hf_deb, TPS389006State),
+        VMSTATE_UINT8(hf_ovdeb, TPS389006State),
+        VMSTATE_UINT8(lf_hold, TPS389006State),
+        VMSTATE_UINT8(lf_ovhold, TPS389006State),
+        VMSTATE_TIMER_PTR_ARRAY(deb_timer, TPS389006State, NCH * 2),
+        VMSTATE_TIMER_PTR(seq_timer, TPS389006State),
+        VMSTATE_INT64(seq_start_ns, TPS389006State),
+        VMSTATE_INT64(sync_end_ns, TPS389006State),
+        VMSTATE_UINT8(seq, TPS389006State),
+        VMSTATE_UINT8(sync_count, TPS389006State),
+        VMSTATE_UINT8(seq_tagged, TPS389006State),
+        VMSTATE_UINT8(seq_above, TPS389006State),
+        VMSTATE_UINT8_ARRAY(seq_read, TPS389006State, 4),
+        VMSTATE_UINT16(ts_read, TPS389006State),
+        VMSTATE_BOOL(seq_log_ok, TPS389006State),
+        VMSTATE_BOOL(seq_ts_ok, TPS389006State),
+        VMSTATE_INT32(temperature, TPS389006State),
+        VMSTATE_BOOL(tsd_hot, TPS389006State),
         VMSTATE_END_OF_LIST()
     },
 };

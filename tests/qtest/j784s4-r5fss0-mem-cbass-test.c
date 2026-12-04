@@ -25,6 +25,16 @@
  * HW-VERIFY at isc_match()), region 1 does: Priv-ID 0x77, priv cleared.
  * pulsar0_mem_cbass_ERR records neither: MCU_CBASS0 decodes the hole.
  *
+ * /j784s4-r5fss0-mem-cbass/r5f-secure (TRM 3.2.3.1, 3.2.5, 9.2.2.2.3): an
+ * R5F core's secure bit, with its ISCs at reset, is the same at the
+ * null-error logger and at the CLEC (the model's reading,
+ * ti_j784s4_who_issued_secure(): MCU cores secure, MAIN cores
+ * non-secure). MCU R5FSS0 core 0, then MAIN R5FSS0 core 0, each store to
+ * the hole (a data abort; MCU_CBASS0_ERR DATA2 SECURE set for the MCU
+ * core, clear for the MAIN one) and read CLEC MRR_1 (S = 1 at reset:
+ * the MCU core reads 81010000h, the MAIN core's non-secure read takes a
+ * data abort).
+ *
  * The vCPUs run (TCG) with the tispl-mini firmware path so A72 CPU 0
  * waits in WFI, as j784s4-pulsar1-cbass-test (whose TISCI helpers these
  * are). Waits are bounded, 5 s each. The hole store takes the core's data
@@ -96,6 +106,12 @@ typedef struct R5 {
 
 /* MAIN R5FSS0 core 0 (j784s4-r5cores-test r5s[2]) */
 static const R5 r5_p0 = { 0x06, 339, 0x05c00000 };
+/* MCU R5FSS0 core 0 (j784s4-r5-qos-test r5s[0]) */
+static const R5 r5_mcu0 = { 0x01, 346, 0x41000000 };
+
+/* CLEC MRR_1 (TI U-Boot CLEC_MRR_REG(1)), S = 1 at reset */
+#define CLEC_MRR_1          0x78011000ULL
+#define MRR_RESET           0x81010000u
 
 typedef struct Msg {
     uint8_t b[MSG_BYTES];
@@ -263,6 +279,56 @@ static void put_prog(QTestState *qts, const R5 *r, uint32_t rd, uint32_t wr1,
     }
 }
 
+/*
+ * ARM, at the core's ATCM: vectors (reset to 0x40, data abort to 0x100,
+ * the others spin); SCTLR TE and V cleared; a store to HOLE_MCU, its
+ * abort flag (r11) to [out]; r1 = 0, r1 = [CLEC_MRR_1], r1 to [out + 4],
+ * its abort flag to [out + 8]; 0x600d to [out + 12]; wfi. The abort
+ * handler sets r11 and returns past the access.
+ */
+static void put_agree(QTestState *qts, const R5 *r, uint32_t out)
+{
+    static const uint32_t code[] = {
+        0xee110f10,         /* 0x40 mrc p15, 0, r0, c1, c0, 0: SCTLR */
+        0xe3c00101,         /* 0x44 bic r0, r0, #0x40000000: TE 0 */
+        0xe3c00a02,         /* 0x48 bic r0, r0, #0x2000: V 0 */
+        0xee010f10,         /* 0x4c mcr p15, 0, r0, c1, c0, 0 */
+        0xf57ff06f,         /* 0x50 isb */
+        0xe3a0b000,         /* 0x54 mov r11, #0 */
+        0xe59f2060,         /* 0x58 ldr r2, [pc, #0x60] -> 0xc0: out */
+        0xe59f3060,         /* 0x5c ldr r3, [pc, #0x60] -> 0xc4: hole */
+        0xe59f0060,         /* 0x60 ldr r0, [pc, #0x60] -> 0xc8: MRR_1 */
+        0xe583b000,         /* 0x64 str r11, [r3]: the hole store */
+        0xf57ff04f,         /* 0x68 dsb */
+        0xe582b000,         /* 0x6c str r11, [r2]: its abort flag */
+        0xe3a0b000,         /* 0x70 mov r11, #0 */
+        0xe3a01000,         /* 0x74 mov r1, #0 */
+        0xe5901000,         /* 0x78 ldr r1, [r0]: the CLEC read */
+        0xf57ff04f,         /* 0x7c dsb */
+        0xe5821004,         /* 0x80 str r1, [r2, #4] */
+        0xe582b008,         /* 0x84 str r11, [r2, #8]: its abort flag */
+        0xe306500d,         /* 0x88 movw r5, #0x600d */
+        0xe582500c,         /* 0x8c str r5, [r2, #12]: done */
+        0xe320f003,         /* 0x90 wfi */
+        0xeafffffd,         /* 0x94 b 0x90 */
+    };
+    const uint32_t lit[] = { out, (uint32_t)HOLE_MCU, (uint32_t)CLEC_MRR_1 };
+
+    qtest_writel(qts, r->soc, 0xea00000e);              /* b 0x40 */
+    for (int i = 1; i < 8; i++) {
+        qtest_writel(qts, r->soc + 4 * i, 0xeafffffe);  /* b . */
+    }
+    qtest_writel(qts, r->soc + 0x10, 0xea00003a);       /* b 0x100 */
+    for (int i = 0; i < ARRAY_SIZE(code); i++) {
+        qtest_writel(qts, r->soc + 0x40 + 4 * i, code[i]);
+    }
+    for (int i = 0; i < ARRAY_SIZE(lit); i++) {
+        qtest_writel(qts, r->soc + 0xc0 + 4 * i, lit[i]);
+    }
+    qtest_writel(qts, r->soc + 0x100, 0xe3a0b001);      /* mov r11, #1 */
+    qtest_writel(qts, r->soc + 0x104, 0xe25ef004);      /* subs pc, lr, #4 */
+}
+
 static QTestState *start(const char *args)
 {
     QTestState *qts = qtest_initf("-machine j784s4-evm,r5f=all,tispl=" FIT
@@ -376,11 +442,63 @@ static void test_isc_region(void)
     qtest_quit(qts);
 }
 
+/*
+ * Run @r's put_agree() program with its results at @out; return
+ * MCU_CBASS0_ERR DATA2 of its hole store.
+ */
+static uint32_t run_agree(QTestState *qts, const R5 *r, uint64_t out)
+{
+    uint32_t d2;
+
+    err_clear(qts, MCU_ERR);
+    release(qts, r);
+    g_assert_true(poll_word(qts, out + 12, 0x600d));
+    g_assert_cmphex(qtest_readl(qts, out), ==, 1);     /* the hole: abort */
+    g_assert_cmphex(qtest_readl(qts, MCU_ERR + RAW), ==, 1);
+    g_assert_cmphex(qtest_readl(qts, MCU_ERR + DATA0), ==, HOLE_MCU);
+    d2 = qtest_readl(qts, MCU_ERR + DATA2);
+    err_clear(qts, MCU_ERR);
+    return d2;
+}
+
+/*
+ * TRM 3.2.3.1 (the ISC passes the secure bit at reset), 3.2.5 (DATA2
+ * SECURE), 9.2.2.2.3 (a non-secure access to an S = 1 event's MRR is a
+ * privilege error): one secure bit per core on both paths.
+ */
+static void test_r5f_secure(void)
+{
+    QTestState *qts = start("");
+    const uint64_t out_m = DDR_OUT + 0x20, out_p = DDR_OUT + 0x40;
+    uint32_t d2;
+
+    prepare(qts, &r5_mcu0);
+    prepare(qts, &r5_p0);
+    put_agree(qts, &r5_mcu0, out_m);
+    put_agree(qts, &r5_p0, out_p);
+
+    /* MCU R5FSS0 core 0: ROUTEID 4076 (0xFEC), WRITE, PRIV, SECURE, 96 */
+    d2 = run_agree(qts, &r5_mcu0, out_m);
+    g_assert_cmphex(d2, ==, 0x0fec2360);
+    /* secure at the CLEC too: MRR_1 read, no abort */
+    g_assert_cmphex(qtest_readl(qts, out_m + 4), ==, MRR_RESET);
+    g_assert_cmphex(qtest_readl(qts, out_m + 8), ==, 0);
+
+    /* MAIN R5FSS0 core 0: ROUTEID 2689 (0xA81), WRITE, PRIV, 0xD4 */
+    d2 = run_agree(qts, &r5_p0, out_p);
+    g_assert_cmphex(d2, ==, 0x0a8122d4);
+    /* non-secure at the CLEC too: MRR_1 read refused (data abort) */
+    g_assert_cmphex(qtest_readl(qts, out_p + 4), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, out_p + 8), ==, 1);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("/j784s4-r5fss0-mem-cbass/err-regs", test_err_regs);
     qtest_add_func("/j784s4-r5fss0-mem-cbass/isc-pass-sec", test_isc_pass_sec);
     qtest_add_func("/j784s4-r5fss0-mem-cbass/isc-region", test_isc_region);
+    qtest_add_func("/j784s4-r5fss0-mem-cbass/r5f-secure", test_r5f_secure);
     return g_test_run();
 }

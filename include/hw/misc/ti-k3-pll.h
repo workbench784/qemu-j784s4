@@ -26,6 +26,7 @@ typedef struct TIK3Pll {
     bool kick0_ok;          /* KICK0 written with its key, KICK1 next */
     bool unlocked;
     int64_t lock_at;        /* virtual ns: STAT.LOCK from then, if PLL_EN */
+    int64_t ss_t0;          /* virtual ns the SSMOD last started: phase 0 */
 } TIK3Pll;
 
 struct TIK3PllState {
@@ -84,6 +85,13 @@ void ti_k3_pll_set_reg(TIK3PllState *s, unsigned slot, hwaddr off,
  */
 int64_t ti_k3_pll_ss_mean_ppb(TIK3PllState *s, unsigned slot);
 uint64_t ti_k3_pll_ss_hz(TIK3PllState *s, unsigned slot, uint64_t hz);
+/*
+ * Spread spectrum's triangle: the cycles a clock derived from PLL @slot,
+ * @hz unmodulated, gives between virtual times @ta and @tb (ns) beyond
+ * what its mean rate (ti_k3_pll_ss_hz()) gives; 0 with the SSMOD off.
+ */
+double ti_k3_pll_ss_dev_cycles(TIK3PllState *s, unsigned slot, uint64_t hz,
+                               int64_t ta, int64_t tb);
 /* The next device reset (a warm reset) leaves every register as it is. */
 void ti_k3_pll_keep_on_reset(TIK3PllState *s);
 /* The next device reset is a power-on: ti_k3_pll_keep_on_reset() undone. */

@@ -4,7 +4,7 @@
  * J784S4 firewall coverage (TRM SPRUJ52E appendix 20250628 sheets 004-006,
  * Start/End Address per interface) and the _GLB exception loggers (TRM
  * Tables 2-1 to 2-3, 03-2-memory-maps.md; PIDs from the register workbook 20250808).
- * Workbook-only firewalls 25, 2069, 2115, 2307, 2444, 2551, 2586, 2713, 2817, 2818, 2819, 2824: the ranges
+ * Workbook-only firewalls 25, 179, 1269, 1270, 2069, 2115, 2307, 2444, 2551, 2586, 2713, 2817, 2818, 2819, 2824: the ranges
  * of their region resets (register workbook 20250808, WORKBOOK_COVER).
  */
 static const TIJ784S4FwlGlb j784s4_fwl_glbs[] = {
@@ -65,6 +65,7 @@ static const TIJ784S4FwlCover j784s4_fwl_cover[] = {
     { 0x00000000000, 0x000000007ff,     1,    0,     0, TI_J784S4_FWL_PATH_ALL,   9 }, /* PSRAM2KECC0 RAM */
     { 0x00000000000, 0xffffffffffff,   257,    0,     0, TI_J784S4_FWL_PATH_A72SS0,  31 }, /* A72SS0 CPU_0_CPU_0_MSMC */
     { 0x00000000000, 0xffffffffffff,   259,    0,     0, TI_J784S4_FWL_PATH_A72SS1,  32 }, /* A72SS1 CPU_1_CPU_1_MSMC */
+    { 0x00000000000, 0xffffffffffff,   284,    0,     0, TI_J784S4_FWL_PATH_DRU0,  41 }, /* DRU0 DRU_0_MSMC */
     { 0x00000100000, 0x0000011ffff,     9,    0,     0, TI_J784S4_FWL_PATH_ALL,   9 }, /* CTRL_MMR0 CFG0 */
     { 0x00000200000, 0x000002003ff,     3,    0,     0, TI_J784S4_FWL_PATH_ALL,   9 }, /* PSRAMECC0 RAM */
     { 0x00000400000, 0x00000400fff,     5,    0,     0, TI_J784S4_FWL_PATH_ALL,   9 }, /* PSC0 psc */
@@ -914,6 +915,8 @@ static const TIJ784S4FwlCover j784s4_fwl_cover[] = {
     { 0x00040723000, 0x000407233ff,  1161,    0,     0, TI_J784S4_FWL_PATH_ALL,   4 }, /* MCU_I3C1 S_ECC_AGGR_CFG */
     { 0x0004072f000, 0x0004072f0ff,  1025,    0,     0, TI_J784S4_FWL_PATH_ALL,   4 }, /* MCU_R5FSS0_CORE0_ECC_AGGR EVNT_BUS_VBUSP_MMRS */
     { 0x00040730000, 0x000407303ff,  1268,    0,     0, TI_J784S4_FWL_PATH_ALL,   4 }, /* MCU_TIMEOUT_64B2 CFG */
+    { 0x00040731000, 0x00040731fff,  1269,    0,     0, TI_J784S4_FWL_PATH_ALL,   4 }, /* IVDC_INFRA_SAFEG_VBUSP_32B_REF_MCU2MAIN_INFRA_SAFEG CFG */
+    { 0x00040732000, 0x00040732fff,  1270,    0,     0, TI_J784S4_FWL_PATH_ALL,   4 }, /* IVDC_SOC_FW_SAFEG_VBUSP_32B_REF_FWMCU2MAIN_SAFEG CFG */
     { 0x00040736000, 0x000407363ff,  1274,    0,     0, TI_J784S4_FWL_PATH_ALL,   4 }, /* MCU_TIMEOUT_64B3 CFG */
     { 0x00040737000, 0x000407373ff,  1275,    0,     0, TI_J784S4_FWL_PATH_ALL,   4 }, /* MCU_TIMEOUT_64B4 CFG */
     { 0x00040800000, 0x00040800fff,  1168,    0,     0, TI_J784S4_FWL_PATH_ALL,   4 }, /* MCU_ESM0 CFG */
@@ -955,6 +958,7 @@ static const TIJ784S4FwlCover j784s4_fwl_cover[] = {
     { 0x00042404000, 0x000424043ff,   177,    0,     0, TI_J784S4_FWL_PATH_ALL,   2 }, /* WKUP_FW_CBASS0 ERR */
     { 0x00042410000, 0x000424103ff,   178,    0,     0, TI_J784S4_FWL_PATH_ALL,   2 }, /* WKUP_ECC_AGGR0 REGS */
     { 0x00042810000, 0x000428103ff,   135,    0,     0, TI_J784S4_FWL_PATH_ALL,   2 }, /* WKUP_VTM0 ECCAGGR_CFG */
+    { 0x00042900000, 0x00042900fff,   179,    0,     0, TI_J784S4_FWL_PATH_ALL,   2 }, /* IVDC_INFRA_SAFEG_VBUSP_32B_REF_WKUP2MAIN_INFRA_SAFEG CFG */
     { 0x00043000000, 0x0004301ffff,   131,    0,     0, TI_J784S4_FWL_PATH_ALL,   2 }, /* WKUP_CTRL_MMR0 CFG0 */
     { 0x00043600000, 0x0004360ffff,  1276,    0,     0, TI_J784S4_FWL_PATH_ALL,   4 }, /* MCU_SA3_SS0_SEC_PROXY_0 SEC_PROXY_SRC_TARGET_DATA */
     { 0x00043700000, 0x000437003ff,   562,    0,     0, TI_J784S4_FWL_PATH_ALL,   0 }, /* WKUP_SMS0_TIFS_ECC_AGGR_0 ECC_AGGR */

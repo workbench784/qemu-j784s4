@@ -160,8 +160,9 @@
  *   output-only WKUP_GPO buffers.
  * - Firewalls, the module's power and clock (the registers stay
  *   accessible when TISCI turns the device off; edges are seen at once,
- *   with no VBUS_CLK synchroniser; the WKUP_GPIO deep-sleep clock switch
- *   of WKUP_CTRL_MMR0 WKUP_GPIO_CLKSEL and WKUP_GPIO_CTRL WAKEN). The
+ *   with no VBUS_CLK synchroniser; the J784S4's WKUP_GPIO wake clock
+ *   WKUP_GPIO_CLKSEL is the SoC's, through the debounce function: a
+ *   transition holds 2 of its periods before it lands). The
  *   emulation suspend bits PCR SOFT/FREE are read-only (FREE 1: "GPIO
  *   runs free in emulation suspend", §12.1.2.3.4), so there is nothing
  *   to model.

@@ -48,6 +48,7 @@
 #include "libqtest.h"
 
 #define CPSW1           0x0c200000ULL
+#define CPSW1_PATH      "/machine/soc/main_cpsw1"
 #define NU              0x20000
 #define P0              0x21000
 #define P1              0x22000
@@ -57,6 +58,7 @@
 #define NU_CONTROL      0x004
 #define   NU_VLAN_AWARE         (1u << 1)
 #define   NU_P0_ENABLE          (1u << 2)
+#define   NU_P0_RX_PAD          (1u << 14)
 #define   NU_P0_TX_CRC_REMOVE   (1u << 13)
 #define NU_STAT_PORT_EN 0x014
 #define NU_VLAN_LTYPE   0x050
@@ -267,6 +269,9 @@ static void fdq_give(H *h, int i)
  * ALE cleared and enabled, both ports forwarding) and the UDMA with
  * @nfdq free descriptors. False when a PSI-L pairing is refused.
  */
+/* extra QEMU options for the next h_up() (a -global) */
+static const char *h_extra = "";
+
 static bool h_up(H *h, int nfdq)
 {
     int sv[2];
@@ -277,11 +282,12 @@ static bool h_up(H *h, int nfdq)
     h->fd = sv[0];
     cmd = g_strdup_printf("-machine j784s4-evm -m 4G -nodefaults "
                           "-nic hubport,id=mcunet,hubid=61 "
-                          "-nic socket,id=mainnet,fd=%d", sv[1]);
+                          "-nic socket,id=mainnet,fd=%d %s", sv[1], h_extra);
     h->qts = qtest_init(cmd);
     close(sv[1]);
 
-    wr(h, CPSW1 + NU + NU_CONTROL, NU_P0_ENABLE | NU_P0_TX_CRC_REMOVE);
+    wr(h, CPSW1 + NU + NU_CONTROL, NU_P0_ENABLE | NU_P0_RX_PAD |
+        NU_P0_TX_CRC_REMOVE);
     wr(h, CPSW1 + NU + NU_STAT_PORT_EN, 0x3);
     wr(h, CPSW1 + P1 + PN_MAC_CONTROL, MAC_UP);
     wr(h, CPSW1 + ALE + ALE_CONTROL, ALE_CLEAR_TABLE);
@@ -344,7 +350,9 @@ static void host_queue_ps(H *h, const uint8_t *f, size_t len, int to_port,
     unsigned i = h->txi++;
     uint64_t d = TXDESC(i % 32), b = TXBUF(i % 32);
 
-    qtest_memwrite(h->qts, b, f, len);
+    if (len) {
+        qtest_memwrite(h->qts, b, f, len);
+    }
     qtest_memset(h->qts, d, 0, 0x100);
     qtest_writel(h->qts, d + 0, PD_TYPE_HOST | (ps ? 4u << 22 : 0) | len);
     for (int k = 0; ps && k < 4; k++) {
@@ -544,7 +552,7 @@ static void test_tx_pri(void)
     g_assert_true(h_up(&h, 4));
     /* VLAN aware egress is CPSW_CONTROL's (12.2.1.2.6.4.1), as Linux */
     wr(&h, CPSW1 + NU + NU_CONTROL,
-       NU_P0_ENABLE | NU_P0_TX_CRC_REMOVE | NU_VLAN_AWARE);
+       NU_P0_ENABLE | NU_P0_RX_PAD | NU_P0_TX_CRC_REMOVE | NU_VLAN_AWARE);
     wr(&h, CPSW1 + ALE + ALE_CONTROL, ALE_ENABLE | ALE_VLAN_AWARE);
     e[0] = 0x3;                         /* members: ports 0 and 1 */
     e[1] = (2u << 28) | (100u << 16);   /* type VLAN, VID 100 */
@@ -726,6 +734,254 @@ static void test_eee(void)
     wr(&h, CPSW1 + SS_CONTROL, 0);
     g_assert_cmphex(rd(&h, CPSW1 + P1 + PN_EEE_STATUS), ==, 0x62);
     g_assert_cmphex(rd(&h, CPSW1 + P0 + PN_EEE_STATUS), ==, 0x60);
+    h_end(&h);
+}
+
+/*
+ * The EEE clock stop interface (TRM 12.2.1.2.6.14; sheet 69
+ * SUBSSYSTEM_STATUS EEE_CLKSTOP_ACK, CONTROL_REG EEE_PHY_ONLY): with the
+ * LPSC's EEE_CLKSTOP_REQ (GPIO in "eee-clkstop-req") high, ACK is set
+ * once the host port and port 1 are both in LPI, and stays set while REQ
+ * is high; REQ falling clears it and starts each port's LPI2WAKE count
+ * (counts of 500 ns as in test_eee). EEE_PHY_ONLY or EEE_EN cleared: no ACK.
+ */
+#define SS_STATUS       0x01c
+
+static void test_eee_clkstop(void)
+{
+    H h;
+
+    g_assert_true(h_up(&h, 4));
+    g_assert_cmphex(rd(&h, CPSW1 + SS_STATUS), ==, 0);
+    wr(&h, CPSW1 + NU + NU_EEE_PRESCALE, 100);
+    wr(&h, CPSW1 + P1 + PN_IDLE2LPI, 1000);
+    wr(&h, CPSW1 + P1 + PN_LPI2WAKE, 2000);
+    wr(&h, CPSW1 + P0 + PN_IDLE2LPI, 1000);
+    wr(&h, CPSW1 + P0 + PN_LPI2WAKE, 4000);
+    wr(&h, CPSW1 + SS_CONTROL, 1);              /* EEE_EN */
+    qtest_set_irq_in(h.qts, CPSW1_PATH, "eee-clkstop-req", 0, 1);
+    g_assert_cmphex(rd(&h, CPSW1 + SS_STATUS), ==, 0);   /* not in LPI */
+    qtest_clock_step(h.qts, 600000);
+    g_assert_cmphex(rd(&h, CPSW1 + P1 + PN_EEE_STATUS), ==, 0x76);
+    g_assert_cmphex(rd(&h, CPSW1 + P0 + PN_EEE_STATUS), ==, 0x76);
+    g_assert_cmphex(rd(&h, CPSW1 + SS_STATUS), ==, 1);   /* ACK */
+    wr(&h, CPSW1 + SS_STATUS, 0);                        /* read-only */
+    g_assert_cmphex(rd(&h, CPSW1 + SS_STATUS), ==, 1);
+    qtest_clock_step(h.qts, 1000000);
+    g_assert_cmphex(rd(&h, CPSW1 + SS_STATUS), ==, 1);
+
+    /* REQ falls: ACK clears, both ports count LPI2WAKE */
+    qtest_set_irq_in(h.qts, CPSW1_PATH, "eee-clkstop-req", 0, 0);
+    g_assert_cmphex(rd(&h, CPSW1 + SS_STATUS), ==, 0);
+    g_assert_cmphex(rd(&h, CPSW1 + P1 + PN_EEE_STATUS), ==, 0x7a);
+    g_assert_cmphex(rd(&h, CPSW1 + P0 + PN_EEE_STATUS), ==, 0x78);
+    qtest_clock_step(h.qts, 1100000);           /* port 1's 1 ms is over */
+    g_assert_cmphex(rd(&h, CPSW1 + P1 + PN_EEE_STATUS), ==, 0x63);
+    g_assert_cmphex(rd(&h, CPSW1 + P0 + PN_EEE_STATUS), ==, 0x78);
+
+    /* REQ high again: no ACK until the host port is in LPI too */
+    qtest_set_irq_in(h.qts, CPSW1_PATH, "eee-clkstop-req", 0, 1);
+    qtest_clock_step(h.qts, 500000);            /* port 1 in LPI */
+    g_assert_cmphex(rd(&h, CPSW1 + P1 + PN_EEE_STATUS), ==, 0x76);
+    g_assert_cmphex(rd(&h, CPSW1 + SS_STATUS), ==, 0);
+    qtest_clock_step(h.qts, 1500000);           /* P0: 2 ms wake + 0.5 ms */
+    g_assert_cmphex(rd(&h, CPSW1 + P0 + PN_EEE_STATUS), ==, 0x76);
+    g_assert_cmphex(rd(&h, CPSW1 + SS_STATUS), ==, 1);
+
+    /* EEE_EN cleared: ACK clears */
+    wr(&h, CPSW1 + SS_CONTROL, 0);
+    g_assert_cmphex(rd(&h, CPSW1 + SS_STATUS), ==, 0);
+    qtest_set_irq_in(h.qts, CPSW1_PATH, "eee-clkstop-req", 0, 0);
+
+    /* EEE_PHY_ONLY: the clock is not gated, no ACK; cleared: ACK */
+    wr(&h, CPSW1 + SS_CONTROL, 3);
+    g_assert_cmphex(rd(&h, CPSW1 + SS_CONTROL), ==, 3);
+    qtest_set_irq_in(h.qts, CPSW1_PATH, "eee-clkstop-req", 0, 1);
+    qtest_clock_step(h.qts, 600000);
+    g_assert_cmphex(rd(&h, CPSW1 + P0 + PN_EEE_STATUS), ==, 0x76);
+    g_assert_cmphex(rd(&h, CPSW1 + SS_STATUS), ==, 0);
+    wr(&h, CPSW1 + SS_CONTROL, 1);
+    g_assert_cmphex(rd(&h, CPSW1 + SS_STATUS), ==, 1);
+    qtest_set_irq_in(h.qts, CPSW1_PATH, "eee-clkstop-req", 0, 0);
+    g_assert_cmphex(rd(&h, CPSW1 + SS_STATUS), ==, 0);
+    h_end(&h);
+}
+
+/*
+ * The PHY's wakeup of the clock stop (TRM 12.2.1.2.6.14): port 1's RX_LPI
+ * is its PHY's receive LPI indication (GPIO in "phy-rx-lpi", high from the
+ * start as TI's reset value); while it is removed, ACK is not set ("all
+ * transmit and receive ports"); with ACK set, removing it asserts
+ * EEE_CLKSTOP_WAKEUP (GPIO out "eee-clkstop-wakeup"), which drops with
+ * ACK: REQ falling or EEE_EN cleared.
+ */
+static void test_eee_clkstop_wakeup(void)
+{
+    H h;
+
+    g_assert_true(h_up(&h, 4));
+    qtest_irq_intercept_out_named(h.qts, CPSW1_PATH, "eee-clkstop-wakeup");
+    wr(&h, CPSW1 + NU + NU_EEE_PRESCALE, 100);
+    wr(&h, CPSW1 + P1 + PN_IDLE2LPI, 1000);
+    wr(&h, CPSW1 + P1 + PN_LPI2WAKE, 2000);
+    wr(&h, CPSW1 + P0 + PN_IDLE2LPI, 1000);
+    wr(&h, CPSW1 + P0 + PN_LPI2WAKE, 4000);
+    wr(&h, CPSW1 + SS_CONTROL, 1);              /* EEE_EN */
+    g_assert_cmphex(rd(&h, CPSW1 + P1 + PN_EEE_STATUS), ==, 0x63);
+    qtest_set_irq_in(h.qts, CPSW1_PATH, "phy-rx-lpi", 0, 0);
+    g_assert_cmphex(rd(&h, CPSW1 + P1 + PN_EEE_STATUS), ==, 0x61);
+    g_assert_false(qtest_get_irq(h.qts, 0));   /* no ACK: no wakeup */
+
+    /* the PHY out of receive LPI: no ACK; back in LPI: ACK */
+    qtest_set_irq_in(h.qts, CPSW1_PATH, "eee-clkstop-req", 0, 1);
+    qtest_clock_step(h.qts, 600000);
+    g_assert_cmphex(rd(&h, CPSW1 + P1 + PN_EEE_STATUS), ==, 0x74);
+    g_assert_cmphex(rd(&h, CPSW1 + SS_STATUS), ==, 0);
+    qtest_set_irq_in(h.qts, CPSW1_PATH, "phy-rx-lpi", 0, 1);
+    g_assert_cmphex(rd(&h, CPSW1 + P1 + PN_EEE_STATUS), ==, 0x76);
+    g_assert_cmphex(rd(&h, CPSW1 + SS_STATUS), ==, 1);
+    g_assert_false(qtest_get_irq(h.qts, 0));
+
+    /* receive LPI removed with ACK: WAKEUP; it drops with ACK at REQ low */
+    qtest_set_irq_in(h.qts, CPSW1_PATH, "phy-rx-lpi", 0, 0);
+    g_assert_true(qtest_get_irq(h.qts, 0));
+    g_assert_cmphex(rd(&h, CPSW1 + SS_STATUS), ==, 1);
+    g_assert_cmphex(rd(&h, CPSW1 + P1 + PN_EEE_STATUS), ==, 0x74);
+    qtest_set_irq_in(h.qts, CPSW1_PATH, "eee-clkstop-req", 0, 0);
+    g_assert_false(qtest_get_irq(h.qts, 0));
+    g_assert_cmphex(rd(&h, CPSW1 + SS_STATUS), ==, 0);
+
+    /* again; EEE_EN cleared drops ACK and WAKEUP */
+    qtest_set_irq_in(h.qts, CPSW1_PATH, "phy-rx-lpi", 0, 1);
+    qtest_set_irq_in(h.qts, CPSW1_PATH, "eee-clkstop-req", 0, 1);
+    qtest_clock_step(h.qts, 3000000);
+    g_assert_cmphex(rd(&h, CPSW1 + SS_STATUS), ==, 1);
+    qtest_set_irq_in(h.qts, CPSW1_PATH, "phy-rx-lpi", 0, 0);
+    g_assert_true(qtest_get_irq(h.qts, 0));
+    wr(&h, CPSW1 + SS_CONTROL, 0);
+    g_assert_false(qtest_get_irq(h.qts, 0));
+    g_assert_cmphex(rd(&h, CPSW1 + SS_STATUS), ==, 0);
+    g_assert_cmphex(rd(&h, CPSW1 + P1 + PN_EEE_STATUS), ==, 0x60);
+    h_end(&h);
+}
+
+/*
+ * Header ECC and packet protect CRC of the CPSW2G RAMs (TRM 12.2.1.2.6.12,
+ * through MAIN_CPSW1's ECC aggregator, RAM IDs 0-3 the packet header
+ * RAMs): a forced single-bit error in a header RAM with an ECC_ERR_EN bit
+ * is reported with its row and bit, a bit of the ECC code (208-255) as
+ * bit 0, with the SEC event to the ESM (ECC_PULSE_INTR). With ECC_CRC_MODE
+ * no header bit is flipped; the next frame out has a protect CRC error:
+ * to the host dropped, to port 1 not delivered; TX_MEMORY_PROTECT_ERROR of
+ * the egress port counts it and raises STAT_PEND.
+ */
+#define ECC1_AGGR       0x02A22000ULL
+#define E1_VECTOR       0x008
+#define   E1_VEC_RD             (1u << 15)
+#define   E1_VEC_ADDR(a)        ((uint32_t)(a) << 16)
+#define E1_SEC_STATUS0  0x040
+#define E1_SEC_EN_SET0  0x080
+#define E1_CTRL         0x14
+#define E1_ERR_CTRL1    0x18
+#define E1_ERR_CTRL2    0x1c
+#define E1_ERR_STAT1    0x20
+#define E1_ERR_STAT2    0x24
+#define E1_CTRL_SEC     0x1cf           /* 0x187 | FORCE_SEC | ERROR_ONCE */
+#define ESM0_RAW_38     0x00700420ULL   /* event 38: MAIN_CPSW1 ECC SEC */
+#define NU_ECC_CRC_MODE (1u << 31)
+#define P0_ECC_ERR_EN_RX (1u << 15)
+#define P0_ECC_ERR_EN_TX (1u << 14)
+#define ST_TX_MEM_PROT  0x17c
+#define CPSW1_INTD_STAT 0x01500         /* bit 2: STAT_PEND */
+
+static void e1wr(QTestState *q, uint32_t ram, uint32_t off, uint32_t v)
+{
+    qtest_writel(q, ECC1_AGGR + E1_VECTOR, ram);
+    qtest_writel(q, ECC1_AGGR + off, v);
+}
+
+static uint32_t e1rd(QTestState *q, uint32_t ram, uint32_t off)
+{
+    qtest_writel(q, ECC1_AGGR + E1_VECTOR, ram | E1_VEC_RD | E1_VEC_ADDR(off));
+    return qtest_readl(q, ECC1_AGGR + off);
+}
+
+static void test_ecc_header(void)
+{
+    QTestState *q = qtest_init("-machine j784s4-evm -m 4G -nodefaults");
+
+    qtest_writel(q, ECC1_AGGR + E1_SEC_EN_SET0, 0xf);
+    e1wr(q, 1, E1_ERR_CTRL1, 7);
+    e1wr(q, 1, E1_ERR_CTRL2, 5);
+    e1wr(q, 1, E1_CTRL, E1_CTRL_SEC);           /* no ECC_ERR_EN: none */
+    g_assert_cmphex(qtest_readl(q, ECC1_AGGR + E1_SEC_STATUS0), ==, 0);
+    g_assert_cmphex(qtest_readl(q, ESM0_RAW_38) & (1u << 6), ==, 0);
+
+    qtest_writel(q, CPSW1 + P0 + PN_CONTROL, P0_ECC_ERR_EN_TX);
+    e1wr(q, 1, E1_CTRL, E1_CTRL_SEC);
+    g_assert_cmphex(qtest_readl(q, ECC1_AGGR + E1_SEC_STATUS0), ==, 0x2);
+    g_assert_cmphex(qtest_readl(q, ESM0_RAW_38) & (1u << 6), ==, 1u << 6);
+    g_assert_cmphex(e1rd(q, 1, E1_ERR_STAT1) >> 16, ==, 5);
+    g_assert_cmphex(e1rd(q, 1, E1_ERR_STAT2), ==, 7);
+
+    /* bit 230: in the ECC code, reported as bit 0 */
+    qtest_writel(q, CPSW1 + P0 + PN_CONTROL, P0_ECC_ERR_EN_RX);
+    e1wr(q, 2, E1_ERR_CTRL1, 3);
+    e1wr(q, 2, E1_ERR_CTRL2, 230);
+    e1wr(q, 2, E1_CTRL, E1_CTRL_SEC);
+    g_assert_cmphex(qtest_readl(q, ECC1_AGGR + E1_SEC_STATUS0), ==, 0x6);
+    g_assert_cmphex(e1rd(q, 2, E1_ERR_STAT1) >> 16, ==, 0);
+    g_assert_cmphex(e1rd(q, 2, E1_ERR_STAT2), ==, 3);
+
+    /* ECC_CRC_MODE: no header bit flipped, nothing reported */
+    qtest_writel(q, CPSW1 + NU + NU_CONTROL, NU_ECC_CRC_MODE);
+    e1wr(q, 3, E1_CTRL, E1_CTRL_SEC);
+    g_assert_cmphex(qtest_readl(q, ECC1_AGGR + E1_SEC_STATUS0), ==, 0x6);
+    qtest_quit(q);
+}
+
+static void test_ecc_protect(void)
+{
+    H h;
+    uint8_t f[64], b[2048];
+
+    g_assert_true(h_up(&h, 4));
+    wr(&h, CPSW1 + NU + NU_CONTROL, NU_P0_ENABLE | NU_P0_RX_PAD |
+       NU_P0_TX_CRC_REMOVE | NU_ECC_CRC_MODE);
+    wr(&h, CPSW1 + P0 + PN_CONTROL, P0_ECC_ERR_EN_RX);
+    g_assert_cmphex(rd(&h, CPSW1 + CPSW1_INTD_STAT) & 4, ==, 0);
+
+    /* host egress: dropped, counted, STAT_PEND; no ECC status */
+    e1wr(h.qts, 1, E1_ERR_CTRL2, 3);
+    e1wr(h.qts, 1, E1_CTRL, E1_CTRL_SEC);
+    sock_send(&h, f, bcast(f, 0x88b5, 60));
+    run(&h, 20);
+    g_assert_cmpuint(ring_occ(&h, R_RX), ==, 0);
+    g_assert_cmphex(rd(&h, CPSW1 + STATS(0) + ST_TX_MEM_PROT), ==, 1);
+    g_assert_cmphex(rd(&h, CPSW1 + CPSW1_INTD_STAT) & 4, ==, 4);
+    g_assert_cmphex(qtest_readl(h.qts, ECC1_AGGR + E1_SEC_STATUS0), ==, 0);
+    sock_send(&h, f, bcast(f, 0x88b5, 60));     /* ERROR_ONCE: good */
+    run(&h, 20);
+    g_assert_cmpuint(ring_occ(&h, R_RX), ==, 1);
+    g_assert_cmphex(rd(&h, CPSW1 + STATS(0) + ST_TX_MEM_PROT), ==, 1);
+    wr(&h, CPSW1 + STATS(0) + ST_TX_MEM_PROT, 1);  /* write to decrement */
+    g_assert_cmphex(rd(&h, CPSW1 + CPSW1_INTD_STAT) & 4, ==, 0);
+
+    /* Ethernet egress: not delivered (bad CRC), counted on port 1 */
+    e1wr(h.qts, 1, E1_CTRL, E1_CTRL_SEC);
+    host_send(&h, f, bcast(f, 0x88b5, 60), 1);
+    g_assert_false(sock_pending(&h));
+    g_assert_cmphex(rd(&h, CPSW1 + STATS(1) + ST_TX_MEM_PROT), ==, 1);
+    host_send(&h, f, bcast(f, 0x88b5, 60), 1);
+    g_assert_cmpint(sock_recv(&h, b, sizeof(b)), ==, 60);
+    g_assert_cmphex(rd(&h, CPSW1 + STATS(1) + ST_TX_MEM_PROT), ==, 1);
+
+    /* no ECC_ERR_EN: no protect error */
+    wr(&h, CPSW1 + P0 + PN_CONTROL, 0);
+    e1wr(h.qts, 1, E1_CTRL, E1_CTRL_SEC);
+    host_send(&h, f, bcast(f, 0x88b5, 60), 1);
+    g_assert_cmpint(sock_recv(&h, b, sizeof(b)), ==, 60);
+    g_assert_cmphex(rd(&h, CPSW1 + STATS(1) + ST_TX_MEM_PROT), ==, 1);
     h_end(&h);
 }
 
@@ -1327,7 +1583,7 @@ static void test_vlan_entry(void)
     addr(hm, 0x02, 0x60);
     /* VLAN aware egress is CPSW_CONTROL's (12.2.1.2.6.1.13), as Linux */
     wr(&h, CPSW1 + NU + NU_CONTROL,
-       NU_P0_ENABLE | NU_P0_TX_CRC_REMOVE | NU_VLAN_AWARE);
+       NU_P0_ENABLE | NU_P0_RX_PAD | NU_P0_TX_CRC_REMOVE | NU_VLAN_AWARE);
     wr(&h, CPSW1 + ALE + ALE_CONTROL, ALE_ENABLE | ALE_VLAN_AWARE);
 
     /* VLAN_FORCE_INGRESS_CHECK; port 1 not a member */
@@ -1403,7 +1659,7 @@ static void test_vlan_egress(void)
     addr(hm, 0x02, 0x60);
     /* VLAN aware egress is CPSW_CONTROL's (12.2.1.2.6.1.13), as Linux */
     wr(&h, CPSW1 + NU + NU_CONTROL,
-       NU_P0_ENABLE | NU_P0_TX_CRC_REMOVE | NU_VLAN_AWARE);
+       NU_P0_ENABLE | NU_P0_RX_PAD | NU_P0_TX_CRC_REMOVE | NU_VLAN_AWARE);
     wr(&h, CPSW1 + ALE + ALE_CONTROL, ALE_ENABLE | ALE_VLAN_AWARE);
     ale_vlan(&h, 63, 100, 0x3, 0, 0, 0, false, 0);
     wr(&h, CPSW1 + P0 + PN_PORT_VLAN, (3u << 13) | 100);
@@ -1424,7 +1680,8 @@ static void test_vlan_egress(void)
     g_assert_cmphex(lduw_be_p(b + 14), ==, (6u << 13) | 100);
 
     /* VLAN unaware: the tagged frame and an untagged one unchanged */
-    wr(&h, CPSW1 + NU + NU_CONTROL, NU_P0_ENABLE | NU_P0_TX_CRC_REMOVE);
+    wr(&h, CPSW1 + NU + NU_CONTROL, NU_P0_ENABLE | NU_P0_RX_PAD |
+        NU_P0_TX_CRC_REMOVE);
     wr(&h, CPSW1 + ALE + ALE_CONTROL, ALE_ENABLE);
     len = eth(f, BCAST, hm, 100, 2, 0x88b5, 64);
     host_send(&h, f, len, 0);
@@ -1502,7 +1759,7 @@ static void test_csum(void)
     wr(&h, CPSW1 + P0 + PN_CONTROL, P0_RX_CHECKSUM_EN);
     /* VLAN aware egress is CPSW_CONTROL's (12.2.1.2.6.1.13), as Linux */
     wr(&h, CPSW1 + NU + NU_CONTROL,
-       NU_P0_ENABLE | NU_P0_TX_CRC_REMOVE | NU_VLAN_AWARE);
+       NU_P0_ENABLE | NU_P0_RX_PAD | NU_P0_TX_CRC_REMOVE | NU_VLAN_AWARE);
     wr(&h, CPSW1 + ALE + ALE_CONTROL, ALE_ENABLE | ALE_VLAN_AWARE);
     ale_vlan(&h, 63, 100, 0x3, 0, 0, 0, false, 0);
     wr(&h, CPSW1 + P0 + PN_PORT_VLAN, 100);
@@ -1831,7 +2088,7 @@ static void test_est_ts_domain(void)
     wr(&h, CPSW1 + EST_FETCH(0), 0xff);
     wr(&h, CPSW1 + P1 + PN_CONTROL, PN_EST_PORT_EN);
     wr(&h, CPSW1 + NU + NU_CONTROL,
-       NU_P0_ENABLE | NU_P0_TX_CRC_REMOVE | NU_EST_EN);
+       NU_P0_ENABLE | NU_P0_RX_PAD | NU_P0_TX_CRC_REMOVE | NU_EST_EN);
     wr(&h, CPSW1 + P1 + PN_EST_CONTROL, EST_TS_EN);
     est_ts_expect(&h, 1, 0x5a);
     est_ts_expect(&h, 2, 0x5a);
@@ -1930,7 +2187,7 @@ static void test_rx_cef_long(void)
     g_assert_cmpuint(rd(&h, CPSW1 + STATS(1) + ST_RXGOOD), ==, 1);
 
     /* the same with P0_TX_CRC_REMOVE clear */
-    wr(&h, CPSW1 + NU + NU_CONTROL, NU_P0_ENABLE);
+    wr(&h, CPSW1 + NU + NU_CONTROL, NU_P0_ENABLE | NU_P0_RX_PAD);
     rx_long_expect(&h, 1515, 7);
     g_assert_cmpuint(rd(&h, CPSW1 + STATS(1) + ST_RXOVERSIZED), ==, 6);
 
@@ -1992,7 +2249,6 @@ static void test_rx_cef_long(void)
 #define MAC_TX_FLOW     0x10
 #define EM_FREE         0x1
 #define EM_SOFT         0x2
-#define CPSW1_PATH      "/machine/soc/main_cpsw1"
 
 /*
  * Port 1's MAC: PFC sent for the priorities in @rxpri (RX_FLOW_EN, PRI_CTL
@@ -2209,7 +2465,6 @@ static void test_pfc_blocks_total(void)
  * P0_RX_PAD, counted in port 0's RX bottom of FIFO drop from 17 bytes.
  */
 #define PD_W1_PASS_CRC  (1u << 27)
-#define NU_P0_RX_PAD    (1u << 14)
 #define NU_P0_RX_PASS_CRC_ERR (1u << 15)
 #define ST_RX_BOTTOM_DROP 0x84
 
@@ -2281,6 +2536,51 @@ static void test_pass_crc(void)
     g_assert_cmpint(sock_recv(&h, got, sizeof(got)), ==, -1);
     g_assert_cmpuint(rd(&h, CPSW1 + STATS(0) + ST_RX_BOTTOM_DROP), ==, 2);
     g_assert_cmpuint(rd(&h, CPSW1 + STATS(1) + ST_TXGOOD), ==, tx);
+    h_end(&h);
+}
+
+/*
+ * TRM SPRUJ52E 12.2.1.2.8.2: a host packet without PASS_CRC under 60
+ * bytes is padded with zeros to 60 (64 with the CRC port 1 adds) when
+ * CPSW_CONTROL P0_RX_PAD (bit 14) is set, and dropped when it is clear,
+ * counted in port 0's RX bottom of FIFO drop (12.2.1.2.6.18.1.15) from 17
+ * bytes (HW-VERIFY in ti-k3-cpsw.c on the bound).
+ */
+static void test_rx_pad(void)
+{
+    H h;
+    uint8_t f[128], got[RXBUFLEN];
+    uint32_t tx;
+
+    g_assert_true(h_up(&h, 8));
+    tx = rd(&h, CPSW1 + STATS(1) + ST_TXGOOD);
+    g_assert_cmpuint(rd(&h, CPSW1 + STATS(0) + ST_RX_BOTTOM_DROP), ==, 0);
+    long_frame(f, 42, 6);
+
+    /* P0_RX_PAD clear: 42 bytes dropped and counted, 17 too, 16 not */
+    wr(&h, CPSW1 + NU + NU_CONTROL, NU_P0_ENABLE | NU_P0_TX_CRC_REMOVE);
+    host_send_w1(&h, f, 42, 0);
+    g_assert_cmpint(sock_recv(&h, got, sizeof(got)), ==, -1);
+    g_assert_cmpuint(rd(&h, CPSW1 + STATS(0) + ST_RX_BOTTOM_DROP), ==, 1);
+    host_send_w1(&h, f, 17, 0);
+    g_assert_cmpint(sock_recv(&h, got, sizeof(got)), ==, -1);
+    g_assert_cmpuint(rd(&h, CPSW1 + STATS(0) + ST_RX_BOTTOM_DROP), ==, 2);
+    host_send_w1(&h, f, 16, 0);
+    g_assert_cmpint(sock_recv(&h, got, sizeof(got)), ==, -1);
+    g_assert_cmpuint(rd(&h, CPSW1 + STATS(0) + ST_RX_BOTTOM_DROP), ==, 2);
+    g_assert_cmpuint(rd(&h, CPSW1 + STATS(1) + ST_TXGOOD), ==, tx);
+
+    /* P0_RX_PAD set: the same 42 bytes go out zero padded to 60 */
+    wr(&h, CPSW1 + NU + NU_CONTROL,
+       NU_P0_ENABLE | NU_P0_TX_CRC_REMOVE | NU_P0_RX_PAD);
+    host_send_w1(&h, f, 42, 0);
+    g_assert_cmpint(sock_recv(&h, got, sizeof(got)), ==, 60);
+    g_assert_cmpmem(got, 42, f, 42);
+    for (int i = 42; i < 60; i++) {
+        g_assert_cmpuint(got[i], ==, 0);
+    }
+    g_assert_cmpuint(rd(&h, CPSW1 + STATS(1) + ST_TXGOOD), ==, tx + 1);
+    g_assert_cmpuint(rd(&h, CPSW1 + STATS(0) + ST_RX_BOTTOM_DROP), ==, 2);
     h_end(&h);
 }
 
@@ -2507,7 +2807,7 @@ static void test_crc_type(void)
     g_autofree Rx *rx = g_new0(Rx, 1);
 
     g_assert_true(h_up(&h, 8));
-    wr(&h, CPSW1 + NU + NU_CONTROL, NU_P0_ENABLE);
+    wr(&h, CPSW1 + NU + NU_CONTROL, NU_P0_ENABLE | NU_P0_RX_PAD);
     long_frame(f, 80, 3);
 
     sock_send(&h, f, 80);
@@ -2526,6 +2826,194 @@ static void test_crc_type(void)
     h_end(&h);
 }
 
+/*
+ * TRM SPRUJ52E 12.2.1.2.6.18.9 (the shared statistics, note 6 of the
+ * receive table): the unicast, multicast and broadcast columns count data
+ * frames, but a MAC control or pause frame with a multicast or broadcast
+ * destination counts in the multicast or broadcast statistic too. A pause
+ * frame to 01-80-C2-00-00-01 counts as good, multicast and pause; a MAC
+ * control frame of another opcode to ff-ff-ff-ff-ff-ff as good and
+ * broadcast; a pause to the port's own address (unicast) as good and
+ * pause, in neither group statistic.
+ */
+#define ST_RXBCAST      0x04
+#define ST_RXMCAST      0x08
+#define ST_RXPAUSE      0x0c
+
+static void group_ctl_expect(H *h, unsigned good, unsigned bc, unsigned mc,
+                             unsigned pause)
+{
+    g_assert_cmpuint(rd(h, CPSW1 + STATS(1) + ST_RXGOOD), ==, good);
+    g_assert_cmpuint(rd(h, CPSW1 + STATS(1) + ST_RXBCAST), ==, bc);
+    g_assert_cmpuint(rd(h, CPSW1 + STATS(1) + ST_RXMCAST), ==, mc);
+    g_assert_cmpuint(rd(h, CPSW1 + STATS(1) + ST_RXPAUSE), ==, pause);
+}
+
+static void test_rx_group_ctl_stats(void)
+{
+    static const uint8_t own[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
+    H h;
+    uint8_t f[60];
+    unsigned good, bc, mc, pause;
+
+    g_assert_true(h_up(&h, 8));
+    wr(&h, CPSW1 + P1 + PN_MAC_CONTROL, MAC_UP | MAC_TX_FLOW);
+    wr(&h, CPSW1 + P1 + PN_SA_H, 0x33221102);
+    wr(&h, CPSW1 + P1 + PN_SA_L, 0x5544);
+    good = rd(&h, CPSW1 + STATS(1) + ST_RXGOOD);
+    bc = rd(&h, CPSW1 + STATS(1) + ST_RXBCAST);
+    mc = rd(&h, CPSW1 + STATS(1) + ST_RXMCAST);
+    pause = rd(&h, CPSW1 + STATS(1) + ST_RXPAUSE);
+
+    wire_pause(&h, 1, 0, 0);                    /* to 01-80-C2-00-00-01 */
+    group_ctl_expect(&h, ++good, bc, ++mc, ++pause);
+
+    memset(f, 0, sizeof(f));                    /* opcode 2 to broadcast */
+    memset(f, 0xff, 6);
+    f[6] = 0x02;
+    f[11] = 0x01;
+    stw_be_p(f + 12, 0x8808);
+    stw_be_p(f + 14, 0x0002);
+    sock_send(&h, f, sizeof(f));
+    group_ctl_expect(&h, ++good, ++bc, mc, pause);
+
+    memset(f, 0, sizeof(f));                    /* pause to own address */
+    memcpy(f, own, 6);
+    f[6] = 0x02;
+    f[11] = 0x01;
+    stw_be_p(f + 12, 0x8808);
+    stw_be_p(f + 14, 0x0001);
+    sock_send(&h, f, sizeof(f));
+    group_ctl_expect(&h, ++good, bc, mc, ++pause);
+    g_assert_cmpint(host_flow(&h), <, 0);       /* none passed to host */
+    h_end(&h);
+}
+
+/*
+ * TRM SPRUJ52E 12.2.1.2.8.1: a host packet's length must be above zero.
+ * A zero-length packet on the transmit channel reaches no port: nothing
+ * on the wire, not counted as received by port 0 nor sent by port 1; the
+ * next packet on the channel leaves as usual.
+ */
+static void test_tx_zero_len(void)
+{
+    H h;
+    uint8_t f[64] = { 0 }, b[2048];
+    uint32_t p0good, p1tx;
+
+    g_assert_true(h_up(&h, 8));
+    p0good = rd(&h, CPSW1 + STATS(0) + ST_RXGOOD);
+    p1tx = rd(&h, CPSW1 + STATS(1) + ST_TXGOOD);
+    host_send(&h, f, 0, 1);
+    g_assert_false(sock_pending(&h));
+    g_assert_cmpuint(rd(&h, CPSW1 + STATS(0) + ST_RXGOOD), ==, p0good);
+    g_assert_cmpuint(rd(&h, CPSW1 + STATS(1) + ST_TXGOOD), ==, p1tx);
+
+    host_to_p1(&h, 60);
+    g_assert_cmpint(sock_recv(&h, b, sizeof(b)), ==, 60);
+    g_assert_cmpuint(rd(&h, CPSW1 + STATS(0) + ST_RXGOOD), ==, p0good + 1);
+    g_assert_cmpuint(rd(&h, CPSW1 + STATS(1) + ST_TXGOOD), ==, p1tx + 1);
+    h_end(&h);
+}
+
+/*
+ * TRM SPRUJ52E 12.2.1.2.6.10.10: "Ethernet port received frames shorter
+ * than 33 bytes are dropped in all cases", RX_CSF_EN and RX_CEF_EN set or
+ * not. A 32-byte frame (28 bytes and its FCS) reaches no port and is not
+ * counted as received; a 33-byte one reaches the host.
+ */
+static void test_rx_runt(void)
+{
+    H h;
+    uint8_t f[64];
+    uint32_t good, ctl;
+
+    g_assert_true(h_up(&h, 8));
+    good = rd(&h, CPSW1 + STATS(1) + ST_RXGOOD);
+    for (int i = 0; i < 2; i++) {
+        sock_send(&h, f, bcast(f, 0x88b5, 28));
+        g_assert_cmpint(host_flow(&h), <, 0);
+        g_assert_cmpuint(rd(&h, CPSW1 + STATS(1) + ST_RXGOOD), ==, good);
+        sock_send(&h, f, bcast(f, 0x88b5, 14));
+        g_assert_cmpint(host_flow(&h), <, 0);
+        g_assert_cmpuint(rd(&h, CPSW1 + STATS(1) + ST_RXGOOD), ==, good);
+        /* again with RX_CSF_EN (bit 23) and RX_CEF_EN (bit 22) */
+        ctl = rd(&h, CPSW1 + P1 + PN_MAC_CONTROL);
+        wr(&h, CPSW1 + P1 + PN_MAC_CONTROL, ctl | (3u << 22));
+    }
+    sock_send(&h, f, bcast(f, 0x88b5, 29));
+    g_assert_cmpint(host_flow(&h), >=, 0);
+    g_assert_cmpuint(rd(&h, CPSW1 + STATS(1) + ST_RXGOOD), ==, good + 1);
+    h_end(&h);
+}
+
+/*
+ * Undersized frames, 33-63 bytes with the FCS (TRM 12.2.1.2.6.10.10,
+ * 12.2.1.2.6.1.1, 12.2.1.2.6.18.1.9), with the "rx-short-frames" property
+ * (a socket frame of n bytes is n + 4 on the wire, unpadded): dropped
+ * and counted undersized while MAC_CONTROL RX_CSF_EN is clear; with it
+ * set, to the host as they came, counted undersized (not good), the
+ * source not learned. Under 33 still dropped, 64 a good frame.
+ */
+#define ST_RXUNDERSIZED 0x20
+#define MAC_RX_CSF_EN   (1u << 23)
+
+static void test_rx_short(void)
+{
+    H h;
+    uint8_t f[64];
+    static const uint8_t bc[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+    uint8_t a[6];
+    uint32_t w[3];
+    uint32_t good, und, ctl;
+    g_autofree Rx *rx = g_new0(Rx, 1);
+
+    h_extra = "-global ti-k3-cpsw.rx-short-frames=on";
+    g_assert_true(h_up(&h, 8));
+    h_extra = "";
+    good = rd(&h, CPSW1 + STATS(1) + ST_RXGOOD);
+    und = rd(&h, CPSW1 + STATS(1) + ST_RXUNDERSIZED);
+
+    /* RX_CSF_EN clear: 44 bytes on the wire dropped, counted undersized */
+    sock_send(&h, f, bcast(f, 0x88b5, 40));
+    g_assert_cmpint(host_flow(&h), <, 0);
+    g_assert_cmpuint(rd(&h, CPSW1 + STATS(1) + ST_RXUNDERSIZED), ==, und + 1);
+    g_assert_cmpuint(rd(&h, CPSW1 + STATS(1) + ST_RXGOOD), ==, good);
+
+    ctl = rd(&h, CPSW1 + P1 + PN_MAC_CONTROL);
+    wr(&h, CPSW1 + P1 + PN_MAC_CONTROL, ctl | MAC_RX_CSF_EN);
+    /* RX_CSF_EN: to the host unpadded, from an unknown source not learned */
+    addr(a, 0x02, 0xb0);
+    eth(f, bc, a, -1, 0, 0x88b5, 40);
+    f[39] = 0x5a;
+    sock_send(&h, f, 40);
+    g_assert_true(host_rx(&h, rx));
+    g_assert_cmpuint(rx->len, ==, 40);
+    g_assert_cmpmem(rx->data, 40, f, 40);
+    g_assert_cmpint(ale_find(&h, a, w), <, 0);
+    g_assert_cmpuint(rd(&h, CPSW1 + STATS(1) + ST_RXUNDERSIZED), ==, und + 2);
+    g_assert_cmpuint(rd(&h, CPSW1 + STATS(1) + ST_RXGOOD), ==, good);
+
+    /* 63 bytes on the wire: still undersized */
+    sock_send(&h, f, bcast(f, 0x88b5, 59));
+    g_assert_true(host_rx(&h, rx));
+    g_assert_cmpuint(rx->len, ==, 59);
+    g_assert_cmpuint(rd(&h, CPSW1 + STATS(1) + ST_RXUNDERSIZED), ==, und + 3);
+
+    /* 32 bytes on the wire: dropped in all cases, counted nowhere */
+    sock_send(&h, f, bcast(f, 0x88b5, 28));
+    g_assert_cmpint(host_flow(&h), <, 0);
+    g_assert_cmpuint(rd(&h, CPSW1 + STATS(1) + ST_RXUNDERSIZED), ==, und + 3);
+
+    /* 64 bytes: a good frame */
+    sock_send(&h, f, bcast(f, 0x88b5, 60));
+    g_assert_true(host_rx(&h, rx));
+    g_assert_cmpuint(rx->len, ==, 60);
+    g_assert_cmpuint(rd(&h, CPSW1 + STATS(1) + ST_RXUNDERSIZED), ==, und + 3);
+    g_assert_cmpuint(rd(&h, CPSW1 + STATS(1) + ST_RXGOOD), ==, good + 1);
+    h_end(&h);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -2533,6 +3021,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ti-k3-cpsw2g-host/tx-pri", test_tx_pri);
     qtest_add_func("/ti-k3-cpsw2g-host/msk-mux", test_msk_mux);
     qtest_add_func("/ti-k3-cpsw2g-host/eee", test_eee);
+    qtest_add_func("/ti-k3-cpsw2g-host/eee-clkstop", test_eee_clkstop);
     qtest_add_func("/ti-k3-cpsw2g-host/rate", test_rate);
     qtest_add_func("/ti-k3-cpsw2g-host/rx-flow", test_rx_flow);
     qtest_add_func("/ti-k3-cpsw2g-host/security", test_security);
@@ -2555,6 +3044,16 @@ int main(int argc, char **argv)
     qtest_add_func("/ti-k3-cpsw2g-host/rx-rate-limit-err-exempt",
                    test_rx_rate_limit_err_exempt);
     qtest_add_func("/ti-k3-cpsw2g-host/pass-crc", test_pass_crc);
+    qtest_add_func("/ti-k3-cpsw2g-host/rx-group-ctl-stats",
+                   test_rx_group_ctl_stats);
+    qtest_add_func("/ti-k3-cpsw2g-host/tx-zero-len", test_tx_zero_len);
+    qtest_add_func("/ti-k3-cpsw2g-host/rx-runt", test_rx_runt);
+    qtest_add_func("/ti-k3-cpsw2g-host/rx-short", test_rx_short);
+    qtest_add_func("/ti-k3-cpsw2g-host/rx-pad", test_rx_pad);
     qtest_add_func("/ti-k3-cpsw2g-host/crc-type", test_crc_type);
+    qtest_add_func("/ti-k3-cpsw2g-host/eee-clkstop-wakeup",
+                   test_eee_clkstop_wakeup);
+    qtest_add_func("/ti-k3-cpsw2g-host/ecc-header", test_ecc_header);
+    qtest_add_func("/ti-k3-cpsw2g-host/ecc-protect", test_ecc_protect);
     return g_test_run();
 }

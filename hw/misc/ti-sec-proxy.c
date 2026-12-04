@@ -74,8 +74,9 @@
  *     TARGET and ORDERID registers and per thread CTL MAX_CNT/QUEUE,
  *     EVT_MAP and DST are stored with TI's resets, DIR reads the model's
  *     direction (a write that would turn a thread round is logged, not
- *     taken); buffer and target are not used, and the threads the DMSC
- *     sends and takes on (TI's allocation) keep their fixed routing;
+ *     taken); BUFFER_L/H place the external buffer (ti_sec_proxy_ext_msg()),
+ *     TARGET is not used, and the threads the DMSC sends and takes on
+ *     (TI's allocation) keep their fixed routing;
  *   - the queue route (since 2026-12-01; ti_sec_proxy_route()): an
  *     outbound thread with no firmware receiver sends its message to the
  *     target queue its THREAD_CTL QUEUE names (TRM 10.2.6.2.1.1,
@@ -87,10 +88,20 @@
  *     are its THREAD_CTL MAX_CNT (written MAX_CNT loads them and
  *     allocates the thread), a send takes one, a completion with none
  *     left keeps the message (10.2.6.2.6.1). A queue no inbound thread
- *     of the proxy takes is a ring of the ring accelerator in hardware:
- *     not reached from here (logged under -d unimp, the credit kept).
+ *     of the proxy takes is a ring of the ring accelerator: the 64-byte
+ *     target write burst (10.2.6.2.1.1 eq. 17, ti_sec_proxy_burst())
+ *     pushes the message, private word first, to the ring at TARGET +
+ *     queue * 4 KB of the linked ring accelerator's FIFOS window
+ *     (ti_sec_proxy_set_target_ring()), taking a credit; a burst the
+ *     ring does not take loses the message, the credit kept; one outside
+ *     the window is logged under -d unimp.
  *     The route needs THREAD_DST written since the reset (the reset's
  *     QUEUE 0 / DST 0 everywhere is not TIFS's boot programming);
+ *   - an inbound thread on the queue route holds messages past its depth
+ *     (the rest of its target ring, up to SEC_PROXY_SPILL_MAX); its count
+ *     CUR_CNT saturates at 255 and loses the arrivals past it, so after a
+ *     saturate it reads 0 (the empty message) with messages still in the
+ *     ring, read once later arrivals count again (TRM 10.2.6.2.2.1);
  *   - when num-threads windows fill the scfg region exactly, the control
  *     register of the last thread (at 0x1000 * num-threads) lies outside
  *     it (the J784S4's 370 threads fit their 2 MiB regions, its MCU
@@ -128,6 +139,7 @@
 #include "qemu/log.h"
 #include "qapi/error.h"
 #include "hw/intc/ti-k3-inta.h"
+#include "hw/dma/ti-k3-ringacc.h"
 #include "hw/core/irq.h"
 #include "system/address-spaces.h"
 #include "qemu/bswap.h"
@@ -268,6 +280,19 @@ static int ti_sec_proxy_list_find(const uint32_t *l, uint32_t n, uint32_t t)
     return -1;
 }
 
+/*
+ * RT STATUS CUR_CNT: an outbound thread's credits; an inbound thread's
+ * pending messages as its count saw them. TRM SPRUJ52E 10.2.6.2.2.1: "The
+ * credit count saturates at 255, so if there can be more messages in the
+ * system for that proxy thread than 255 then multiple proxy threads
+ * should be used, or the count can become mismatched after a saturate."
+ */
+static uint32_t ti_sec_proxy_cur(const struct TISecProxyThreadInfo *ti)
+{
+    return ti->is_outbound ? ti->num_messages :
+           ti->num_messages + ti->num_spill - ti->lost;
+}
+
 /* Slot of the n-th message of a read thread, n = 0 the oldest. */
 static uint32_t *ti_sec_proxy_slot(struct TISecProxyThreadInfo *ti,
                                    uint32_t n)
@@ -394,6 +419,7 @@ static void ti_sec_proxy_unrealize(DeviceState *dev)
 
     for (uint32_t i = 0; i < s->num_threads; ++i) {
         g_clear_pointer(&s->thread_info[i].queue, g_free);
+        g_clear_pointer(&s->thread_info[i].spill, g_free);
     }
 }
 
@@ -444,12 +470,31 @@ static size_t ti_sec_proxy_queue_msg(TISecProxyState *sp, uint16_t thread_id,
     if (!ti->is_outbound) {
         uint32_t *slot;
 
-        if (ti->num_messages >= ti->depth) {
+        if (ti->num_messages >= ti->depth &&
+            (!(word0 & SEC_PROXY_ROUTED) ||
+             ti->num_spill >= SEC_PROXY_SPILL_MAX)) {
             qemu_log_mask(LOG_GUEST_ERROR,
                           "ti-sec-proxy: read thread %u full (%u messages, "
                           "the host has not read them), message dropped\n",
-                          thread_id, ti->depth);
+                          thread_id, ti->depth + ti->num_spill);
             return 0;
+        }
+        if (ti_sec_proxy_cur(ti) >= 255) {
+            /* the count saturates; the message is kept all the same */
+            /* HW-VERIFY(tisci): a message arriving at an inbound secure proxy thread whose CUR_CNT is 255 is still kept in its ring and read once the count lets it (CUR_CNT back above 0 by a later message), the oldest first; TI: TRM SPRUJ52E 10.2.6.2.2.1 says the count saturates at 255 and "can become mismatched after a saturate", not what becomes of the message; check: from TIFS's side route two free outbound threads (MAX_CNT 200 and 100) to one inbound thread on a ring of 512 elements, send 300 messages, read RT STATUS CUR_CNT (255), read 255 messages, CUR_CNT 0 and the next read all 0s, then send one more: the read gets the 256th message sent */
+            ti->lost++;
+        }
+        if (ti->num_messages >= ti->depth) {
+            ti->spill = g_renew(uint32_t, ti->spill, (ti->num_spill + 1) *
+                                SEC_PROXY_MSG_MAX_WORDS);
+            slot = &ti->spill[ti->num_spill * SEC_PROXY_MSG_MAX_WORDS];
+            memset(slot, 0, SEC_PROXY_MSG_MAX_WORDS * sizeof(uint32_t));
+            slot[0] = word0;
+            memcpy(&slot[1], words, nbytes);
+            ti->num_spill++;
+            qemu_irq_raise(sp->irq_evt);
+            ti_sec_proxy_events(sp, ti);
+            return ti_sec_proxy_cur(ti);
         }
         slot = ti_sec_proxy_slot(ti, ti->num_messages);
         memset(slot, 0, SEC_PROXY_MSG_MAX_WORDS * sizeof(uint32_t));
@@ -467,7 +512,7 @@ static size_t ti_sec_proxy_queue_msg(TISecProxyState *sp, uint16_t thread_id,
 
     ti->num_messages++;
     ti_sec_proxy_events(sp, ti);
-    return ti->num_messages;
+    return ti_sec_proxy_cur(ti);
 }
 
 size_t ti_sec_proxy_push_msg(TISecProxyState *sp, uint16_t thread_id,
@@ -502,7 +547,140 @@ size_t ti_sec_proxy_push_msg(TISecProxyState *sp, uint16_t thread_id,
  * before.
  */
 /* HW-VERIFY(tisci): a message completed on an outbound secure proxy thread whose THREAD_CTL QUEUE equals the QUEUE of the inbound thread its THREAD_DST names is read on that inbound thread (CUR_CNT +1, the private word's SRC_THR 9:0 the sending thread), the sender's CUR_CNT drops by one and comes back when the message is read; TI: TRM SPRUJ52E 10.2.6.2.1.1 (writes to the queue's tail, reads from its head), 10.2.6.2.2.1-2 (credits, private word), workbook THREAD_DST (the thread its messages go to, by queue number); that the message reaches the destination only through a ring of the ring accelerator programmed for it, and what DST does beyond naming the thread, TI does not say; check: from TIFS's side (CCS on the MCU R5F with the main proxy's SCFG writable) give two free main proxy threads, outbound 300 and inbound 301 (DIR 1), MAX_CNT 2 and QUEUE of a free ring set up in NAVSS0_RINGACC0, THREAD_DST(300) = 301, write a 60-byte message to 0x32D2C004-0x32D2C03C, then read RT STATUS 0x3252C000 (CUR_CNT 1 expected) and 0x3252D000 (CUR_CNT 1), the message at 0x32D2D004 with word 0 bits 9:0 = 300 (0x12C) */
-static void ti_sec_proxy_route(TISecProxyState *s, int j)
+/*
+ * The target burst of a queue-route message whose queue no inbound proxy
+ * thread here reads (TRM SPRUJ52E 10.2.6.2.1.1 eq. 17): the 64-byte
+ * message, word 0 the private word (SRC_THR 9:0 the sender, 10.2.6.2.2.2),
+ * is written at TARGET + queue * 4 KB + 0x400 - 64, bursting to 0x3FF of
+ * the queue's 4 KB: the tail space of a ring's FIFO window, one push. It
+ * carries the permissions of the message's final byte write (10.2.6.2.7).
+ * Sent: the sender's credit is taken; it comes back when an inbound proxy
+ * thread reads the message (10.2.6.2.2.1). Returns false when the burst
+ * does not reach a ring the model links (logged under -d unimp).
+ */
+static bool ti_sec_proxy_burst(TISecProxyState *s, int j, uint32_t q,
+                               MemTxAttrs attrs)
+{
+    struct TISecProxyThreadInfo *src = &s->thread_info[j];
+    uint32_t len = SEC_PROXY_MSG_MAX_WORDS * sizeof(uint32_t);
+    uint64_t target = ((uint64_t)(s->scfg_glb[3] &
+                                  R_SEC_PROXY_0_target_h_TARGET_H_MASK) << 32) |
+                      s->scfg_glb[2];
+    uint64_t addr = target + (uint64_t)q * 0x1000 + 0x400 - len;
+    uint8_t buf[SEC_PROXY_MSG_MAX_WORDS * sizeof(uint32_t)];
+    MemTxResult res;
+
+    if (!s->target_ringacc || addr < s->target_fifos ||
+        (addr - s->target_fifos) % 0x1000 != 0x400 - len) {
+        return false;
+    }
+    stl_le_p(buf, j & R_SEC_PROXY_0_thread_private_SRC_THR_MASK);
+    for (int w = 1; w < SEC_PROXY_MSG_MAX_WORDS; w++) {
+        stl_le_p(buf + 4 * w, src->current_message[w]);
+    }
+    res = ti_k3_ringacc_bus_burst(s->target_ringacc,
+                                  (addr - s->target_fifos) / 0x1000, true,
+                                  buf, len, attrs);
+    if (res == MEMTX_DECODE_ERROR) {
+        return false;
+    }
+    if (res != MEMTX_OK) {
+        /* HW-VERIFY(secproxy): a target write burst the ring accelerator does not take (ring not configured, full, or its memory faulting) loses the message and leaves the sender's credit; TI: TRM SPRUJ52E 10.2.6.2.12 describes only the target read's bus error (corrupt data, credit to thread 0), not a write's; check: from TIFS's side route a free outbound main proxy thread (QUEUE q, THREAD_DST a thread not reading q) to ring 768+q of NAVSS0_RINGACC0 left unconfigured, send one message, read RT STATUS CUR_CNT of the sender (credit unchanged expected) and the ring's RT OCC (0) */
+        qemu_log_mask(LOG_GUEST_ERROR, "ti-sec-proxy: thread %d: target "
+                      "burst to 0x%" PRIx64 " (queue %u) not taken by the "
+                      "ring accelerator, message lost, credit kept\n", j,
+                      addr, q);
+        return true;
+    }
+    src->num_messages--;
+    ti_sec_proxy_events(s, src);
+    return true;
+}
+
+/*
+ * The ring an inbound thread reads beyond the proxy's own messages: its
+ * THREAD_CTL QUEUE's, by the target read burst at TARGET + queue * 4 KB +
+ * 0x200 - 64, bursting to 0x1FF of the queue's 4 KB, the head space of a
+ * ring's FIFO window (TRM SPRUJ52E 10.2.6.2.1.1 eq. 18). -1: none (the
+ * thread is outbound, its QUEUE not written since the reset, or the burst
+ * reaches no ring the model links).
+ */
+static int ti_sec_proxy_read_ring(TISecProxyState *s,
+                                  const struct TISecProxyThreadInfo *ti)
+{
+    uint32_t len = SEC_PROXY_MSG_MAX_WORDS * sizeof(uint32_t);
+    uint64_t target = ((uint64_t)(s->scfg_glb[3] &
+                                  R_SEC_PROXY_0_target_h_TARGET_H_MASK) << 32) |
+                      s->scfg_glb[2];
+    uint64_t addr = target +
+                    (uint64_t)(ti->scfg_ctl &
+                               R_SEC_PROXY_0_thread_ctl_QUEUE_MASK) * 0x1000 +
+                    0x200 - len;
+
+    if (ti->is_outbound || !ti->dst_set || !s->target_ringacc ||
+        addr < s->target_fifos ||
+        (addr - s->target_fifos) % 0x1000 != 0x200 - len ||
+        (addr - s->target_fifos) / 0x1000 > INT32_MAX) {
+        return -1;
+    }
+    return (addr - s->target_fifos) / 0x1000;
+}
+
+/* Messages waiting in an inbound thread's ring (its count adds them) */
+static uint32_t ti_sec_proxy_ring_cnt(TISecProxyState *s,
+                                      const struct TISecProxyThreadInfo *ti)
+{
+    int ring = ti_sec_proxy_read_ring(s, ti);
+
+    /* HW-VERIFY(secproxy): an inbound secure proxy thread's RT STATUS CUR_CNT counts the messages in its queue's ring that reached it by another thread's target write burst (the ring's RT OCC), and its first read pops the oldest of them; TI: TRM SPRUJ52E 10.2.6.2.1.1 and 10.2.6.2.2.1 say the inbound thread reads the queue's head and its count says how many messages wait, not how the count learns of ring elements the proxy did not deliver itself; check: from TIFS's side route free outbound main proxy thread 300 (QUEUE q, THREAD_DST 11 with 11's QUEUE not q) into ring 768+q of NAVSS0_RINGACC0 (message mode, 64-byte elements), send two messages, then set thread 11's QUEUE to q and read RT STATUS 0x3240B000: CUR_CNT 2 expected, and 0x32C0B000 word 0 = 300 */
+    return ring < 0 ? 0 : ti_k3_ringacc_occ(s->target_ringacc, ring);
+}
+
+/*
+ * The first read of inbound thread @t with no message of its own while
+ * its queue's ring holds one: the target read burst pops it (TRM SPRUJ52E
+ * 10.2.6.2.1.1 eq. 18, 10.2.6.2.6.2) with the permissions of that first
+ * read (10.2.6.2.7); the message's private word names the sender, whose
+ * credit comes back once the message is read (10.2.6.2.2.1-2). A bus
+ * error on the burst gives corrupt data, 0s here, so SRC_THR reads 0 and
+ * the credit goes to thread 0: the real sender's is lost (10.2.6.2.12).
+ */
+static void ti_sec_proxy_ring_pull(TISecProxyState *s, int t,
+                                   MemTxAttrs attrs)
+{
+    struct TISecProxyThreadInfo *ti = &s->thread_info[t];
+    uint8_t buf[SEC_PROXY_MSG_MAX_WORDS * sizeof(uint32_t)];
+    int ring = ti_sec_proxy_read_ring(s, ti);
+    uint32_t occ;
+    MemTxResult res;
+
+    if (ring < 0 || ti->reading || ti_sec_proxy_cur(ti) || ti->num_spill) {
+        return;
+    }
+    occ = ti_k3_ringacc_occ(s->target_ringacc, ring);
+    if (!occ) {
+        return;
+    }
+    res = ti_k3_ringacc_bus_burst(s->target_ringacc, ring, false, buf,
+                                  sizeof(buf), attrs);
+    if (res != MEMTX_OK &&
+        ti_k3_ringacc_occ(s->target_ringacc, ring) == occ) {
+        qemu_log_mask(LOG_GUEST_ERROR, "ti-sec-proxy: thread %d: target "
+                      "read burst of ring %d not done by the ring "
+                      "accelerator (its element is not 64 bytes?): the "
+                      "empty message\n", t, ring);
+        return;
+    }
+    ti->current_message[0] = SEC_PROXY_ROUTED |
+                             (ldl_le_p(buf) &
+                              R_SEC_PROXY_0_thread_private_SRC_THR_MASK);
+    for (int w = 1; w < SEC_PROXY_MSG_MAX_WORDS; w++) {
+        ti->current_message[w] = ldl_le_p(buf + 4 * w);
+    }
+    ti->num_messages = 1;
+}
+
+static void ti_sec_proxy_route(TISecProxyState *s, int j, MemTxAttrs attrs)
 {
     struct TISecProxyThreadInfo *src = &s->thread_info[j], *dst;
     uint32_t q = src->scfg_ctl & R_SEC_PROXY_0_thread_ctl_QUEUE_MASK;
@@ -522,19 +700,23 @@ static void ti_sec_proxy_route(TISecProxyState *s, int j)
     if (k >= s->num_threads || s->thread_info[k].is_outbound ||
         (s->thread_info[k].scfg_ctl & R_SEC_PROXY_0_thread_ctl_QUEUE_MASK)
         != q) {
+        if (ti_sec_proxy_burst(s, j, q, attrs)) {
+            return;
+        }
         qemu_log_mask(LOG_UNIMP, "ti-sec-proxy: thread %d: message to target "
                       "queue %u, which THREAD_DST's thread %u does not read: "
-                      "the ring accelerator is not reached from here, "
+                      "its target burst reaches no ring accelerator, "
                       "message dropped\n", j, q, k);
         return;
     }
     dst = &s->thread_info[k];
-    if (dst->num_messages >= dst->depth) {
+    if (dst->num_messages >= dst->depth &&
+        dst->num_spill >= SEC_PROXY_SPILL_MAX) {
         qemu_log_mask(LOG_GUEST_ERROR,
                       "ti-sec-proxy: thread %d: destination thread %u holds "
-                      "%u messages (its queue in the model), message kept "
+                      "%u messages (its ring in the model), message kept "
                       "until its completion byte is written again\n", j, k,
-                      dst->depth);
+                      dst->depth + dst->num_spill);
         return;
     }
     ti_sec_proxy_queue_msg(s, k, SEC_PROXY_ROUTED | j,
@@ -579,6 +761,8 @@ void ti_sec_proxy_reset_thread_count(TISecProxyState *sp, uint16_t thread_id)
     }
 
     sp->thread_info[thread_id].num_messages = 0;
+    sp->thread_info[thread_id].num_spill = 0;
+    sp->thread_info[thread_id].lost = 0;
     ti_sec_proxy_events(sp, &sp->thread_info[thread_id]);
     memset(sp->thread_info[thread_id].current_message, 0,
            sizeof(sp->thread_info[thread_id].current_message));
@@ -611,7 +795,7 @@ static void ti_sec_proxy_events(TISecProxyState *s,
     }
     if (thr != TI_K3_EVENT_NONE) {
         ti_k3_inta_event(s->inta, thr,
-                         ti->thr_cnt && ti->num_messages >= ti->thr_cnt);
+                         ti->thr_cnt && ti_sec_proxy_cur(ti) >= ti->thr_cnt);
     }
     if (err != TI_K3_EVENT_NONE) {
         ti_k3_inta_event(s->inta, err, ti->error);
@@ -631,6 +815,14 @@ static void ti_sec_proxy_events_off(TISecProxyState *s,
     if (s->inta && err != TI_K3_EVENT_NONE) {
         ti_k3_inta_event(s->inta, err, false);
     }
+}
+
+void ti_sec_proxy_set_target_ring(TISecProxyState *sp,
+                                  struct TIK3RingaccState *ra,
+                                  uint64_t fifos)
+{
+    sp->target_ringacc = ra;
+    sp->target_fifos = fifos;
 }
 
 void ti_sec_proxy_set_inta(TISecProxyState *sp, struct TIK3IntaState *inta)
@@ -706,6 +898,8 @@ static void ti_sec_proxy_reset_enter(Object *obj, ResetType type)
         t->allocated = t->alloc_reset;
         if (!t->is_outbound) {
             t->num_messages = 0;
+            t->num_spill = 0;
+            t->lost = 0;
             if (t->queue) {
                 memset(t->queue, 0, (t->depth - 1) *
                        SEC_PROXY_MSG_MAX_WORDS * sizeof(uint32_t));
@@ -750,7 +944,7 @@ static void ti_sec_proxy_reset_hold(Object *obj, ResetType type)
         t->thr_cnt = 0;
         t->error = false;
         pending |= i < s->num_threads && !t->is_outbound &&
-                   t->num_messages;
+                   ti_sec_proxy_cur(t);
     }
     /* a receiver's hold may have pushed already (boot notification) */
     qemu_set_irq(s->irq_evt, pending);
@@ -790,6 +984,7 @@ static int ti_sec_proxy_thread_pre_save(void *opaque)
 
     ti->vm_queue_words = (!ti->is_outbound && ti->num_messages > 1) ?
                          (ti->num_messages - 1) * SEC_PROXY_MSG_MAX_WORDS : 0;
+    ti->vm_spill_words = ti->num_spill * SEC_PROXY_MSG_MAX_WORDS;
     return 0;
 }
 
@@ -798,6 +993,9 @@ static int ti_sec_proxy_thread_pre_load(void *opaque)
     struct TISecProxyThreadInfo *ti = opaque;
 
     ti->vm_queue_words = 0;     /* stays 0 without the subsection */
+    ti->num_spill = 0;          /* these three too */
+    ti->vm_spill_words = 0;
+    ti->lost = 0;
     return 0;
 }
 
@@ -837,6 +1035,54 @@ static bool ti_sec_proxy_thread_queue_fits(void *opaque, int version_id)
            ti->vm_queue_words % SEC_PROXY_MSG_MAX_WORDS == 0 &&
            ti->vm_queue_words <= (ti->depth - 1) * SEC_PROXY_MSG_MAX_WORDS;
 }
+
+/* Messages past the depth and the count's lost arrivals (saturation). */
+static bool ti_sec_proxy_thread_spill_needed(void *opaque)
+{
+    struct TISecProxyThreadInfo *ti = opaque;
+
+    return ti->num_spill || ti->lost;
+}
+
+static int ti_sec_proxy_thread_spill_pre_load(void *opaque)
+{
+    struct TISecProxyThreadInfo *ti = opaque;
+
+    g_clear_pointer(&ti->spill, g_free);    /* the load allocates it */
+    return 0;
+}
+
+static int ti_sec_proxy_thread_spill_post_load(void *opaque, int version_id)
+{
+    struct TISecProxyThreadInfo *ti = opaque;
+
+    if (ti->is_outbound || ti->num_spill > SEC_PROXY_SPILL_MAX ||
+        ti->vm_spill_words != ti->num_spill * SEC_PROXY_MSG_MAX_WORDS ||
+        (ti->num_spill && ti->num_messages != ti->depth) ||
+        ti->lost > ti->num_messages + ti->num_spill ||
+        ti_sec_proxy_cur(ti) > 255) {
+        return -EINVAL;
+    }
+    return 0;
+}
+
+static const VMStateDescription vmstate_ti_sec_proxy_thread_spill = {
+    .name = "ti-sec-proxy/thread/spill",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ti_sec_proxy_thread_spill_needed,
+    .pre_load = ti_sec_proxy_thread_spill_pre_load,
+    .post_load = ti_sec_proxy_thread_spill_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(num_spill, struct TISecProxyThreadInfo),
+        VMSTATE_UINT32(lost, struct TISecProxyThreadInfo),
+        VMSTATE_UINT32(vm_spill_words, struct TISecProxyThreadInfo),
+        VMSTATE_VARRAY_UINT32_ALLOC(spill, struct TISecProxyThreadInfo,
+                                    vm_spill_words, 1, vmstate_info_uint32,
+                                    uint32_t),
+        VMSTATE_END_OF_LIST()
+    },
+};
 
 static const VMStateDescription vmstate_ti_sec_proxy_thread_queue = {
     .name = "ti-sec-proxy/thread/queue",
@@ -955,6 +1201,7 @@ static const VMStateDescription vmstate_ti_sec_proxy_thread = {
         &vmstate_ti_sec_proxy_thread_cfg,
         &vmstate_ti_sec_proxy_thread_route,
         &vmstate_ti_sec_proxy_thread_reading,
+        &vmstate_ti_sec_proxy_thread_spill,
         NULL
     },
 };
@@ -1205,6 +1452,10 @@ static void ti_sec_proxy_write_scfg(void *opaque, hwaddr addr, uint64_t value,
             t->allocated = t->allocated || max;
             ti_sec_proxy_events(s, t);
         }
+        if (!t->is_outbound) {
+            /* its QUEUE set: it reads that queue's ring (read_ring()) */
+            t->dst_set = true;
+        }
         t->scfg_ctl = v & SCFG_CTL_MASK;
         break;
     }
@@ -1277,7 +1528,8 @@ static uint64_t ti_sec_proxy_read_rt(void *opaque, hwaddr addr, unsigned size)
             /* no host, no credits: the reset value 0 (sheet 204) */
             reg_val = tinfo->error ? 0x80000000u : 0;
         } else {
-            reg_val = (tinfo->num_messages) |
+            reg_val = MIN(ti_sec_proxy_cur(tinfo) +
+                          ti_sec_proxy_ring_cnt(s, tinfo), 255) |
                       (tinfo->error ? 0x80000000u : 0) |
                       (tinfo->is_outbound ? 0x0 : 0x40000000) |
                       (tinfo->is_outbound ?
@@ -1522,7 +1774,10 @@ static MemTxResult ti_sec_proxy_read_target(void *opaque, hwaddr addr,
         return MEMTX_OK;
     }
 
-    *data = ti_sec_proxy_lanes(reg ? tinfo->current_message[reg] :
+    ti_sec_proxy_ring_pull(s, thread_num, attrs);
+    /* a count of 0 reads the empty message, whatever the ring holds */
+    *data = !ti_sec_proxy_cur(tinfo) ? 0 :
+            ti_sec_proxy_lanes(reg ? tinfo->current_message[reg] :
                                tinfo->current_message[0] & 0x3ff, addr, size);
     /*
      * The first read of a waiting message fetches it and writes it whole
@@ -1530,7 +1785,7 @@ static MemTxResult ti_sec_proxy_read_target(void *opaque, hwaddr addr,
      * from there (TRM SPRUJ52E 10.2.6.2.6.2, 10.2.6.2.6.3). With nothing
      * waiting the read gets the empty message, all 0s, from the proxy.
      */
-    if (tinfo->num_messages) {
+    if (ti_sec_proxy_cur(tinfo)) {
         uint32_t v;
 
         if (!tinfo->reading) {
@@ -1549,8 +1804,20 @@ static MemTxResult ti_sec_proxy_read_target(void *opaque, hwaddr addr,
         trace_ti_sec_proxy_complete_read(
             ti_sec_proxy_get_thread_channel_name(s, thread_num),
             tinfo->num_messages);
-        if (tinfo->num_messages &&
-            (tinfo->current_message[0] & SEC_PROXY_ROUTED)) {
+        if (!ti_sec_proxy_cur(tinfo)) {
+            /*
+             * Nothing pending as the count sees it: an empty message, and
+             * messages past a saturate stay in the ring.
+             */
+            if (!tinfo->num_messages) {
+                memset(tinfo->current_message, 0,
+                       sizeof(tinfo->current_message));
+            }
+            qemu_irq_lower(s->irq_evt);
+            ti_sec_proxy_events(s, tinfo);
+            return MEMTX_OK;
+        }
+        if (tinfo->current_message[0] & SEC_PROXY_ROUTED) {
             ti_sec_proxy_credit_back(s, tinfo->current_message[0] & 0x3ff);
         }
         if (tinfo->num_messages > 1) {
@@ -1568,6 +1835,18 @@ static MemTxResult ti_sec_proxy_read_target(void *opaque, hwaddr addr,
              */
             tinfo->num_messages = 0;
             memset(tinfo->current_message, 0, sizeof(tinfo->current_message));
+        }
+        if (tinfo->num_spill) {
+            /* the ring's next message moves up into the queue */
+            memcpy(ti_sec_proxy_slot(tinfo, tinfo->num_messages),
+                   tinfo->spill, SEC_PROXY_MSG_MAX_WORDS * sizeof(uint32_t));
+            memmove(tinfo->spill, &tinfo->spill[SEC_PROXY_MSG_MAX_WORDS],
+                    (tinfo->num_spill - 1) * SEC_PROXY_MSG_MAX_WORDS *
+                    sizeof(uint32_t));
+            tinfo->num_spill--;
+            tinfo->num_messages++;
+        }
+        if (!ti_sec_proxy_cur(tinfo)) {
             qemu_irq_lower(s->irq_evt);
         }
         ti_sec_proxy_events(s, tinfo);
@@ -1575,8 +1854,9 @@ static MemTxResult ti_sec_proxy_read_target(void *opaque, hwaddr addr,
     return MEMTX_OK;
 }
 
-static void ti_sec_proxy_write_target(void *opaque, hwaddr addr, uint64_t value,
-                                      unsigned size)
+static MemTxResult ti_sec_proxy_write_target(void *opaque, hwaddr addr,
+                                             uint64_t value, unsigned size,
+                                             MemTxAttrs attrs)
 {
     TISecProxyState *s = opaque;
     int thread_num = ti_sec_proxy_thread(s, "target_data", addr, true);
@@ -1586,23 +1866,23 @@ static void ti_sec_proxy_write_target(void *opaque, hwaddr addr, uint64_t value,
     uint32_t cur, v32;
 
     if (thread_num < 0) {
-        return;
+        return MEMTX_OK;
     }
     tinfo = &s->thread_info[thread_num];
     if (tinfo->error) {
-        return;
+        return MEMTX_OK;
     }
     if (reg < 0) {
         ti_sec_proxy_set_error(s, thread_num, "write past the message");
-        return;
+        return MEMTX_OK;
     }
     if (!tinfo->is_outbound) {
         ti_sec_proxy_set_error(s, thread_num, "write to an inbound thread");
-        return;
+        return MEMTX_OK;
     }
     if (reg == 0) {
         /* The private word: writes are ignored (TRM 10.2.6.2.2.2). */
-        return;
+        return MEMTX_OK;
     }
 
     cur = tinfo->current_message[reg];
@@ -1619,7 +1899,7 @@ static void ti_sec_proxy_write_target(void *opaque, hwaddr addr, uint64_t value,
     } else if (size == 4) {
         cur = v32;
     } else {
-        return;
+        return MEMTX_OK;
     }
 
     tinfo->current_message[reg] = cur;
@@ -1662,9 +1942,10 @@ static void ti_sec_proxy_write_target(void *opaque, hwaddr addr, uint64_t value,
             tinfo->cb(tinfo->cb_opaque, thread_num, &tinfo->current_message[1],
                       SEC_PROXY_MSG_MAX_WORDS - 1);
         } else {
-            ti_sec_proxy_route(s, thread_num);
+            ti_sec_proxy_route(s, thread_num, attrs);
         }
     }
+    return MEMTX_OK;
 }
 
 /*
@@ -1681,7 +1962,7 @@ static void ti_sec_proxy_write_target(void *opaque, hwaddr addr, uint64_t value,
  */
 static const MemoryRegionOps ti_sec_proxy_target_ops = {
     .read_with_attrs = ti_sec_proxy_read_target,
-    .write = ti_sec_proxy_write_target,
+    .write_with_attrs = ti_sec_proxy_write_target,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid = {
         .min_access_size = 1,

@@ -592,6 +592,25 @@ static void test_rm_grants(void)
     qtest_quit(qts);
 }
 
+
+/* one 4-byte debug access (other-debug) as the Linux master: blocked or not */
+static void debug_access(QTestState *qts, uint64_t a, bool write,
+                         bool expect_blocked)
+{
+    uint64_t b;
+
+    linux_ns(qts);
+    b = blocked(qts);
+    qtest_qom_set_bool(qts, "/machine/soc/fwl", "other-debug", true);
+    if (write) {
+        qtest_writel(qts, a, 0);
+    } else {
+        qtest_readl(qts, a);
+    }
+    qtest_qom_set_bool(qts, "/machine/soc/fwl", "other-debug", false);
+    g_assert_cmpuint(blocked(qts), ==, b + expect_blocked);
+}
+
 /*
  * A channelized firewall checks an access against the channel its
  * address falls in: one channel a 4 KB page of the protected
@@ -650,6 +669,20 @@ static void test_channels(void)
         tifs(qts);
         set_chan(qts, id, ch, CTL_EN | CTL_CACHE_MODE, P_ID1_NS_READ);
         linux_read(qts, a, false);
+        linux_write_blocked(qts, a);
+        expect_log(qts, id, 7, a, D2_WRITE);
+
+        /*
+         * A debug access: the slot without a DEBUG bit gives a debug
+         * error (code 5, DATA2 DEBUG bit 11) though it allows the read;
+         * NONSEC_SUPV_DEBUG alone lets the debug read and write through,
+         * not the plain write.
+         */
+        debug_access(qts, a, false, true);
+        expect_log(qts, id, 5, a, D2_READ | 0x800);
+        set_chan(qts, id, ch, CTL_EN | CTL_CACHE_MODE, 0x010800);
+        debug_access(qts, a, true, false);
+        debug_access(qts, a, false, false);
         linux_write_blocked(qts, a);
         expect_log(qts, id, 7, a, D2_WRITE);
 
